@@ -1,0 +1,96 @@
+/**
+ * 核心类型定义。本模块不依赖仓库内其他模块。
+ */
+
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean };
+
+/** 会话中的一条消息；system prompt 通过 `ChatRequest.system` 单独传递。 */
+export interface Message {
+  role: 'user' | 'assistant';
+  content: ContentBlock[];
+}
+
+/** 校验器支持的 JSON Schema 类型。 */
+export type SchemaType = 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null';
+
+/** 工具参数使用的 JSON Schema 子集。 */
+export type JsonSchema = {
+  type?: SchemaType;
+  description?: string;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  enum?: unknown[];
+};
+
+/** 提供给模型和注册表的工具描述。 */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  inputSchema: JsonSchema;
+}
+
+/** 工具执行时的运行时上下文。 */
+export interface ToolContext {
+  sessionId: string;
+  callId: string;
+  signal?: AbortSignal;
+}
+
+/** 可注册到 `ToolRegistry` 的工具定义。 */
+export interface ToolDefinition<Input = unknown, Output = unknown> extends ToolSpec {
+  execute(input: Input, context: ToolContext): Promise<Output> | Output;
+}
+
+/** 模型返回的一次完整工具调用。 */
+export interface ToolCall {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+/** 一次工具调用的执行结果。 */
+export interface ToolResult {
+  callId: string;
+  content: string;
+  isError: boolean;
+}
+
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+/** 传给 Provider 的一次模型请求。 */
+export interface ChatRequest {
+  system?: string;
+  messages: Message[];
+  tools?: ToolSpec[];
+  maxTokens?: number;
+  temperature?: number;
+}
+
+/** Provider 流式输出的规范化事件。 */
+export type ProviderEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_call'; call: ToolCall }
+  | { type: 'usage'; usage: Usage }
+  | { type: 'finish'; reason: 'stop' | 'tool_calls' | 'max_tokens' };
+
+export interface Provider {
+  readonly name: string;
+  stream(request: ChatRequest, signal?: AbortSignal): AsyncIterable<ProviderEvent>;
+}
+
+/** Agent 运行过程中对外发出的事件。 */
+export type AgentEvent =
+  | { type: 'run_start'; runId: string }
+  | { type: 'step_start'; step: number }
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_start'; call: ToolCall }
+  | { type: 'tool_end'; call: ToolCall; result: ToolResult }
+  | { type: 'step_end'; step: number }
+  | { type: 'run_end'; reason: 'completed' | 'max_steps'; usage?: Usage };

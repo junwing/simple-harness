@@ -1,0 +1,326 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { ProviderError } from '../../src/errors.ts';
+import { OpenAICompatibleProvider } from '../../src/providers/openai-compatible.ts';
+import type { ChatRequest, ProviderEvent } from '../../src/types.ts';
+
+const request: ChatRequest = {
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+};
+
+function sseResponse(chunks: string[], status = 200): Response {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(encoder.encode(chunk));
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+function dataLine(payload: unknown): string {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+async function collect(events: AsyncIterable<ProviderEvent>): Promise<ProviderEvent[]> {
+  const result: ProviderEvent[] = [];
+  for await (const event of events) {
+    result.push(event);
+  }
+  return result;
+}
+
+function createProvider(fetchImpl: typeof fetch): OpenAICompatibleProvider {
+  return new OpenAICompatibleProvider({
+    baseUrl: 'https://example.test/v1',
+    apiKey: 'test-key',
+    model: 'test-model',
+    fetch: fetchImpl,
+  });
+}
+
+test('把规范消息转换为 OpenAI Chat Completions 请求', async () => {
+  let capturedUrl = '';
+  let capturedInit: RequestInit | undefined;
+  const fakeFetch = (async (input, init) => {
+    capturedUrl = String(input);
+    capturedInit = init;
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  const provider = new OpenAICompatibleProvider({
+    baseUrl: 'https://example.test/v1/',
+    apiKey: 'secret',
+    model: 'test-model',
+    fetch: fakeFetch,
+  });
+
+  const events = await collect(
+    provider.stream({
+      system: '你是助手',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: '北京天气？' }] },
+        {
+          role: 'assistant',
+          content: [
+            { type: 'text', text: '我来查一下。' },
+            { type: 'tool_use', id: 'call_1', name: 'get_weather', input: { city: '北京' } },
+          ],
+        },
+        {
+          role: 'user',
+          content: [
+            { type: 'text', text: '谢谢' },
+            { type: 'tool_result', toolUseId: 'call_1', content: '晴 25℃' },
+          ],
+        },
+      ],
+      tools: [
+        {
+          name: 'get_weather',
+          description: '查询天气',
+          inputSchema: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          },
+        },
+      ],
+      maxTokens: 256,
+      temperature: 0.2,
+    }),
+  );
+
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: 'ok' },
+    { type: 'finish', reason: 'stop' },
+  ]);
+  assert.equal(capturedUrl, 'https://example.test/v1/chat/completions');
+  assert.deepEqual(capturedInit?.headers, {
+    'content-type': 'application/json',
+    accept: 'text/event-stream',
+    authorization: 'Bearer secret',
+  });
+  assert.deepEqual(JSON.parse(String(capturedInit?.body)), {
+    model: 'test-model',
+    stream: true,
+    stream_options: { include_usage: true },
+    messages: [
+      { role: 'system', content: '你是助手' },
+      { role: 'user', content: '北京天气？' },
+      {
+        role: 'assistant',
+        content: '我来查一下。',
+        tool_calls: [
+          {
+            id: 'call_1',
+            type: 'function',
+            function: { name: 'get_weather', arguments: '{"city":"北京"}' },
+          },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'call_1', content: '晴 25℃' },
+      { role: 'user', content: '谢谢' },
+    ],
+    tools: [
+      {
+        type: 'function',
+        function: {
+          name: 'get_weather',
+          description: '查询天气',
+          parameters: {
+            type: 'object',
+            properties: { city: { type: 'string' } },
+            required: ['city'],
+          },
+        },
+      },
+    ],
+    max_tokens: 256,
+    temperature: 0.2,
+  });
+});
+
+test('解析分片的 SSE 文本流并输出 usage 与 finish', async () => {
+  const fakeFetch = (async () =>
+    sseResponse([
+      'data: {"choices":[{"delta":{"content":"你"}}]}\r\n\r\n',
+      ': keep-alive\n\n',
+      'data:{"choices":[{"delta":{"content":"好"',
+      '}}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n',
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+
+  const events = await collect(createProvider(fakeFetch).stream(request));
+
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: '你' },
+    { type: 'text_delta', text: '好' },
+    { type: 'usage', usage: { inputTokens: 10, outputTokens: 2 } },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('聚合分片的工具调用，并按 index 顺序输出', async () => {
+  const fakeFetch = (async () =>
+    sseResponse([
+      dataLine({
+        choices: [
+          { delta: { tool_calls: [{ index: 0, id: 'call_a', function: { name: 'get_weather', arguments: '{"ci' } }] } },
+        ],
+      }),
+      dataLine({
+        choices: [
+          { delta: { tool_calls: [{ index: 1, id: 'call_b', function: { name: 'get_time', arguments: '' } }] } },
+        ],
+      }),
+      dataLine({
+        choices: [
+          { delta: { tool_calls: [{ index: 0, function: { arguments: 'ty":"北京"}' } }] } },
+        ],
+      }),
+      dataLine({
+        choices: [{ delta: {}, finish_reason: 'tool_calls' }],
+        usage: { prompt_tokens: 20, completion_tokens: 8 },
+      }),
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+
+  const events = await collect(createProvider(fakeFetch).stream(request));
+
+  assert.deepEqual(events, [
+    { type: 'tool_call', call: { id: 'call_a', name: 'get_weather', input: { city: '北京' } } },
+    { type: 'tool_call', call: { id: 'call_b', name: 'get_time', input: {} } },
+    { type: 'usage', usage: { inputTokens: 20, outputTokens: 8 } },
+    { type: 'finish', reason: 'tool_calls' },
+  ]);
+});
+
+test('非 2xx 响应抛出带状态码与截断响应体的 ProviderError', async () => {
+  const body = `rate limited: ${'x'.repeat(1000)}`;
+  const fakeFetch = (async () =>
+    new Response(body, {
+      status: 429,
+      headers: { 'content-type': 'text/plain' },
+    })) satisfies typeof fetch;
+
+  await assert.rejects(collect(createProvider(fakeFetch).stream(request)), (error: unknown) => {
+    assert.ok(error instanceof ProviderError);
+    assert.equal(error.code, 'PROVIDER_HTTP_ERROR');
+    assert.equal(error.status, 429);
+    assert.match(error.message, /HTTP 429/);
+    assert.match(error.message, /rate limited/);
+    assert.equal(error.message.length < 600, true);
+    assert.equal(error.message.includes('test-key'), false);
+    return true;
+  });
+});
+
+test('流数据非法或包含错误载荷时抛出 ProviderError', async () => {
+  const invalidJsonFetch = (async () => sseResponse(['data: {not json}\n\n'])) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(invalidJsonFetch).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_STREAM_PARSE_ERROR',
+  );
+
+  const streamErrorFetch = (async () =>
+    sseResponse([dataLine({ error: { message: 'quota exceeded' } })])) satisfies typeof fetch;
+  await assert.rejects(collect(createProvider(streamErrorFetch).stream(request)), (error: unknown) => {
+    assert.ok(error instanceof ProviderError);
+    assert.equal(error.code, 'PROVIDER_STREAM_ERROR');
+    assert.match(error.message, /quota exceeded/);
+    return true;
+  });
+});
+
+test('工具参数不是合法 JSON 对象时抛出 ProviderError', async () => {
+  const invalidArgumentsFetch = (async () =>
+    sseResponse([
+      dataLine({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: 'call_x', function: { name: 'echo', arguments: '{oops' } }],
+            },
+          },
+        ],
+      }),
+    ])) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(invalidArgumentsFetch).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_STREAM_PARSE_ERROR',
+  );
+
+  const nonObjectArgumentsFetch = (async () =>
+    sseResponse([
+      dataLine({
+        choices: [
+          {
+            delta: {
+              tool_calls: [{ index: 0, id: 'call_y', function: { name: 'echo', arguments: '["a"]' } }],
+            },
+          },
+        ],
+      }),
+    ])) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(nonObjectArgumentsFetch).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_STREAM_PARSE_ERROR',
+  );
+});
+
+test('已中断的 signal 不会发起请求', async () => {
+  let called = false;
+  const fakeFetch = (async () => {
+    called = true;
+    return sseResponse([]);
+  }) satisfies typeof fetch;
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    collect(createProvider(fakeFetch).stream(request, controller.signal)),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+  assert.equal(called, false);
+});
+
+test('流式读取中途中断时抛出 AbortError', async () => {
+  const controller = new AbortController();
+  const encoder = new TextEncoder();
+  const abortableFetch = (async (_input, init) => {
+    const signal = init?.signal ?? undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'));
+        signal?.addEventListener('abort', () => streamController.error(signal.reason));
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }) satisfies typeof fetch;
+
+  const seen: ProviderEvent[] = [];
+  await assert.rejects(
+    (async () => {
+      for await (const event of createProvider(abortableFetch).stream(request, controller.signal)) {
+        seen.push(event);
+        controller.abort();
+      }
+    })(),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+  assert.deepEqual(seen, [{ type: 'text_delta', text: 'hi' }]);
+});

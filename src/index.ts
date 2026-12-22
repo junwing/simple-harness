@@ -1,0 +1,32 @@
+export type {
+  AgentEvent,
+  ChatRequest,
+  ContentBlock,
+  JsonSchema,
+  Message,
+  Provider,
+  ProviderEvent,
+  SchemaType,
+  ToolCall,
+  ToolContext,
+  ToolDefinition,
+  ToolResult,
+  ToolSpec,
+  Usage,
+} from './types.ts';
+
+export { HarnessError, ProviderError } from './errors.ts';
+export type { HarnessErrorOptions, ProviderErrorOptions } from './errors.ts';
+
+export { InMemorySession } from './session.ts';
+export type { Session } from './session.ts';
+
+export { ToolRegistry } from './tools/registry.ts';
+export { validateValue } from './tools/schema.ts';
+export type { ValidationResult } from './tools/schema.ts';
+
+export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
+export type { OpenAICompatibleProviderOptions } from './providers/openai-compatible.ts';
+
+export { createAgent } from './agent.ts';
+export type { Agent, AgentOptions } from './agent.ts';

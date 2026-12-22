@@ -1,0 +1,319 @@
+# AGENT.md
+
+> 本文件是本仓库的工作指南与架构约定，面向在本仓库工作的 AI 编码 agent 和人类协作者。
+> 每次开始任务前先阅读本文；实现与本文冲突时，先向用户确认或先更新本文。
+
+## 1. 项目概述
+
+本项目从零实现一个**通用 Agent 运行时库**（TypeScript），并附带一个轻量 CLI 用于演示和调试。
+
+- **定位**：可复用的库，提供 agent loop、工具系统、模型 Provider 抽象、会话管理与事件流。
+- **实现方式**：纯 TypeScript，**不使用任何现成的 agent harness / agent SDK 框架**。
+- **依赖策略**：**零运行时依赖**；运行时只用 Node 内置能力（`fetch`、`node:readline` 等）。
+- **当前进度**：以第 8 节路线图与仓库实际代码为准；不要提前实现后续阶段。
+
+## 2. 硬约束
+
+以下约束不可擅自放宽，确需调整时先征得用户同意并更新本文。
+
+1. **禁止使用现成 harness / agent 框架**：如 LangChain、LangGraph、Vercel AI SDK、OpenAI Agents SDK、Mastra、Claude Agent SDK、AutoGen、CrewAI 等。模型接口直接用 `fetch` 调用。
+2. **零运行时依赖**：`package.json` 的 `dependencies` 必须保持为空。`devDependencies` 仅允许 `typescript` 和 `@types/node`，新增任何依赖前必须先询问用户。
+3. **纯 ESM + 原生 TS 执行**：`"type": "module"`；依赖 Node 原生类型剥离能力运行 `.ts` 源码，因此：
+   - 仅使用**可擦除**的 TS 语法：禁止 `enum`、`namespace`、构造函数参数属性、旧式装饰器；
+   - 相对导入必须写 `.ts` 扩展名（由 `tsconfig` 在构建时改写为 `.js`）；
+   - 类型导入使用 `import type`。
+4. **Node 版本**：开发与运行要求 Node >= 24（当前环境 v24.12.0）。
+5. **公共 API 统一从 `src/index.ts` 导出**：`index.ts` 只做重导出；CLI、examples、测试从公共入口导入；仓库内部模块之间按第 4 节依赖方向直接导入具体模块，不经过 `index.ts`。
+6. **测试不访问真实网络与真实模型**：Provider 测试注入 fake `fetch`；Agent 测试注入 fake `Provider`。
+
+## 3. 工作流程
+
+- 开始任务前：阅读本文件、查看现有代码与测试。
+- 严格按路线图阶段推进，不触碰未分配阶段的内容；范围外的改进不做。
+- 遇到需要决策但信息不足的点，停下来询问用户，不要自行假设。
+- 完成标准（Definition of Done）：
+  - `pnpm typecheck` 通过；
+  - `pnpm test` 通过；
+  - 新增行为有对应测试；
+  - 公共 API、目录结构、命令或约束发生变化时同步更新本文件。
+- 修改公共接口时保持最小化，不做投机性抽象，不为假设的后续需求预留扩展点。
+- 不要在本文件中记录进度日志、临时调试信息或个人笔记。
+
+## 4. 架构与模块边界
+
+依赖方向（禁止反向依赖，禁止循环依赖）：
+
+```
+types / errors
+   ↑        ↑
+tools   providers     session
+   ↑        ↑            ↑
+        agent
+          ↑
+         cli            (examples 仅依赖 src/index.ts)
+```
+
+- `types.ts`：核心数据类型（消息、内容块、工具、Provider、事件）。
+- `errors.ts`：错误类型。
+- `session.ts`：会话与消息历史（内存实现）。
+- `tools/`：工具注册表与轻量 JSON Schema 校验。
+- `providers/`：Provider 接口与 OpenAI 兼容实现（SSE 流式解析、工具调用聚合）。
+- `agent.ts`：核心 agent loop。
+- `cli.ts`：交互式 CLI，只依赖 `src/index.ts`。
+- 核心库不包含任何具体业务工具（文件、命令、网络等）。
+
+目标目录结构（M0–M4 逐步补齐）：
+
+```
+.
+├── AGENT.md
+├── package.json
+├── tsconfig.json
+├── tsconfig.build.json
+├── src/
+│   ├── index.ts                 # 公共 API 出口
+│   ├── types.ts                 # 核心类型
+│   ├── errors.ts                # 错误定义
+│   ├── session.ts               # Session / InMemorySession
+│   ├── agent.ts                 # createAgent / Agent loop
+│   ├── cli.ts                   # CLI 入口
+│   ├── tools/
+│   │   ├── registry.ts          # ToolRegistry
+│   │   └── schema.ts            # JSON Schema 轻量校验
+│   └── providers/
+│       └── openai-compatible.ts # OpenAI 兼容流式 Provider
+├── test/                        # 与 src 镜像的单元/集成测试
+└── examples/                    # 可运行示例
+```
+
+### 4.1 消息模型
+
+采用与厂商无关的规范格式：消息只有 `user` / `assistant` 两种角色，system prompt 独立传递；工具调用与结果以内容块表示。
+
+```ts
+export type ContentBlock =
+  | { type: 'text'; text: string }
+  | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> }
+  | { type: 'tool_result'; toolUseId: string; content: string; isError?: boolean };
+
+export interface Message {
+  role: 'user' | 'assistant';
+  content: ContentBlock[];
+}
+```
+
+- assistant 消息可包含 `text` 和 `tool_use` 块。
+- 工具结果作为紧随其后的 `user` 消息中的 `tool_result` 块写入会话（与对应 `tool_use.id` 配对）。
+- 各 Provider 负责把规范格式翻译成目标 API 的实际格式。
+
+### 4.2 工具系统
+
+```ts
+export type JsonSchema = {
+  type?: 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null';
+  description?: string;
+  properties?: Record<string, JsonSchema>;
+  required?: string[];
+  items?: JsonSchema;
+  enum?: unknown[];
+};
+
+export interface ToolSpec {
+  name: string;
+  description: string;
+  inputSchema: JsonSchema;
+}
+
+export interface ToolContext {
+  sessionId: string;
+  callId: string;
+  signal?: AbortSignal;
+}
+
+export interface ToolDefinition<Input = unknown, Output = unknown> extends ToolSpec {
+  execute(input: Input, context: ToolContext): Promise<Output> | Output;
+}
+
+export class ToolRegistry {
+  register(tool: ToolDefinition): void;
+  get(name: string): ToolDefinition | undefined;
+  list(): ToolSpec[];
+}
+```
+
+- 校验器只实现上述 schema 子集（`type`、`properties`、`required`、`items`、`enum`）；未列出的关键字忽略，不做断言。
+- 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
+- 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
+- 工具失败不是致命错误：未知工具、参数校验失败、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
+
+### 4.3 Provider 抽象
+
+```ts
+export interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  input: Record<string, unknown>;
+}
+
+export interface ChatRequest {
+  system?: string;
+  messages: Message[];
+  tools?: ToolSpec[];
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export type ProviderEvent =
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_call'; call: ToolCall }
+  | { type: 'usage'; usage: Usage }
+  | { type: 'finish'; reason: 'stop' | 'tool_calls' | 'max_tokens' };
+
+export interface Provider {
+  readonly name: string;
+  stream(request: ChatRequest, signal?: AbortSignal): AsyncIterable<ProviderEvent>;
+}
+```
+
+- Provider 自身持有端点、模型名、密钥等配置；不在 `ChatRequest` 中传模型配置。
+- 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
+- 首个实现：`OpenAICompatibleProvider`，配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
+
+### 4.4 Session
+
+```ts
+export interface Session {
+  readonly id: string;
+  readonly messages: readonly Message[];
+  append(message: Message): void;
+  clear(): void;
+}
+
+export class InMemorySession implements Session {}
+```
+
+- 保存完整消息历史（含 system 之外的所有 user/assistant 消息）。
+- 不做自动上下文压缩或裁剪；这是明确的非目标，不要顺手实现。
+
+### 4.5 Agent 与事件
+
+```ts
+export interface AgentOptions {
+  provider: Provider;
+  tools?: ToolRegistry;
+  system?: string;
+  maxSteps?: number; // 默认 16
+  session?: Session; // 默认 InMemorySession
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export type ToolResult = {
+  callId: string;
+  content: string;
+  isError: boolean;
+};
+
+export type AgentEvent =
+  | { type: 'run_start'; runId: string }
+  | { type: 'step_start'; step: number }
+  | { type: 'text_delta'; text: string }
+  | { type: 'tool_start'; call: ToolCall }
+  | { type: 'tool_end'; call: ToolCall; result: ToolResult }
+  | { type: 'step_end'; step: number }
+  | { type: 'run_end'; reason: 'completed' | 'max_steps'; usage?: Usage };
+
+export interface Agent {
+  readonly session: Session;
+  run(input: string, options?: { signal?: AbortSignal }): AsyncIterable<AgentEvent>;
+}
+
+export function createAgent(options: AgentOptions): Agent;
+```
+
+Agent loop 约定：
+
+1. `run` 开始：把输入作为一条 text 类型的 user 消息写入会话，发出 `run_start`。
+2. 每轮（step）依次：发出 `step_start` → 调用 `provider.stream` → 实时转发 `text_delta` 事件 → 累积完整文本与工具调用。
+3. 若本轮返回工具调用：先把 assistant 消息（文本 + `tool_use` 块）写入会话；再顺序执行每个工具，发出 `tool_start` / `tool_end` 事件；把所有结果作为一条 user 消息（`tool_result` 块）写入会话；发出 `step_end`；进入下一轮。
+4. 若本轮无工具调用：把 assistant 消息写入会话，发出 `step_end` 和 `run_end`（`completed`），结束。
+5. `maxSteps` 是模型调用次数上限：若最后一步仍有工具调用，仍执行完工具并把结果写入会话，但不再调用模型，发出 `run_end`（`max_steps`），保证会话中 `tool_use` 与 `tool_result` 始终配对。
+6. 致命错误（Provider 错误等）直接由 `run()` 抛出，不伪造 assistant 消息；`AbortSignal` 触发时抛出 `AbortError`（`error.name === 'AbortError'`），Provider 请求与工具执行都应响应 `signal`。
+
+### 4.6 错误
+
+- `HarnessError extends Error`：基类，带 `code`。
+- `ProviderError extends HarnessError`：HTTP / 流解析等 Provider 层错误，附 `status` 等上下文。
+
+错误信息应包含足够定位上下文，但绝不泄露密钥或完整凭据。
+
+### 4.7 CLI
+
+- 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
+- 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
+- 配置从环境变量读取：`HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；缺必要配置时给出清晰错误并退出。
+- 支持 `/exit`、`/clear`；其余交互保持最小。
+- CLI 默认不内置任何文件/命令等有副作用的工具。
+
+## 5. 开发命令
+
+包管理统一使用 pnpm（`package.json` 的 `packageManager` 字段锁定版本），锁文件为 `pnpm-lock.yaml`。
+
+脚本随对应阶段落地（`typecheck` / `test` 于 M0，`build` 于 M1，`start` 于 M4）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `pnpm typecheck` | `tsc --noEmit` 类型检查 |
+| `pnpm test` | `node --test "test/**/*.test.ts"`（Node 原生测试） |
+| `pnpm build` | `tsc -p tsconfig.build.json` 输出 `dist/`（JS + `.d.ts`） |
+| `pnpm start` | 开发模式直接运行 `node src/cli.ts` |
+
+`tsconfig` 关键项：`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`erasableSyntaxOnly`、`allowImportingTsExtensions`、`rewriteRelativeImportExtensions`、`module` / `moduleResolution` 用 `NodeNext`；构建配置启用 `declaration`。
+
+## 6. 编码规范
+
+- 缩进 2 空格，单引号，语句以分号结尾，多行结构保留尾逗号。
+- 命名：类型/类 PascalCase；函数/变量 camelCase；文件 kebab-case；只有真正的全局常量用 UPPER_SNAKE_CASE。
+- 函数只做一件事；优先早返回，避免多层嵌套。
+- 不写无意义注释；注释解释**为什么**。公共 API 用中文 TSDoc。
+- 避免无必要的对象复制/克隆。
+- 不添加对不可能场景的防御性校验、回退或兼容层；信任内部代码，只在系统边界（用户输入、外部 API）做校验。
+- 不为一次性操作创建通用 helper；不预埋未使用的扩展点。
+
+## 7. 扩展点
+
+- **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射，导出具体类；只向 `src/index.ts` 增加导出，不修改 `agent.ts`。
+- **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
+- **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
+
+## 8. 路线图与验收标准
+
+| 阶段 | 内容 | 验收 |
+| --- | --- | --- |
+| M0 工程基线 | `package.json`、`tsconfig.json`、`tsconfig.build.json`、`.gitignore`、一个冒烟测试 | `pnpm typecheck` 与 `pnpm test` 通过 |
+| M1 核心与工具系统 | `types.ts`、`errors.ts`、`session.ts`、`tools/registry.ts`、`tools/schema.ts` 及测试 | 校验器、注册表、会话行为均有单测 |
+| M2 Provider | Provider 接口（`types.ts`）与 `OpenAICompatibleProvider`：SSE 流解析、工具调用分片聚合、错误映射 | 注入 fake `fetch` 的测试覆盖文本流、工具调用、非 2xx、中断 |
+| M3 Agent loop | `agent.ts`、`createAgent`、事件流、`maxSteps`、工具错误回填、取消 | 注入 fake `Provider` 的测试覆盖：纯文本、单/多工具调用、工具报错、`maxSteps`、会话多轮保持、abort |
+| M4 CLI | 交互式 REPL、环境变量配置、流式渲染、`/exit` `/clear` | 类型检查与单测通过；人工验证可对接 OpenAI 兼容端点 |
+| M5 示例 | `examples/` 下的自定义工具示例 | 示例可直接用 `node` 运行（不访问真实网络的示例可自动测试） |
+
+每个阶段结束都应该是一个可运行、可测试的完整状态，不要跨阶段留半成品。
+
+## 9. 当前非目标
+
+以下内容**当前不做**，也不为此预留抽象；只有用户明确要求时才重新评估：
+
+- Web / 桌面 UI
+- 多 Agent 编排、subagent、任务分解
+- MCP 协议
+- 会话持久化（数据库/文件）
+- 权限审批系统
+- 上下文压缩、摘要、历史裁剪
+- 工具并行执行
+- 内置文件 / Shell / 网络等具体工具
+- 多模态输入、多运行模式、插件系统

@@ -1,0 +1,461 @@
+import { strict as assert } from 'node:assert';
+import { test } from 'node:test';
+import { createAgent } from '../src/agent.ts';
+import { ProviderError } from '../src/errors.ts';
+import { InMemorySession } from '../src/session.ts';
+import { ToolRegistry } from '../src/tools/registry.ts';
+import type {
+  AgentEvent,
+  ChatRequest,
+  Provider,
+  ProviderEvent,
+  ToolDefinition,
+} from '../src/types.ts';
+
+type ScriptEntry = ProviderEvent[] | Error;
+
+class FakeProvider implements Provider {
+  readonly name = 'fake';
+  readonly requests: ChatRequest[] = [];
+  private readonly responses: ScriptEntry[];
+
+  constructor(responses: ScriptEntry[]) {
+    this.responses = responses;
+  }
+
+  async *stream(request: ChatRequest): AsyncGenerator<ProviderEvent> {
+    this.requests.push(request);
+    const next = this.responses.shift();
+    if (next === undefined) {
+      throw new Error('FakeProvider 没有更多预设响应');
+    }
+    if (next instanceof Error) {
+      throw next;
+    }
+    for (const event of next) {
+      yield event;
+    }
+  }
+}
+
+async function collect(events: AsyncIterable<AgentEvent>): Promise<AgentEvent[]> {
+  const result: AgentEvent[] = [];
+  for await (const event of events) {
+    result.push(event);
+  }
+  return result;
+}
+
+test('纯文本回复：事件顺序、会话写入与请求参数', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '你好' },
+      { type: 'text_delta', text: '！' },
+      { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    system: '你是助手',
+    maxTokens: 100,
+    temperature: 0.5,
+  });
+
+  const [start, ...rest] = await collect(agent.run('hi'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.match(start.runId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(rest, [
+    { type: 'step_start', step: 1 },
+    { type: 'text_delta', text: '你好' },
+    { type: 'text_delta', text: '！' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed', usage: { inputTokens: 3, outputTokens: 2 } },
+  ]);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '你好！' }] },
+  ]);
+  assert.deepEqual(provider.requests, [
+    {
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      system: '你是助手',
+      maxTokens: 100,
+      temperature: 0.5,
+    },
+  ]);
+});
+
+test('单次工具调用：执行工具、回填结果并继续下一轮', async () => {
+  const contexts: Array<{ sessionId: string; callId: string }> = [];
+  const addTool: ToolDefinition<{ a: number; b: number }, number> = {
+    name: 'add',
+    description: '两数相加',
+    inputSchema: {
+      type: 'object',
+      properties: { a: { type: 'number' }, b: { type: 'number' } },
+      required: ['a', 'b'],
+    },
+    execute: ({ a, b }, context) => {
+      contexts.push({ sessionId: context.sessionId, callId: context.callId });
+      return a + b;
+    },
+  };
+  const registry = new ToolRegistry();
+  registry.register(addTool);
+  const call = { id: 'call_1', name: 'add', input: { a: 1, b: 2 } };
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '我算一下' },
+      { type: 'tool_call', call },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '结果是 3' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+
+  const [start, ...rest] = await collect(agent.run('1+2?'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(rest, [
+    { type: 'step_start', step: 1 },
+    { type: 'text_delta', text: '我算一下' },
+    { type: 'tool_start', call },
+    { type: 'tool_end', call, result: { callId: 'call_1', content: '3', isError: false } },
+    { type: 'step_end', step: 1 },
+    { type: 'step_start', step: 2 },
+    { type: 'text_delta', text: '结果是 3' },
+    { type: 'step_end', step: 2 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: '1+2?' }] },
+    {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: '我算一下' },
+        { type: 'tool_use', id: 'call_1', name: 'add', input: { a: 1, b: 2 } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', toolUseId: 'call_1', content: '3', isError: false }],
+    },
+    { role: 'assistant', content: [{ type: 'text', text: '结果是 3' }] },
+  ]);
+  assert.deepEqual(contexts, [{ sessionId: agent.session.id, callId: 'call_1' }]);
+  assert.equal(provider.requests.length, 2);
+  assert.deepEqual(provider.requests[0]?.tools, [
+    { name: 'add', description: '两数相加', inputSchema: addTool.inputSchema },
+  ]);
+  assert.deepEqual(provider.requests[1]?.messages, agent.session.messages.slice(0, 3));
+});
+
+test('多个工具调用按顺序逐个执行并汇总为一条 tool_result 消息', async () => {
+  const order: string[] = [];
+  let active = 0;
+  let maxActive = 0;
+  const registry = new ToolRegistry();
+  for (const name of ['first', 'second']) {
+    const tool: ToolDefinition<{ value: string }, string> = {
+      name,
+      description: `${name} 工具`,
+      inputSchema: {
+        type: 'object',
+        properties: { value: { type: 'string' } },
+        required: ['value'],
+      },
+      execute: async ({ value }) => {
+        active += 1;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active -= 1;
+        order.push(`${name}:${value}`);
+        return `ok:${name}`;
+      },
+    };
+    registry.register(tool);
+  }
+
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'c1', name: 'first', input: { value: 'a' } } },
+      { type: 'tool_call', call: { id: 'c2', name: 'second', input: { value: 'b' } } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+
+  const [start, ...rest] = await collect(agent.run('执行两个工具'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(
+    rest.map((event) => event.type),
+    [
+      'step_start',
+      'tool_start',
+      'tool_end',
+      'tool_start',
+      'tool_end',
+      'step_end',
+      'step_start',
+      'text_delta',
+      'step_end',
+      'run_end',
+    ],
+  );
+  assert.deepEqual(order, ['first:a', 'second:b']);
+  assert.equal(maxActive, 1);
+  assert.deepEqual(agent.session.messages[2], {
+    role: 'user',
+    content: [
+      { type: 'tool_result', toolUseId: 'c1', content: 'ok:first', isError: false },
+      { type: 'tool_result', toolUseId: 'c2', content: 'ok:second', isError: false },
+    ],
+  });
+});
+
+test('工具错误（未知工具、参数非法、执行抛错）回填为 isError 结果', async () => {
+  let typedExecuted = false;
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'typed',
+    description: '需要字符串参数',
+    inputSchema: {
+      type: 'object',
+      properties: { x: { type: 'string' } },
+      required: ['x'],
+    },
+    execute: () => {
+      typedExecuted = true;
+      return 'ok';
+    },
+  });
+  registry.register({
+    name: 'boom',
+    description: '总是失败',
+    inputSchema: { type: 'object' },
+    execute: () => {
+      throw new Error('炸了');
+    },
+  });
+
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'c1', name: 'missing', input: {} } },
+      { type: 'tool_call', call: { id: 'c2', name: 'typed', input: { x: 1 } } },
+      { type: 'tool_call', call: { id: 'c3', name: 'boom', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '已恢复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+
+  const [start, ...rest] = await collect(agent.run('调用工具'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(rest.at(-1), { type: 'run_end', reason: 'completed' });
+  assert.equal(provider.requests.length, 2);
+  assert.equal(typedExecuted, false);
+  assert.deepEqual(agent.session.messages[2], {
+    role: 'user',
+    content: [
+      { type: 'tool_result', toolUseId: 'c1', content: 'Tool "missing" is not registered', isError: true },
+      {
+        type: 'tool_result',
+        toolUseId: 'c2',
+        content: 'Invalid arguments for tool "typed": $.x: expected string, got number',
+        isError: true,
+      },
+      { type: 'tool_result', toolUseId: 'c3', content: '炸了', isError: true },
+    ],
+  });
+  assert.deepEqual(agent.session.messages[3], {
+    role: 'assistant',
+    content: [{ type: 'text', text: '已恢复' }],
+  });
+});
+
+test('达到 maxSteps 时执行完最后一步工具并停止，保持 tool_use/tool_result 配对', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'add',
+    description: '两数相加',
+    inputSchema: {
+      type: 'object',
+      properties: { a: { type: 'number' }, b: { type: 'number' } },
+      required: ['a', 'b'],
+    },
+    execute: () => 3,
+  });
+  const call = { id: 'call_1', name: 'add', input: { a: 1, b: 2 } };
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call },
+      { type: 'usage', usage: { inputTokens: 4, outputTokens: 1 } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry, maxSteps: 1 });
+
+  const [start, ...rest] = await collect(agent.run('算一下'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(rest, [
+    { type: 'step_start', step: 1 },
+    { type: 'tool_start', call },
+    { type: 'tool_end', call, result: { callId: 'call_1', content: '3', isError: false } },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'max_steps', usage: { inputTokens: 4, outputTokens: 1 } },
+  ]);
+  assert.equal(provider.requests.length, 1);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: '算一下' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'add', input: { a: 1, b: 2 } }] },
+    {
+      role: 'user',
+      content: [{ type: 'tool_result', toolUseId: 'call_1', content: '3', isError: false }],
+    },
+  ]);
+});
+
+test('默认 maxSteps 为 16', async () => {
+  let calls = 0;
+  let toolCalls = 0;
+  const provider: Provider = {
+    name: 'looping',
+    async *stream() {
+      calls += 1;
+      yield { type: 'tool_call', call: { id: `call_${calls}`, name: 'noop', input: {} } };
+      yield { type: 'finish', reason: 'tool_calls' };
+    },
+  };
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'noop',
+    description: '无操作',
+    inputSchema: { type: 'object' },
+    execute: () => {
+      toolCalls += 1;
+      return undefined;
+    },
+  });
+  const agent = createAgent({ provider, tools: registry });
+
+  const events = await collect(agent.run('go'));
+
+  assert.equal(calls, 16);
+  assert.equal(toolCalls, 16);
+  const last = events.at(-1);
+  assert.ok(last !== undefined && last.type === 'run_end' && last.reason === 'max_steps');
+  assert.equal(agent.session.messages.length, 1 + 16 * 2);
+});
+
+test('多轮 run 共享同一 Session，后续请求携带完整历史', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '第一轮回复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+    [
+      { type: 'text_delta', text: '第二轮回复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const session = new InMemorySession('session-1');
+  const agent = createAgent({ provider, session });
+
+  await collect(agent.run('问题一'));
+  await collect(agent.run('问题二'));
+
+  assert.equal(agent.session, session);
+  assert.deepEqual(provider.requests[1]?.messages, [
+    { role: 'user', content: [{ type: 'text', text: '问题一' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '第一轮回复' }] },
+    { role: 'user', content: [{ type: 'text', text: '问题二' }] },
+  ]);
+  assert.deepEqual(session.messages, [
+    { role: 'user', content: [{ type: 'text', text: '问题一' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '第一轮回复' }] },
+    { role: 'user', content: [{ type: 'text', text: '问题二' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '第二轮回复' }] },
+  ]);
+});
+
+test('已中断的 signal：不调用 Provider、不写入会话', async () => {
+  const provider = new FakeProvider([]);
+  const agent = createAgent({ provider });
+  const controller = new AbortController();
+  controller.abort();
+
+  await assert.rejects(
+    collect(agent.run('hi', { signal: controller.signal })),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+  assert.equal(provider.requests.length, 0);
+  assert.deepEqual(agent.session.messages, []);
+});
+
+test('执行中取消：抛出 AbortError 且不写入未完成的 assistant 消息', async () => {
+  const provider: Provider = {
+    name: 'abortable',
+    async *stream(_request, signal) {
+      yield { type: 'text_delta', text: '部分' };
+      signal?.throwIfAborted();
+      yield { type: 'text_delta', text: '不会到达' };
+    },
+  };
+  const agent = createAgent({ provider });
+  const controller = new AbortController();
+  const seen: AgentEvent[] = [];
+
+  await assert.rejects(
+    (async () => {
+      for await (const event of agent.run('hi', { signal: controller.signal })) {
+        seen.push(event);
+        if (event.type === 'text_delta') {
+          controller.abort();
+        }
+      }
+    })(),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+
+  assert.deepEqual(
+    seen.map((event) => event.type),
+    ['run_start', 'step_start', 'text_delta'],
+  );
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+});
+
+test('Provider 致命错误直接抛出，不写入 assistant 消息', async () => {
+  const provider: Provider = {
+    name: 'failing',
+    async *stream() {
+      yield { type: 'text_delta', text: '部分' };
+      throw new ProviderError('boom', { status: 500 });
+    },
+  };
+  const agent = createAgent({ provider });
+
+  await assert.rejects(
+    collect(agent.run('hi')),
+    (error: unknown) => error instanceof ProviderError && error.status === 500,
+  );
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+});

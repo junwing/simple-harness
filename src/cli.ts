@@ -1,0 +1,152 @@
+#!/usr/bin/env node
+import { createInterface } from 'node:readline/promises';
+import { pathToFileURL } from 'node:url';
+import { createAgent } from './agent.ts';
+import type { Agent } from './agent.ts';
+import { HarnessError } from './errors.ts';
+import { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
+
+export interface CliConfig {
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export interface TextWriter {
+  write(chunk: string): unknown;
+}
+
+export interface CliWriters {
+  stdout: TextWriter;
+  stderr: TextWriter;
+}
+
+/** 从环境变量读取 CLI 配置；缺少必要变量时抛出 `HarnessError`。 */
+export function loadConfig(env: NodeJS.ProcessEnv): CliConfig {
+  const baseUrl = env.HARNESS_BASE_URL?.trim() ?? '';
+  const apiKey = env.HARNESS_API_KEY?.trim() ?? '';
+  const model = env.HARNESS_MODEL?.trim() ?? '';
+
+  const missing: string[] = [];
+  if (baseUrl === '') {
+    missing.push('HARNESS_BASE_URL');
+  }
+  if (apiKey === '') {
+    missing.push('HARNESS_API_KEY');
+  }
+  if (model === '') {
+    missing.push('HARNESS_MODEL');
+  }
+  if (missing.length > 0) {
+    throw new HarnessError(`缺少必要环境变量：${missing.join('、')}`, {
+      code: 'CLI_CONFIG_MISSING',
+    });
+  }
+
+  return { baseUrl, apiKey, model };
+}
+
+/**
+ * 执行一轮对话并渲染事件流：
+ * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
+ * 运行错误在这里转成 stderr 输出，便于 REPL 继续处理后续输入。
+ */
+export async function streamTurn(agent: Agent, input: string, writers: CliWriters): Promise<void> {
+  let wroteText = false;
+  try {
+    for await (const event of agent.run(input)) {
+      if (event.type === 'text_delta') {
+        writers.stdout.write(event.text);
+        wroteText = true;
+      } else if (event.type === 'tool_start') {
+        writers.stderr.write(`[tool] ${event.call.name} 开始\n`);
+      } else if (event.type === 'tool_end') {
+        writers.stderr.write(`[tool] ${event.call.name} ${event.result.isError ? '失败' : '完成'}\n`);
+      } else if (event.type === 'run_end' && event.reason === 'max_steps') {
+        writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
+      }
+    }
+  } catch (error) {
+    writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
+  } finally {
+    if (wroteText) {
+      writers.stdout.write('\n');
+    }
+  }
+}
+
+/** 交互式 REPL 循环：逐行读取输入，处理 `/exit` 与 `/clear`。 */
+export async function runRepl(
+  agent: Agent,
+  writers: CliWriters,
+  lines: AsyncIterable<string>,
+): Promise<void> {
+  for await (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line === '') {
+      continue;
+    }
+    if (line === '/exit') {
+      return;
+    }
+    if (line === '/clear') {
+      agent.session.clear();
+      writers.stderr.write('会话已清空\n');
+      continue;
+    }
+    await streamTurn(agent, line, writers);
+  }
+}
+
+async function main(): Promise<void> {
+  const writers: CliWriters = { stdout: process.stdout, stderr: process.stderr };
+
+  let config: CliConfig;
+  try {
+    config = loadConfig(process.env);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    writers.stderr.write(`${message}\n`);
+    writers.stderr.write('请设置 HARNESS_BASE_URL、HARNESS_API_KEY、HARNESS_MODEL 后重试。\n');
+    process.exitCode = 1;
+    return;
+  }
+
+  const agent = createAgent({ provider: new OpenAICompatibleProvider(config) });
+  writers.stderr.write(`模型：${config.model}（输入 /exit 退出，/clear 清空会话）\n`);
+
+  // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+    terminal: process.stdin.isTTY === true,
+  });
+  let rlClosed = false;
+  rl.on('close', () => {
+    rlClosed = true;
+  });
+  try {
+    rl.setPrompt('> ');
+    rl.prompt();
+    await runRepl(
+      agent,
+      writers,
+      (async function* () {
+        for await (const line of rl) {
+          yield line;
+          // 管道输入时 stdin 可能在上一轮处理期间已关闭，此时再 prompt 会抛 ERR_USE_AFTER_CLOSE。
+          if (!rlClosed) {
+            rl.prompt();
+          }
+        }
+      })(),
+    );
+  } finally {
+    rl.close();
+  }
+}
+
+const entryPath = process.argv[1];
+if (entryPath !== undefined && import.meta.url === pathToFileURL(entryPath).href) {
+  await main();
+}
