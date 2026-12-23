@@ -18,6 +18,23 @@ export type {
 export { HarnessError, ProviderError } from './errors.ts';
 export type { HarnessErrorOptions, ProviderErrorOptions } from './errors.ts';
 
+export { ConfigError, loadHarnessConfig, redactConfig } from './config/index.ts';
+export type {
+  ConfigErrorCode,
+  ConfigErrorOptions,
+  ConfigLayerName,
+  ConfigSourceInfo,
+  ConfigWarning,
+  LoadHarnessConfigOptions,
+  ResolvedAgentConfig,
+  ResolvedConfig,
+  ResolvedMcpConfig,
+  ResolvedMcpServerConfig,
+  ResolvedModelConfig,
+  ResolvedSessionConfig,
+  ResolvedSkillsConfig,
+} from './config/index.ts';
+
 export { InMemorySession } from './session.ts';
 export type { Session } from './session.ts';
 

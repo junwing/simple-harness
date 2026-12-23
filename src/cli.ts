@@ -3,6 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import { pathToFileURL } from 'node:url';
 import { createAgent } from './agent.ts';
 import type { Agent } from './agent.ts';
+import { loadHarnessConfig } from './config/index.ts';
 import { HarnessError } from './errors.ts';
 import { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
 
@@ -43,7 +44,16 @@ export function loadConfig(env: NodeJS.ProcessEnv): CliConfig {
     });
   }
 
-  return { baseUrl, apiKey, model };
+  return resolvedToCliConfig(loadHarnessConfig({ env, discover: false }));
+}
+
+/** 把统一配置解析结果映射为 CLI 兼容形态。 */
+function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliConfig {
+  return {
+    baseUrl: config.model.baseUrl,
+    apiKey: config.model.apiKey,
+    model: config.model.model,
+  };
 }
 
 /**

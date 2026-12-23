@@ -1,0 +1,99 @@
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { discoverConfigLayers, readConfigFile } from './discover.ts';
+import { readEnvOverrides, readExplicitConfigPath } from './env.ts';
+import { formatLayerSource } from './errors.ts';
+import { createMergeResult, mergeConfigMap } from './merge.ts';
+import type { ConfigMap } from './merge.ts';
+import { normalizeLayer } from './normalize.ts';
+import { parseYamlConfig } from './parser.ts';
+import { applyProfile } from './profile.ts';
+import { resolveConfig } from './validate.ts';
+import type {
+  ConfigSourceInfo,
+  ConfigWarning,
+  LoadHarnessConfigOptions,
+  NormalizedConfig,
+  ResolvedConfig,
+} from './types.ts';
+
+export { ConfigError, formatLayerSource } from './errors.ts';
+export type { ConfigErrorCode, ConfigErrorOptions } from './errors.ts';
+export type {
+  AgentConfig,
+  ConfigLayer,
+  ConfigLayerName,
+  ConfigSourceInfo,
+  ConfigWarning,
+  LoadHarnessConfigOptions,
+  McpConfig,
+  McpServerConfig,
+  ModelConfig,
+  NormalizedConfig,
+  ProfileConfig,
+  ResolvedAgentConfig,
+  ResolvedConfig,
+  ResolvedMcpConfig,
+  ResolvedMcpServerConfig,
+  ResolvedModelConfig,
+  ResolvedSessionConfig,
+  ResolvedSkillsConfig,
+  SessionConfig,
+  SkillsConfig,
+} from './types.ts';
+
+/**
+ * 加载并解析完整配置：发现文件层 → YAML 解析 → 单层归一化 → 分层合并 →
+ * 环境变量覆盖 → profile 叠加 → 引用校验、默认值补齐、密钥解析与冻结。
+ */
+export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): ResolvedConfig {
+  const env = options.env ?? process.env;
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const home = path.resolve(options.home ?? homedir());
+  const rawConfigPath = options.configPath ?? readExplicitConfigPath(env);
+  const configPath = rawConfigPath?.trim() === '' ? undefined : rawConfigPath?.trim();
+
+  const discovery = discoverConfigLayers({
+    cwd,
+    home,
+    configPath,
+    discover: options.discover !== false,
+  });
+
+  const merged = createMergeResult();
+  const sources: ConfigSourceInfo[] = [];
+  for (const layer of discovery.layers) {
+    const source = formatLayerSource(layer);
+    const text = readConfigFile(layer);
+    const parsed = parseYamlConfig(text, source);
+    const normalized = normalizeLayer(parsed, layer, home);
+    mergeConfigMap(merged, normalized as unknown as ConfigMap, source);
+    sources.push({ layer: layer.layer, path: layer.filePath });
+  }
+
+  const envOverrides = readEnvOverrides(env);
+  const profiled = applyProfile(merged, {
+    profileSelector: options.profile,
+    envProfile: envOverrides.profile,
+  });
+  const warnings: ConfigWarning[] = [];
+  return resolveConfig(profiled.config.value as unknown as NormalizedConfig, {
+    env,
+    envOverrides,
+    home,
+    projectRoot: discovery.projectRoot,
+    profile: profiled.profile,
+    modelSelector: options.model,
+    profileModelSelector: profiled.modelSelector,
+    origins: profiled.config.origins,
+    sources,
+    warnings,
+  });
+}
+
+/** 生成脱敏后的配置副本，用于日志或错误展示，避免明文密钥泄漏。 */
+export function redactConfig(config: ResolvedConfig): ResolvedConfig {
+  const clone = structuredClone(config);
+  clone.model = { ...clone.model, apiKey: '***' };
+  return clone;
+}

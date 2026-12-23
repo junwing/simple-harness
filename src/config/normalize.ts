@@ -1,0 +1,580 @@
+import path from 'node:path';
+import { validateValue } from '../tools/schema.ts';
+import type { JsonSchema } from '../types.ts';
+import { ConfigError, formatLayerSource } from './errors.ts';
+import type { ConfigErrorCode } from './errors.ts';
+import type {
+  AgentConfig,
+  ConfigLayer,
+  McpConfig,
+  McpServerConfig,
+  ModelConfig,
+  NormalizedConfig,
+  ProfileConfig,
+  SessionConfig,
+  SkillsConfig,
+} from './types.ts';
+
+const TOP_LEVEL_KEYS = [
+  'version',
+  'defaultProfile',
+  'model',
+  'models',
+  'profiles',
+  'agent',
+  'session',
+  'skills',
+  'mcp',
+] as const;
+
+const MODEL_KEYS = ['type', 'baseUrl', 'model', 'apiKey', 'apiKeyEnv'] as const;
+const AGENT_KEYS = ['system', 'maxSteps', 'maxTokens', 'temperature'] as const;
+const SESSION_KEYS = ['storage', 'dir'] as const;
+const SKILLS_KEYS = ['dirs', 'enabled', 'disabled'] as const;
+const MCP_KEYS = ['servers'] as const;
+const MCP_SERVER_KEYS = [
+  'transport',
+  'command',
+  'args',
+  'env',
+  'url',
+  'headersEnv',
+  'enabled',
+  'required',
+  'timeoutMs',
+] as const;
+const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp'] as const;
+const PROFILE_FORBIDDEN_KEYS = ['version', 'models', 'profiles'] as const;
+
+// 单层校验只约束类型与已有字段的非空性；必填字段完整性在合并后的 Resolve 阶段校验，
+// 以允许项目层 / 本地层只覆盖命名映射中某个条目的差异字段。
+const MODEL_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    type: { type: 'string' },
+    baseUrl: { type: 'string' },
+    model: { type: 'string' },
+    apiKey: { type: 'string' },
+    apiKeyEnv: { type: 'string' },
+  },
+};
+
+const AGENT_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    system: { type: 'string' },
+    maxSteps: { type: 'integer' },
+    maxTokens: { type: 'integer' },
+    temperature: { type: 'number' },
+  },
+};
+
+const SESSION_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    storage: { type: 'string', enum: ['memory', 'file'] },
+    dir: { type: 'string' },
+  },
+};
+
+const SKILLS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    dirs: { type: 'array', items: { type: 'string' } },
+    enabled: { type: 'array', items: { type: 'string' } },
+    disabled: { type: 'array', items: { type: 'string' } },
+  },
+};
+
+const MCP_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    servers: { type: 'object' },
+  },
+};
+
+const MCP_SERVER_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    transport: { type: 'string', enum: ['stdio', 'http'] },
+    command: { type: 'string' },
+    args: { type: 'array', items: { type: 'string' } },
+    env: { type: 'object' },
+    url: { type: 'string' },
+    headersEnv: { type: 'object' },
+    enabled: { type: 'boolean' },
+    required: { type: 'boolean' },
+    timeoutMs: { type: 'integer' },
+  },
+};
+
+/**
+ * 单层归一化：清理 null、校验结构与字段类型、落实密钥策略，
+ * 并把路径字段按该层基准目录转为绝对路径。
+ */
+export function normalizeLayer(input: unknown, layer: ConfigLayer, home: string): NormalizedConfig {
+  const cleaned = stripNullValues(input);
+  if (!isRecord(cleaned)) {
+    fail(layer, '配置根节点必须是对象');
+  }
+  checkUnknownKeys(layer, '', cleaned, TOP_LEVEL_KEYS);
+
+  const result: NormalizedConfig = {};
+  if (cleaned.version !== undefined) {
+    assertSchema(layer, 'version', { type: 'integer' }, cleaned.version);
+    if (cleaned.version !== 1) {
+      fail(layer, `不支持的配置版本：${String(cleaned.version)}（当前仅支持 1）`, {
+        code: 'CONFIG_VERSION_UNSUPPORTED',
+        fieldPath: 'version',
+      });
+    }
+    result.version = 1;
+  }
+  if (cleaned.defaultProfile !== undefined) {
+    result.defaultProfile = takeNonEmptyString(layer, 'defaultProfile', cleaned.defaultProfile);
+  }
+  if (cleaned.model !== undefined) {
+    result.model = takeNonEmptyString(layer, 'model', cleaned.model);
+  }
+  if (cleaned.models !== undefined) {
+    result.models = normalizeModels(layer, cleaned.models);
+  }
+  if (cleaned.profiles !== undefined) {
+    result.profiles = normalizeProfiles(layer, cleaned.profiles, home);
+  }
+  if (cleaned.agent !== undefined) {
+    result.agent = normalizeAgent(layer, 'agent', cleaned.agent);
+  }
+  if (cleaned.session !== undefined) {
+    result.session = normalizeSession(layer, 'session', cleaned.session, home);
+  }
+  if (cleaned.skills !== undefined) {
+    result.skills = normalizeSkills(layer, 'skills', cleaned.skills, home);
+  }
+  if (cleaned.mcp !== undefined) {
+    result.mcp = normalizeMcp(layer, 'mcp', cleaned.mcp);
+  }
+  return result;
+}
+
+function normalizeModels(layer: ConfigLayer, value: unknown): Record<string, ModelConfig> {
+  if (!isRecord(value)) {
+    fail(layer, 'models 必须是对象', { fieldPath: 'models' });
+  }
+  const result: Record<string, ModelConfig> = {};
+  for (const [rawId, rawEntry] of Object.entries(value)) {
+    const fieldPath = `models.${rawId}`;
+    const id = takeNonEmptyString(layer, fieldPath, rawId);
+    if (Object.hasOwn(result, id)) {
+      fail(layer, `模型 id "${id}" 重复`, { fieldPath });
+    }
+    if (!isRecord(rawEntry)) {
+      fail(layer, '模型配置必须是对象', { fieldPath });
+    }
+    checkUnknownKeys(layer, fieldPath, rawEntry, MODEL_KEYS);
+    assertSchema(layer, fieldPath, MODEL_SCHEMA, rawEntry);
+    if (!layer.allowLiteralSecret && Object.hasOwn(rawEntry, 'apiKey')) {
+      fail(layer, '该配置层禁止明文 apiKey，请改用 apiKeyEnv', {
+        code: 'CONFIG_SECRET_IN_PROJECT',
+        fieldPath: `${fieldPath}.apiKey`,
+      });
+    }
+    const entry: ModelConfig = {};
+    if (rawEntry.type !== undefined) {
+      entry.type = takeNonEmptyString(layer, `${fieldPath}.type`, rawEntry.type);
+    }
+    if (rawEntry.baseUrl !== undefined) {
+      entry.baseUrl = takeNonEmptyString(layer, `${fieldPath}.baseUrl`, rawEntry.baseUrl);
+    }
+    if (rawEntry.model !== undefined) {
+      entry.model = takeNonEmptyString(layer, `${fieldPath}.model`, rawEntry.model);
+    }
+    if (rawEntry.apiKey !== undefined) {
+      entry.apiKey = takeNonEmptyString(layer, `${fieldPath}.apiKey`, rawEntry.apiKey);
+    }
+    if (rawEntry.apiKeyEnv !== undefined) {
+      entry.apiKeyEnv = takeNonEmptyString(layer, `${fieldPath}.apiKeyEnv`, rawEntry.apiKeyEnv);
+    }
+    result[id] = entry;
+  }
+  return result;
+}
+
+function normalizeProfiles(
+  layer: ConfigLayer,
+  value: unknown,
+  home: string,
+): Record<string, ProfileConfig> {
+  if (!isRecord(value)) {
+    fail(layer, 'profiles 必须是对象', { fieldPath: 'profiles' });
+  }
+  const result: Record<string, ProfileConfig> = {};
+  for (const [rawName, rawProfile] of Object.entries(value)) {
+    const fieldPath = `profiles.${rawName}`;
+    const name = takeNonEmptyString(layer, fieldPath, rawName);
+    if (Object.hasOwn(result, name)) {
+      fail(layer, `profile 名称 "${name}" 重复`, { fieldPath });
+    }
+    if (!isRecord(rawProfile)) {
+      fail(layer, 'profile 配置必须是对象', { fieldPath });
+    }
+    for (const key of Object.keys(rawProfile)) {
+      const keyPath = `${fieldPath}.${key}`;
+      if ((PROFILE_FORBIDDEN_KEYS as readonly string[]).includes(key)) {
+        fail(layer, `profile 中不允许定义字段 "${key}"`, { fieldPath: keyPath });
+      }
+      if (!(PROFILE_KEYS as readonly string[]).includes(key)) {
+        throw new ConfigError(`未知配置项 "${key}"`, {
+          code: 'CONFIG_UNKNOWN_KEY',
+          source: formatLayerSource(layer),
+          fieldPath: keyPath,
+        });
+      }
+    }
+    const profile: ProfileConfig = {};
+    if (rawProfile.model !== undefined) {
+      profile.model = takeNonEmptyString(layer, `${fieldPath}.model`, rawProfile.model);
+    }
+    if (rawProfile.agent !== undefined) {
+      profile.agent = normalizeAgent(layer, `${fieldPath}.agent`, rawProfile.agent);
+    }
+    if (rawProfile.session !== undefined) {
+      profile.session = normalizeSession(layer, `${fieldPath}.session`, rawProfile.session, home);
+    }
+    if (rawProfile.skills !== undefined) {
+      profile.skills = normalizeSkills(layer, `${fieldPath}.skills`, rawProfile.skills, home);
+    }
+    if (rawProfile.mcp !== undefined) {
+      profile.mcp = normalizeMcp(layer, `${fieldPath}.mcp`, rawProfile.mcp);
+    }
+    result[name] = profile;
+  }
+  return result;
+}
+
+function normalizeAgent(layer: ConfigLayer, fieldPath: string, value: unknown): AgentConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'agent 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, AGENT_KEYS);
+  assertSchema(layer, fieldPath, AGENT_SCHEMA, value);
+
+  const result: AgentConfig = {};
+  if (value.system !== undefined) {
+    result.system = takeString(layer, `${fieldPath}.system`, value.system);
+  }
+  if (value.maxSteps !== undefined) {
+    result.maxSteps = takePositiveInteger(layer, `${fieldPath}.maxSteps`, value.maxSteps);
+  }
+  if (value.maxTokens !== undefined) {
+    result.maxTokens = takePositiveInteger(layer, `${fieldPath}.maxTokens`, value.maxTokens);
+  }
+  if (value.temperature !== undefined) {
+    result.temperature = takeFiniteNumber(layer, `${fieldPath}.temperature`, value.temperature);
+  }
+  return result;
+}
+
+function normalizeSession(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): SessionConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'session 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, SESSION_KEYS);
+  assertSchema(layer, fieldPath, SESSION_SCHEMA, value);
+
+  const result: SessionConfig = {};
+  if (value.storage !== undefined) {
+    if (value.storage !== 'memory' && value.storage !== 'file') {
+      fail(layer, 'storage 仅支持 memory 或 file', { fieldPath: `${fieldPath}.storage` });
+    }
+    result.storage = value.storage;
+  }
+  if (value.dir !== undefined) {
+    const dir = takeNonEmptyString(layer, `${fieldPath}.dir`, value.dir);
+    result.dir = resolveConfigPath(dir, layer.root, home);
+  }
+  return result;
+}
+
+function normalizeSkills(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): SkillsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'skills 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, SKILLS_KEYS);
+  assertSchema(layer, fieldPath, SKILLS_SCHEMA, value);
+
+  const result: SkillsConfig = {};
+  if (value.dirs !== undefined) {
+    result.dirs = takeNonEmptyStringArray(layer, `${fieldPath}.dirs`, value.dirs).map((dir) =>
+      resolveConfigPath(dir, layer.root, home),
+    );
+  }
+  if (value.enabled !== undefined) {
+    result.enabled = takeNonEmptyStringArray(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.disabled !== undefined) {
+    result.disabled = takeNonEmptyStringArray(layer, `${fieldPath}.disabled`, value.disabled);
+  }
+  return result;
+}
+
+function normalizeMcp(layer: ConfigLayer, fieldPath: string, value: unknown): McpConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'mcp 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MCP_KEYS);
+  assertSchema(layer, fieldPath, MCP_SCHEMA, value);
+
+  const result: McpConfig = {};
+  if (value.servers !== undefined) {
+    if (!isRecord(value.servers)) {
+      fail(layer, 'mcp.servers 必须是对象', { fieldPath: `${fieldPath}.servers` });
+    }
+    const servers: Record<string, McpServerConfig> = {};
+    for (const [rawId, rawServer] of Object.entries(value.servers)) {
+      const serverPath = `${fieldPath}.servers.${rawId}`;
+      const id = takeNonEmptyString(layer, serverPath, rawId);
+      if (Object.hasOwn(servers, id)) {
+        fail(layer, `MCP 服务 id "${id}" 重复`, { fieldPath: serverPath });
+      }
+      servers[id] = normalizeMcpServer(layer, serverPath, rawServer);
+    }
+    result.servers = servers;
+  }
+  return result;
+}
+
+function normalizeMcpServer(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): McpServerConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'MCP 服务配置必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MCP_SERVER_KEYS);
+  assertSchema(layer, fieldPath, MCP_SERVER_SCHEMA, value);
+
+  const result: McpServerConfig = {};
+  if (value.transport !== undefined) {
+    if (value.transport !== 'stdio' && value.transport !== 'http') {
+      fail(layer, 'transport 仅支持 stdio 或 http', { fieldPath: `${fieldPath}.transport` });
+    }
+    result.transport = value.transport;
+  }
+  if (value.command !== undefined) {
+    result.command = takeNonEmptyString(layer, `${fieldPath}.command`, value.command);
+  }
+  if (value.args !== undefined) {
+    result.args = takeStringArray(layer, `${fieldPath}.args`, value.args);
+  }
+  if (value.env !== undefined) {
+    result.env = takeStringRecord(layer, `${fieldPath}.env`, value.env, { allowEmptyValues: true });
+  }
+  if (value.url !== undefined) {
+    result.url = takeNonEmptyString(layer, `${fieldPath}.url`, value.url);
+  }
+  if (value.headersEnv !== undefined) {
+    result.headersEnv = takeStringRecord(layer, `${fieldPath}.headersEnv`, value.headersEnv, {
+      allowEmptyValues: false,
+    });
+  }
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.required !== undefined) {
+    result.required = takeBoolean(layer, `${fieldPath}.required`, value.required);
+  }
+  if (value.timeoutMs !== undefined) {
+    result.timeoutMs = takePositiveInteger(layer, `${fieldPath}.timeoutMs`, value.timeoutMs);
+  }
+  return result;
+}
+
+function assertSchema(
+  layer: ConfigLayer,
+  fieldPath: string,
+  schema: JsonSchema,
+  value: unknown,
+): void {
+  const result = validateValue(schema, value);
+  const first = result.errors[0];
+  if (first === undefined) {
+    return;
+  }
+  const rawPath = first.split(':', 1)[0] ?? '$';
+  const errorPath = toFieldPath(fieldPath, rawPath);
+  const detail = first
+    .replace(/^\$/, fieldPath)
+    .replace(/expected (\w+), got (\w+)/, '期望 $1，实际为 $2')
+    .replace('required property is missing', '缺少必填字段')
+    .replace('value is not in enum', '取值不在允许范围内');
+  fail(layer, `配置类型或取值不正确：${detail}`, { fieldPath: errorPath });
+}
+
+function toFieldPath(basePath: string, rawPath: string): string {
+  const suffix = rawPath.replace(/^\$\.?/, '');
+  if (suffix === '') {
+    return basePath;
+  }
+  if (suffix.startsWith('[')) {
+    return `${basePath}${suffix}`;
+  }
+  return basePath === '' ? suffix : `${basePath}.${suffix}`;
+}
+
+function checkUnknownKeys(
+  layer: ConfigLayer,
+  basePath: string,
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+): void {
+  for (const key of Object.keys(value)) {
+    if (allowed.includes(key)) {
+      continue;
+    }
+    const fieldPath = basePath === '' ? key : `${basePath}.${key}`;
+    throw new ConfigError(`未知配置项 "${key}"`, {
+      code: 'CONFIG_UNKNOWN_KEY',
+      source: formatLayerSource(layer),
+      fieldPath,
+    });
+  }
+}
+
+function fail(
+  layer: ConfigLayer,
+  message: string,
+  options: { code?: ConfigErrorCode; fieldPath?: string } = {},
+): never {
+  throw new ConfigError(message, {
+    code: options.code ?? 'CONFIG_VALIDATION_ERROR',
+    source: formatLayerSource(layer),
+    fieldPath: options.fieldPath,
+  });
+}
+
+function takeString(layer: ConfigLayer, fieldPath: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    fail(layer, '必须是字符串', { fieldPath });
+  }
+  return value;
+}
+
+function takeNonEmptyString(layer: ConfigLayer, fieldPath: string, value: unknown): string {
+  if (typeof value !== 'string') {
+    fail(layer, '必须是非空字符串', { fieldPath });
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    fail(layer, '必须是非空字符串', { fieldPath });
+  }
+  return trimmed;
+}
+
+function takeStringArray(layer: ConfigLayer, fieldPath: string, value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    fail(layer, '必须是字符串数组', { fieldPath });
+  }
+  return value.map((item, index) => takeString(layer, `${fieldPath}[${index}]`, item));
+}
+
+function takeNonEmptyStringArray(layer: ConfigLayer, fieldPath: string, value: unknown): string[] {
+  if (!Array.isArray(value)) {
+    fail(layer, '必须是字符串数组', { fieldPath });
+  }
+  return value.map((item, index) =>
+    takeNonEmptyString(layer, `${fieldPath}[${index}]`, item),
+  );
+}
+
+function takeStringRecord(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  options: { allowEmptyValues: boolean },
+): Record<string, string> {
+  if (!isRecord(value)) {
+    fail(layer, '必须是键值均为字符串的对象', { fieldPath });
+  }
+  const result: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const key = rawKey.trim();
+    if (key === '') {
+      fail(layer, '键不能为空', { fieldPath });
+    }
+    if (typeof rawValue !== 'string') {
+      fail(layer, '值必须是字符串', { fieldPath: `${fieldPath}.${rawKey}` });
+    }
+    const trimmedValue = rawValue.trim();
+    if (!options.allowEmptyValues && trimmedValue === '') {
+      fail(layer, '值不能为空', { fieldPath: `${fieldPath}.${rawKey}` });
+    }
+    result[key] = options.allowEmptyValues ? rawValue : trimmedValue;
+  }
+  return result;
+}
+
+function takePositiveInteger(layer: ConfigLayer, fieldPath: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    fail(layer, '必须是大于等于 1 的整数', { fieldPath });
+  }
+  return value;
+}
+
+function takeFiniteNumber(layer: ConfigLayer, fieldPath: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    fail(layer, '必须是有限数值', { fieldPath });
+  }
+  return value;
+}
+
+function takeBoolean(layer: ConfigLayer, fieldPath: string, value: unknown): boolean {
+  if (typeof value !== 'boolean') {
+    fail(layer, '必须是布尔值', { fieldPath });
+  }
+  return value;
+}
+
+/** 展开 `~` 并按该层基准目录转为绝对路径。 */
+function resolveConfigPath(value: string, root: string, home: string): string {
+  let expanded = value;
+  if (value === '~') {
+    expanded = home;
+  } else if (value.startsWith('~/')) {
+    expanded = path.join(home, value.slice(2));
+  }
+  return path.resolve(root, expanded);
+}
+
+/** `null` 视为未定义：递归移除对象中的 null 属性，避免覆盖低层值。 */
+function stripNullValues(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripNullValues(item));
+  }
+  if (!isRecord(value)) {
+    return value;
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (child === null || child === undefined) {
+      continue;
+    }
+    result[key] = stripNullValues(child);
+  }
+  return result;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}

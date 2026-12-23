@@ -1,0 +1,342 @@
+import path from 'node:path';
+import { ConfigError } from './errors.ts';
+import type { ConfigErrorCode } from './errors.ts';
+import { readEnvValue } from './env.ts';
+import type { EnvOverrides } from './env.ts';
+import { lookupOrigin } from './merge.ts';
+import type {
+  ConfigSourceInfo,
+  ConfigWarning,
+  McpServerConfig,
+  ModelConfig,
+  NormalizedConfig,
+  ResolvedAgentConfig,
+  ResolvedConfig,
+  ResolvedMcpConfig,
+  ResolvedMcpServerConfig,
+  ResolvedModelConfig,
+  ResolvedSessionConfig,
+  ResolvedSkillsConfig,
+} from './types.ts';
+
+const DEFAULT_MAX_STEPS = 16;
+
+export interface ResolveContext {
+  env: NodeJS.ProcessEnv;
+  envOverrides: EnvOverrides;
+  home: string;
+  projectRoot: string;
+  profile?: string;
+  /** CLI `--model` 选择器。 */
+  modelSelector?: string;
+  /** profile 中声明的模型定义 id。 */
+  profileModelSelector?: string;
+  origins: Map<string, string>;
+  sources: ConfigSourceInfo[];
+  warnings: ConfigWarning[];
+}
+
+/**
+ * 合并后的引用与语义校验、默认值补齐、密钥解析与冻结。
+ */
+export function resolveConfig(data: NormalizedConfig, context: ResolveContext): ResolvedConfig {
+  const resolvedModel = resolveModel(data, context);
+
+  const agentData = data.agent ?? {};
+  const agent: ResolvedAgentConfig = { maxSteps: agentData.maxSteps ?? DEFAULT_MAX_STEPS };
+  if (agentData.system !== undefined) {
+    agent.system = agentData.system;
+  }
+  if (agentData.maxTokens !== undefined) {
+    agent.maxTokens = agentData.maxTokens;
+  }
+  if (agentData.temperature !== undefined) {
+    agent.temperature = agentData.temperature;
+  }
+
+  const sessionData = data.session ?? {};
+  const storage = sessionData.storage ?? 'memory';
+  if (storage === 'file') {
+    throw new ConfigError('会话持久化（session.storage: file）尚未启用，请使用 memory', {
+      code: 'CONFIG_FEATURE_NOT_ENABLED',
+      fieldPath: 'session.storage',
+      source: lookupOrigin(context.origins, 'session.storage') ?? lookupOrigin(context.origins, 'session'),
+    });
+  }
+  const session: ResolvedSessionConfig = {
+    storage,
+    dir: sessionData.dir ?? path.join(context.projectRoot, '.harness', 'sessions'),
+  };
+
+  const skillsData = data.skills ?? {};
+  const skills: ResolvedSkillsConfig = {
+    dirs: skillsData.dirs ?? [
+      path.join(context.home, '.harness', 'skills'),
+      path.join(context.projectRoot, '.harness', 'skills'),
+    ],
+    enabled: skillsData.enabled ?? [],
+    disabled: skillsData.disabled ?? [],
+  };
+
+  const mcp = resolveMcp(data, context);
+
+  const resolved: ResolvedConfig = {
+    version: 1,
+    ...(context.profile !== undefined ? { profile: context.profile } : {}),
+    model: resolvedModel,
+    agent,
+    session,
+    skills,
+    mcp,
+    sources: context.sources.map((source) => ({ ...source })),
+    warnings: context.warnings.map((warning) => ({ ...warning })),
+  };
+  return deepFreeze(resolved);
+}
+
+function resolveModel(data: NormalizedConfig, context: ResolveContext): ResolvedModelConfig {
+  const models = data.models ?? {};
+  const cliSelector = trimOrUndefined(context.modelSelector);
+  const profileSelector = trimOrUndefined(context.profileModelSelector);
+  const selectedId = cliSelector ?? profileSelector ?? data.model;
+
+  if (selectedId === undefined) {
+    if (Object.keys(models).length > 0) {
+      const fieldPath = 'model';
+      throw new ConfigError(
+        '未指定模型：请在配置中设置 profile 的 model 或顶层 model，或通过 --model 指定模型 id',
+        {
+          code: 'CONFIG_MODEL_MISSING',
+          fieldPath,
+          source: lookupOrigin(context.origins, fieldPath) ?? lookupOrigin(context.origins, 'defaultProfile'),
+        },
+      );
+    }
+    return resolveLegacyEnvModel(context);
+  }
+
+  const selected = models[selectedId];
+  if (selected === undefined) {
+    const fromProfile = cliSelector === undefined && profileSelector !== undefined;
+    const fieldPath =
+      fromProfile && context.profile !== undefined ? `profiles.${context.profile}.model` : 'model';
+    const source =
+      cliSelector !== undefined
+        ? 'CLI 参数 --model'
+        : (lookupOrigin(context.origins, fieldPath) ?? lookupOrigin(context.origins, 'profiles'));
+    const available = Object.keys(models);
+    const detail = available.length === 0 ? '当前未定义任何模型' : `可用：${available.join('、')}`;
+    throw new ConfigError(`未找到模型配置 "${selectedId}"（${detail}）`, {
+      code: 'CONFIG_MODEL_NOT_FOUND',
+      fieldPath: cliSelector !== undefined ? undefined : fieldPath,
+      source,
+    });
+  }
+
+  for (const [id, entry] of Object.entries(models)) {
+    validateModelCompleteness(id, entry, id === selectedId ? context.envOverrides : undefined, context);
+  }
+
+  const type = selected.type;
+  const baseUrl = context.envOverrides.baseUrl ?? selected.baseUrl;
+  const modelName = context.envOverrides.modelName ?? selected.model;
+  if (type === undefined || baseUrl === undefined || modelName === undefined) {
+    throw new ConfigError(`模型 "${selectedId}" 配置不完整`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: `models.${selectedId}`,
+      source: lookupOrigin(context.origins, `models.${selectedId}`),
+    });
+  }
+
+  return {
+    id: selectedId,
+    type,
+    baseUrl,
+    model: modelName,
+    apiKey: resolveModelApiKey(selectedId, selected, context),
+  };
+}
+
+function validateModelCompleteness(
+  id: string,
+  model: ModelConfig,
+  envOverrides: EnvOverrides | undefined,
+  context: ResolveContext,
+): void {
+  const fieldBase = `models.${id}`;
+  const sourceFor = (field: string): string | undefined =>
+    lookupOrigin(context.origins, `${fieldBase}.${field}`) ?? lookupOrigin(context.origins, fieldBase);
+
+  if (model.type === undefined) {
+    throw new ConfigError(`模型 "${id}" 缺少必填字段 type`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: `${fieldBase}.type`,
+      source: sourceFor('type'),
+    });
+  }
+  if (envOverrides?.baseUrl === undefined && model.baseUrl === undefined) {
+    const hint = envOverrides !== undefined ? '，也可通过 HARNESS_BASE_URL 提供' : '';
+    throw new ConfigError(`模型 "${id}" 缺少必填字段 baseUrl${hint}`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: `${fieldBase}.baseUrl`,
+      source: sourceFor('baseUrl'),
+    });
+  }
+  if (envOverrides?.modelName === undefined && model.model === undefined) {
+    const hint = envOverrides !== undefined ? '，也可通过 HARNESS_MODEL 提供' : '';
+    throw new ConfigError(`模型 "${id}" 缺少必填字段 model${hint}`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: `${fieldBase}.model`,
+      source: sourceFor('model'),
+    });
+  }
+}
+
+function resolveModelApiKey(
+  id: string,
+  model: ModelConfig,
+  context: ResolveContext,
+): string {
+  const fieldBase = `models.${id}`;
+  if (model.apiKey !== undefined) {
+    return model.apiKey;
+  }
+  if (model.apiKeyEnv !== undefined) {
+    const value = readEnvValue(context.env, model.apiKeyEnv);
+    if (value === undefined) {
+      throw new ConfigError(`模型 "${id}" 的环境变量 ${model.apiKeyEnv} 未设置或为空`, {
+        code: 'CONFIG_SECRET_MISSING',
+        fieldPath: `${fieldBase}.apiKeyEnv`,
+        source: lookupOrigin(context.origins, `${fieldBase}.apiKeyEnv`) ?? lookupOrigin(context.origins, fieldBase),
+      });
+    }
+    return value;
+  }
+  if (context.envOverrides.apiKey !== undefined) {
+    return context.envOverrides.apiKey;
+  }
+  throw new ConfigError(`模型 "${id}" 缺少 API Key：请配置 apiKeyEnv 或设置 HARNESS_API_KEY`, {
+    code: 'CONFIG_SECRET_MISSING',
+    fieldPath: fieldBase,
+    source: lookupOrigin(context.origins, fieldBase),
+  });
+}
+
+function resolveLegacyEnvModel(context: ResolveContext): ResolvedModelConfig {
+  const { baseUrl, modelName, apiKey } = context.envOverrides;
+  if (baseUrl !== undefined && modelName !== undefined && apiKey !== undefined) {
+    context.warnings.push({
+      code: 'CONFIG_LEGACY_ENV_MODEL',
+      message: '未找到模型配置，已使用 HARNESS_* 环境变量构造 openai-compatible 模型',
+    });
+    return { id: 'env', type: 'openai-compatible', baseUrl, model: modelName, apiKey };
+  }
+  const missing: string[] = [];
+  if (baseUrl === undefined) {
+    missing.push('HARNESS_BASE_URL');
+  }
+  if (apiKey === undefined) {
+    missing.push('HARNESS_API_KEY');
+  }
+  if (modelName === undefined) {
+    missing.push('HARNESS_MODEL');
+  }
+  throw new ConfigError(
+    `未找到模型配置：请在配置文件中定义 models 与 profile，或设置环境变量 ${missing.join('、')}`,
+    { code: 'CONFIG_MODEL_MISSING' },
+  );
+}
+
+function resolveMcp(data: NormalizedConfig, context: ResolveContext): ResolvedMcpConfig {
+  const serversData = data.mcp?.servers ?? {};
+  const servers: Record<string, ResolvedMcpServerConfig> = {};
+  for (const [id, server] of Object.entries(serversData)) {
+    servers[id] = resolveMcpServer(id, server, context);
+  }
+  return { servers };
+}
+
+function resolveMcpServer(
+  id: string,
+  server: McpServerConfig,
+  context: ResolveContext,
+): ResolvedMcpServerConfig {
+  const fieldBase = `mcp.servers.${id}`;
+  const serverSource = lookupOrigin(context.origins, fieldBase);
+  const sourceFor = (field: string): string | undefined =>
+    lookupOrigin(context.origins, `${fieldBase}.${field}`) ?? serverSource;
+  const fail = (message: string, field?: string, code: ConfigErrorCode = 'CONFIG_VALIDATION_ERROR'): never => {
+    throw new ConfigError(`MCP 服务 "${id}" ${message}`, {
+      code,
+      fieldPath: field === undefined ? fieldBase : `${fieldBase}.${field}`,
+      source: field === undefined ? serverSource : sourceFor(field),
+    });
+  };
+
+  const { transport, command, url } = server;
+  if (transport === undefined) {
+    return fail('缺少必填字段 transport', 'transport');
+  }
+  if (transport === 'stdio') {
+    if (command === undefined) {
+      return fail('使用 stdio 时缺少必填字段 command', 'command');
+    }
+    if (url !== undefined) {
+      fail('使用 stdio 时不允许配置 url', 'url');
+    }
+    if (server.headersEnv !== undefined) {
+      fail('使用 stdio 时不允许配置 headersEnv', 'headersEnv');
+    }
+    return {
+      transport,
+      command,
+      args: server.args ?? [],
+      env: { ...(server.env ?? {}) },
+      headersEnv: {},
+      enabled: server.enabled ?? false,
+      required: server.required ?? false,
+      ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
+    };
+  }
+
+  if (url === undefined) {
+    return fail('使用 http 时缺少必填字段 url', 'url');
+  }
+  if (command !== undefined) {
+    fail('使用 http 时不允许配置 command', 'command');
+  }
+  if (server.args !== undefined) {
+    fail('使用 http 时不允许配置 args', 'args');
+  }
+  if (server.env !== undefined) {
+    fail('使用 http 时不允许配置 env', 'env');
+  }
+  return {
+    transport,
+    url,
+    args: [],
+    env: {},
+    headersEnv: { ...(server.headersEnv ?? {}) },
+    enabled: server.enabled ?? false,
+    required: server.required ?? false,
+    ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
+  };
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value !== null && typeof value === 'object') {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) {
+      deepFreeze(child);
+    }
+  }
+  return value;
+}
+
+function trimOrUndefined(value: string | undefined): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}

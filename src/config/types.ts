@@ -1,0 +1,162 @@
+/** 配置文件层级。 */
+export type ConfigLayerName = 'user' | 'project' | 'local' | 'explicit';
+
+/** 发现阶段得到的一个文件层。 */
+export interface ConfigLayer {
+  layer: ConfigLayerName;
+  /** 配置文件绝对路径。 */
+  filePath: string;
+  /** 该层相对路径字段的解析基准目录。 */
+  root: string;
+  /** 是否允许字面量 apiKey；仅用户级与本地覆盖层允许。 */
+  allowLiteralSecret: boolean;
+}
+
+/** 实际参与加载的配置文件来源。 */
+export interface ConfigSourceInfo {
+  layer: ConfigLayerName;
+  path: string;
+}
+
+/** 加载过程中产生的非致命提示。 */
+export interface ConfigWarning {
+  code: string;
+  message: string;
+}
+
+/** 模型连接定义；单层允许只写差异字段，合并后由 Resolve 校验完整性。 */
+export interface ModelConfig {
+  type?: string;
+  baseUrl?: string;
+  model?: string;
+  apiKey?: string;
+  apiKeyEnv?: string;
+}
+
+export interface AgentConfig {
+  system?: string;
+  maxSteps?: number;
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export interface SessionConfig {
+  storage?: 'memory' | 'file';
+  dir?: string;
+}
+
+export interface SkillsConfig {
+  dirs?: string[];
+  enabled?: string[];
+  disabled?: string[];
+}
+
+export interface McpServerConfig {
+  transport?: 'stdio' | 'http';
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+  headersEnv?: Record<string, string>;
+  enabled?: boolean;
+  required?: boolean;
+  timeoutMs?: number;
+}
+
+export interface McpConfig {
+  servers?: Record<string, McpServerConfig>;
+}
+
+/** 运行时预设：选择模型并可覆盖其他配置段。 */
+export interface ProfileConfig {
+  model?: string;
+  agent?: AgentConfig;
+  session?: SessionConfig;
+  skills?: SkillsConfig;
+  mcp?: McpConfig;
+}
+
+/** 单层归一化并合并后的配置数据；路径字段已转为绝对路径。 */
+export interface NormalizedConfig {
+  version?: 1;
+  defaultProfile?: string;
+  model?: string;
+  models?: Record<string, ModelConfig>;
+  profiles?: Record<string, ProfileConfig>;
+  agent?: AgentConfig;
+  session?: SessionConfig;
+  skills?: SkillsConfig;
+  mcp?: McpConfig;
+}
+
+export interface ResolvedModelConfig {
+  id: string;
+  type: string;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+}
+
+export interface ResolvedAgentConfig {
+  system?: string;
+  maxSteps: number;
+  maxTokens?: number;
+  temperature?: number;
+}
+
+export interface ResolvedSessionConfig {
+  storage: 'memory' | 'file';
+  dir: string;
+}
+
+export interface ResolvedSkillsConfig {
+  dirs: string[];
+  enabled: string[];
+  disabled: string[];
+}
+
+export interface ResolvedMcpServerConfig {
+  transport: 'stdio' | 'http';
+  command?: string;
+  args: string[];
+  env: Record<string, string>;
+  url?: string;
+  headersEnv: Record<string, string>;
+  enabled: boolean;
+  required: boolean;
+  timeoutMs?: number;
+}
+
+export interface ResolvedMcpConfig {
+  servers: Record<string, ResolvedMcpServerConfig>;
+}
+
+/** 合并、校验、解析后的只读配置；运行时装配的唯一输入。 */
+export interface ResolvedConfig {
+  version: 1;
+  profile?: string;
+  model: ResolvedModelConfig;
+  agent: ResolvedAgentConfig;
+  session: ResolvedSessionConfig;
+  skills: ResolvedSkillsConfig;
+  mcp: ResolvedMcpConfig;
+  sources: ConfigSourceInfo[];
+  warnings: ConfigWarning[];
+}
+
+export interface LoadHarnessConfigOptions {
+  /** 工作目录，默认 `process.cwd()`。 */
+  cwd?: string;
+  /** 用户 home 目录，默认 `os.homedir()`；测试可注入。 */
+  home?: string;
+  /** 环境变量来源，默认 `process.env`。 */
+  env?: NodeJS.ProcessEnv;
+  /** 显式指定配置文件；同时禁用自动发现。 */
+  configPath?: string;
+  /** CLI `--profile` 选择器，优先级最高。 */
+  profile?: string;
+  /** CLI `--model` 选择器，优先级最高。 */
+  model?: string;
+  /** 是否发现配置文件，默认 true；设为 false 时仅使用环境变量与内置默认值。 */
+  discover?: boolean;
+}
