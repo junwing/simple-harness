@@ -9,7 +9,7 @@
 
 - **定位**：可复用的库，提供 agent loop、工具系统、模型 Provider 抽象、会话管理与事件流。
 - **实现方式**：纯 TypeScript，**不使用任何现成的 agent harness / agent SDK 框架**。
-- **依赖策略**：**零运行时依赖**；运行时只用 Node 内置能力（`fetch`、`node:readline` 等）。
+- **依赖策略**：**零框架依赖**；运行时仅允许通用基础解析依赖 `yaml` 与 Node 内置能力（`fetch`、`node:readline`、`node:util` 等）。
 - **当前进度**：以第 8 节路线图与仓库实际代码为准；不要提前实现后续阶段。
 
 ## 2. 硬约束
@@ -17,7 +17,7 @@
 以下约束不可擅自放宽，确需调整时先征得用户同意并更新本文。
 
 1. **禁止使用现成 harness / agent 框架**：如 LangChain、LangGraph、Vercel AI SDK、OpenAI Agents SDK、Mastra、Claude Agent SDK、AutoGen、CrewAI 等。模型接口直接用 `fetch` 调用。
-2. **零运行时依赖**：`package.json` 的 `dependencies` 必须保持为空。`devDependencies` 仅允许 `typescript` 和 `@types/node`，新增任何依赖前必须先询问用户。
+2. **零框架依赖与最小运行时依赖**：运行时仅允许通用基础解析依赖 `yaml`；禁止引入任何业务相关或 Agent / Harness 框架类依赖，新增其他运行时依赖前必须先询问用户。`devDependencies` 仅允许 `typescript` 和 `@types/node`。
 3. **纯 ESM + 原生 TS 执行**：`"type": "module"`；依赖 Node 原生类型剥离能力运行 `.ts` 源码，因此：
    - 仅使用**可擦除**的 TS 语法：禁止 `enum`、`namespace`、构造函数参数属性、旧式装饰器；
    - 相对导入必须写 `.ts` 扩展名（由 `tsconfig` 在构建时改写为 `.js`）；
@@ -45,10 +45,12 @@
 
 ```
 types / errors
-   ↑        ↑
-tools   providers     session
-   ↑        ↑            ↑
-        agent
+   ↑        ↑          ↑
+ tools    session   config（errors + tools/schema）
+   ↑        ↑          ↑
+ agent   providers/registry
+      ↑        ↑
+   runtime/bootstrap
           ↑
          cli            (examples 仅依赖 src/index.ts)
 ```
@@ -57,12 +59,14 @@ tools   providers     session
 - `errors.ts`：错误类型。
 - `session.ts`：会话与消息历史（内存实现）。
 - `tools/`：工具注册表与轻量 JSON Schema 校验。
-- `providers/`：Provider 接口与 OpenAI 兼容实现（SSE 流式解析、工具调用聚合）。
+- `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile 与密钥解析；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
+- `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible`）。
 - `agent.ts`：核心 agent loop。
-- `cli.ts`：交互式 CLI，只依赖 `src/index.ts`。
+- `runtime/bootstrap.ts`：Composition Root，按 `ResolvedConfig` 装配 Provider、Session、Agent。
+- `cli.ts`：交互式 CLI，使用 `node:util.parseArgs` 解析参数，只做参数解析、配置加载与事件渲染。
 - 核心库不包含任何具体业务工具（文件、命令、网络等）。
 
-目标目录结构（M0–M4 逐步补齐）：
+目标目录结构：
 
 ```
 .
@@ -70,6 +74,10 @@ tools   providers     session
 ├── package.json
 ├── tsconfig.json
 ├── tsconfig.build.json
+├── .harness/
+│   └── config.example.yaml      # 项目级配置示例
+├── docs/
+│   └── config-design.md         # 配置方案设计
 ├── src/
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型
@@ -77,10 +85,14 @@ tools   providers     session
 │   ├── session.ts               # Session / InMemorySession
 │   ├── agent.ts                 # createAgent / Agent loop
 │   ├── cli.ts                   # CLI 入口
+│   ├── config/                  # 分层配置加载与解析
+│   ├── runtime/
+│   │   └── bootstrap.ts         # createHarnessFromConfig
 │   ├── tools/
 │   │   ├── registry.ts          # ToolRegistry
 │   │   └── schema.ts            # JSON Schema 轻量校验
 │   └── providers/
+│       ├── registry.ts          # ProviderRegistry
 │       └── openai-compatible.ts # OpenAI 兼容流式 Provider
 ├── test/                        # 与 src 镜像的单元/集成测试
 └── examples/                    # 可运行示例
@@ -249,14 +261,16 @@ Agent loop 约定：
 
 - `HarnessError extends Error`：基类，带 `code`。
 - `ProviderError extends HarnessError`：HTTP / 流解析等 Provider 层错误，附 `status` 等上下文。
+- `ConfigError extends HarnessError`：配置读取、解析、校验、引用解析与未启用功能错误，带稳定错误码与来源定位。
 
 错误信息应包含足够定位上下文，但绝不泄露密钥或完整凭据。
 
 ### 4.7 CLI
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
+- 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
+- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），再通过 `createHarnessFromConfig` 装配运行时；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
-- 配置从环境变量读取：`HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；缺必要配置时给出清晰错误并退出。
 - 支持 `/exit`、`/clear`；其余交互保持最小。
 - CLI 默认不内置任何文件/命令等有副作用的工具。
 
@@ -287,7 +301,7 @@ Agent loop 约定：
 
 ## 7. 扩展点
 
-- **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射，导出具体类；只向 `src/index.ts` 增加导出，不修改 `agent.ts`。
+- **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
 - **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
 

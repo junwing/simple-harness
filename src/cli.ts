@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { createAgent } from './agent.ts';
 import type { Agent } from './agent.ts';
 import { loadHarnessConfig } from './config/index.ts';
+import type { ResolvedConfig } from './config/index.ts';
 import { HarnessError } from './errors.ts';
-import { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
+import { createHarnessFromConfig } from './runtime/bootstrap.ts';
+import type { HarnessRuntime } from './runtime/bootstrap.ts';
 
 export interface CliConfig {
   baseUrl: string;
@@ -20,6 +22,78 @@ export interface TextWriter {
 export interface CliWriters {
   stdout: TextWriter;
   stderr: TextWriter;
+}
+
+/** 解析后的 CLI 选项。 */
+export interface CliArgs {
+  config?: string;
+  profile?: string;
+  model?: string;
+  help: boolean;
+}
+
+/** 手写用法说明，输出到 stdout 或错误路径的 stderr。 */
+export const CLI_USAGE = `用法：harness [选项]
+
+选项：
+  --config <path>   指定配置文件（跳过自动发现）
+  --profile <name>  选择运行时 profile
+  --model <id>      指定模型定义 id
+  -h, --help        显示帮助信息
+
+环境变量：
+  HARNESS_CONFIG、HARNESS_PROFILE、HARNESS_BASE_URL、HARNESS_MODEL、HARNESS_API_KEY
+`;
+
+/** 解析命令行参数；解析失败或选项值为空时抛出 `HarnessError`。 */
+export function parseCliArgs(argv: string[]): CliArgs {
+  let config: string | undefined;
+  let profile: string | undefined;
+  let model: string | undefined;
+  let help: boolean;
+  try {
+    const { values } = parseArgs({
+      args: argv,
+      options: {
+        config: { type: 'string' },
+        profile: { type: 'string' },
+        model: { type: 'string' },
+        help: { type: 'boolean', short: 'h' },
+      },
+      allowPositionals: false,
+      strict: true,
+    });
+    config = requireNonEmptyOption(values.config, '--config');
+    profile = requireNonEmptyOption(values.profile, '--profile');
+    model = requireNonEmptyOption(values.model, '--model');
+    help = values.help === true;
+  } catch (cause) {
+    if (cause instanceof HarnessError) {
+      throw cause;
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new HarnessError(`命令行参数解析失败：${detail}`, {
+      code: 'CLI_ARGS_INVALID',
+      cause,
+    });
+  }
+  return {
+    help,
+    ...(config !== undefined ? { config } : {}),
+    ...(profile !== undefined ? { profile } : {}),
+    ...(model !== undefined ? { model } : {}),
+  };
+}
+
+function requireNonEmptyOption(value: string | undefined, flag: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    throw new HarnessError(`选项 ${flag} 需要非空值`, { code: 'CLI_ARGS_INVALID' });
+  }
+  return trimmed;
 }
 
 /** 从环境变量读取 CLI 配置；缺少必要变量时抛出 `HarnessError`。 */
@@ -111,19 +185,38 @@ export async function runRepl(
 async function main(): Promise<void> {
   const writers: CliWriters = { stdout: process.stdout, stderr: process.stderr };
 
-  let config: CliConfig;
+  let args: CliArgs;
   try {
-    config = loadConfig(process.env);
+    args = parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    writers.stderr.write(`${message}\n${CLI_USAGE}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (args.help) {
+    writers.stdout.write(CLI_USAGE);
+    return;
+  }
+
+  let config: ResolvedConfig;
+  let runtime: HarnessRuntime;
+  try {
+    config = loadHarnessConfig({
+      ...(args.config !== undefined ? { configPath: args.config } : {}),
+      ...(args.profile !== undefined ? { profile: args.profile } : {}),
+      ...(args.model !== undefined ? { model: args.model } : {}),
+    });
+    runtime = createHarnessFromConfig(config);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     writers.stderr.write(`${message}\n`);
-    writers.stderr.write('请设置 HARNESS_BASE_URL、HARNESS_API_KEY、HARNESS_MODEL 后重试。\n');
     process.exitCode = 1;
     return;
   }
 
-  const agent = createAgent({ provider: new OpenAICompatibleProvider(config) });
-  writers.stderr.write(`模型：${config.model}（输入 /exit 退出，/clear 清空会话）\n`);
+  const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
+  writers.stderr.write(`模型：${config.model.model}${profileHint}（输入 /exit 退出，/clear 清空会话）\n`);
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
   const rl = createInterface({
@@ -139,7 +232,7 @@ async function main(): Promise<void> {
     rl.setPrompt('> ');
     rl.prompt();
     await runRepl(
-      agent,
+      runtime.agent,
       writers,
       (async function* () {
         for await (const line of rl) {

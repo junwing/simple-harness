@@ -44,6 +44,11 @@ export type { ValidationResult } from './tools/schema.ts';
 
 export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
 export type { OpenAICompatibleProviderOptions } from './providers/openai-compatible.ts';
+export { ProviderRegistry, createDefaultProviderRegistry } from './providers/registry.ts';
+export type { ProviderFactory, ProviderFactoryDeps } from './providers/registry.ts';
 
 export { createAgent } from './agent.ts';
 export type { Agent, AgentOptions } from './agent.ts';
+
+export { createHarnessFromConfig } from './runtime/bootstrap.ts';
+export type { CreateHarnessDeps, HarnessRuntime } from './runtime/bootstrap.ts';

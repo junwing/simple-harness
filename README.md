@@ -2,7 +2,7 @@
 
 一个从零实现的**通用 Agent 运行时库**（TypeScript），并附带一个轻量交互式 CLI。
 
-- **纯 TypeScript、零运行时依赖**：不使用 LangChain、Vercel AI SDK、OpenAI Agents SDK 等现成 agent 框架，运行时只依赖 Node 内置能力（`fetch`、`node:readline` 等）。
+- **纯 TypeScript、零框架依赖**：不使用 LangChain、Vercel AI SDK、OpenAI Agents SDK 等现成 agent 框架；运行时仅依赖 Node 内置能力与通用 YAML 解析器 `yaml`。
 - **核心能力**：Agent loop、工具注册与参数校验、OpenAI 兼容流式 Provider、会话历史、事件流与取消。
 - **可复用**：核心以库的形式导出，CLI 只是其中一种使用方式。
 
@@ -16,7 +16,7 @@
 ## 安装与常用命令
 
 ```bash
-pnpm install        # 安装开发依赖（仅 typescript 与 @types/node）
+pnpm install        # 安装依赖（typescript、@types/node 与 yaml）
 pnpm start          # 以源码方式启动 CLI，等价于 node src/cli.ts
 pnpm test           # 运行全部测试（node --test，不访问真实网络）
 pnpm typecheck      # 类型检查
@@ -31,15 +31,42 @@ node dist/cli.js
 
 ## 配置大模型
 
-模型接入使用 **OpenAI 兼容的 Chat Completions 流式接口**。CLI 从以下环境变量读取配置：
+模型接入使用 **OpenAI 兼容的 Chat Completions 流式接口**。配置优先级为：
 
-| 环境变量 | 必填 | 说明 |
-| --- | --- | --- |
-| `HARNESS_BASE_URL` | 是 | API 基础地址，例如 `https://api.openai.com/v1`（实际请求会拼接 `/chat/completions`） |
-| `HARNESS_API_KEY` | 是 | API 密钥，以 `Authorization: Bearer <key>` 发送 |
-| `HARNESS_MODEL` | 是 | 模型名，例如 `gpt-4o-mini` |
+```text
+CLI 参数 > 环境变量 > .harness/config.local.yaml > 项目 .harness/config.yaml > 用户 ~/.harness/config.yaml > 内置默认值
+```
 
-示例：
+完整示例见 [.harness/config.example.yaml](./.harness/config.example.yaml)，复制为 `.harness/config.yaml` 即可使用。个人覆盖与密钥放在 `.harness/config.local.yaml`（已 `.gitignore`）；项目级配置禁止明文 `apiKey`，请使用 `apiKeyEnv` 引用环境变量。
+
+```yaml
+version: 1
+defaultProfile: code
+
+profiles:
+  code:
+    model: main
+    agent:
+      maxSteps: 24
+
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://api.openai.com/v1
+    model: gpt-4o-mini
+    apiKeyEnv: HARNESS_API_KEY
+```
+
+CLI 选项：
+
+| 选项 | 说明 |
+| --- | --- |
+| `--config <path>` | 指定配置文件（跳过自动发现） |
+| `--profile <name>` | 选择 profile（切换模型与运行时参数） |
+| `--model <id>` | 指定模型定义 id |
+| `-h, --help` | 显示用法 |
+
+不使用配置文件时仍兼容环境变量：
 
 ```bash
 export HARNESS_BASE_URL="https://api.openai.com/v1"
@@ -49,12 +76,16 @@ export HARNESS_MODEL="gpt-4o-mini"
 pnpm start
 ```
 
+其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
+
 只要服务兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，就可以替换为其他服务地址和模型名。
 
 ## 使用 CLI
 
 ```bash
 pnpm start
+# 或指定配置文件 / profile / 模型定义
+pnpm start -- --profile code
 ```
 
 启动后直接输入问题并回车即可，模型文本会流式输出。内置命令：
@@ -65,7 +96,7 @@ pnpm start
 输出约定：
 
 - 模型回复文本写入 **stdout**；提示符、工具调用状态、错误与提示写入 **stderr**，方便将模型文本重定向到文件：`pnpm start > reply.txt`。
-- 缺少必要环境变量时会列出缺失项，并以退出码 `1` 退出。
+- 配置解析失败（文件缺失、校验错误、缺少必要环境变量等）会打印具体原因并以退出码 `1` 退出；`--help` 输出用法。
 - 单轮请求失败只打印 `[error] ...`，REPL 会继续接受下一条输入。
 - CLI 默认**不注册任何工具**，核心库也不内置文件 / Shell 等有副作用的工具。
 
@@ -169,8 +200,12 @@ node examples/custom-tool.ts
 | `agent.run(input, { signal })` | 执行一轮对话，返回 `AgentEvent` 异步迭代流 |
 | `ToolDefinition` / `ToolRegistry` | 工具定义与注册表（`register` / `get` / `list`） |
 | `InMemorySession` | 内存会话，提供 `id`、`messages`、`append`、`clear` |
+| `loadHarnessConfig(options)` | 加载分层 YAML / 环境变量 / CLI 配置，返回只读 `ResolvedConfig` |
+| `createHarnessFromConfig(config, deps)` | 按配置装配 `provider`、`session` 与 `agent`；可注入 `fetch`、`tools`、`registry` |
+| `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible`），可注册新类型 |
 | `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]` |
-| `HarnessError` / `ProviderError` | 框架错误基类与 Provider 层错误 |
+| `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
+| `redactConfig` | 生成脱敏后的配置副本，用于日志与错误展示 |
 
 `agent.run()` 的事件顺序：
 
@@ -191,12 +226,18 @@ src/
 ├── errors.ts                # HarnessError / ProviderError
 ├── session.ts               # Session / InMemorySession
 ├── agent.ts                 # createAgent / Agent loop
-├── cli.ts                   # 交互式 CLI
+├── cli.ts                   # 交互式 CLI（parseArgs + loadHarnessConfig + bootstrap）
+├── config/                  # 分层 YAML 配置：发现、解析、校验、合并、解析 profile 与密钥
+├── runtime/
+│   └── bootstrap.ts         # createHarnessFromConfig 运行时装配
 ├── tools/
 │   ├── registry.ts          # ToolRegistry
 │   └── schema.ts            # 轻量 JSON Schema 校验
 └── providers/
+    ├── registry.ts          # ProviderRegistry
     └── openai-compatible.ts # OpenAI 兼容流式 Provider
+.harness/
+└── config.example.yaml      # 项目级配置示例
 examples/
 └── custom-tool.ts           # 离线自定义工具示例
 test/                        # 单元测试与示例测试
@@ -204,4 +245,4 @@ test/                        # 单元测试与示例测试
 
 ## 当前范围
 
-当前版本聚焦最小可用的通用 Agent 运行时，以下内容**暂不支持**：Web UI、多 Agent 编排、MCP、会话持久化、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。
+当前版本支持分层 YAML 配置、多模型 profile 与 `openai-compatible` Provider。以下内容**暂不支持**：Web UI、多 Agent 编排、会话持久化（`session.storage` 仅支持 `memory`）、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。`skills` 与 `mcp` 配置段已预留结构，运行时能力尚未接入。
