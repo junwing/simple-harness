@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { InMemorySession } from './session.ts';
-import type { Session } from './session.ts';
+import { InMemorySession } from './session/index.ts';
+import type { Session } from './session/index.ts';
 import type { ToolRegistry } from './tools/registry.ts';
 import { validateValue } from './tools/schema.ts';
 import type {

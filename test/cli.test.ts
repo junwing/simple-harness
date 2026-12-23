@@ -10,7 +10,7 @@ import type { Agent } from '../src/agent.ts';
 import { loadConfig, parseCliArgs, runRepl, streamTurn } from '../src/cli.ts';
 import type { CliWriters } from '../src/cli.ts';
 import { HarnessError } from '../src/errors.ts';
-import { InMemorySession } from '../src/session.ts';
+import { InMemorySession } from '../src/session/index.ts';
 import type { AgentEvent } from '../src/types.ts';
 
 const workspace = fileURLToPath(new URL('..', import.meta.url));

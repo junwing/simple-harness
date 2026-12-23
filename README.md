@@ -80,6 +80,20 @@ pnpm start
 
 只要服务兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，就可以替换为其他服务地址和模型名。
 
+### 会话持久化
+
+`session.storage` 支持 `memory`（默认）与 `file`：
+
+```yaml
+session:
+  storage: file
+  dir: .harness/sessions
+```
+
+- `file` 存储会在会话目录下为每个会话生成 `<id>.jsonl`：首行是 meta 记录，其后逐条追加 message / `clear` 记录；`/clear` 追加 clear 标记而非截断文件，便于审计与回放。
+- 会话目录默认 `<projectRoot>/.harness/sessions`，已加入 `.gitignore`。
+- 回放时忽略末尾不完整记录与未知记录类型并告警，保证升级或异常中断后仍可继续使用。
+
 ## 使用 CLI
 
 ```bash
@@ -200,8 +214,9 @@ node examples/custom-tool.ts
 | `agent.run(input, { signal })` | 执行一轮对话，返回 `AgentEvent` 异步迭代流 |
 | `ToolDefinition` / `ToolRegistry` | 工具定义与注册表（`register` / `get` / `list`） |
 | `InMemorySession` | 内存会话，提供 `id`、`messages`、`append`、`clear` |
+| `FileSession` / `createSessionFactory` | JSONL 文件会话与按 `storage` 创建会话的工厂；`createHarnessFromConfig` 传入 `sessionId` 可续接已有文件会话 |
 | `loadHarnessConfig(options)` | 加载分层 YAML / 环境变量 / CLI 配置，返回只读 `ResolvedConfig` |
-| `createHarnessFromConfig(config, deps)` | 按配置装配 `provider`、`session` 与 `agent`；可注入 `fetch`、`tools`、`registry` |
+| `createHarnessFromConfig(config, deps)` | 按配置装配 `provider`、`session` 与 `agent`；可注入 `fetch`、`tools`、`registry`、`sessionId` |
 | `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible`），可注册新类型 |
 | `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]` |
 | `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
@@ -223,11 +238,15 @@ run_start → [step_start → text_delta* → (tool_start → tool_end)* → ste
 src/
 ├── index.ts                 # 公共 API 出口
 ├── types.ts                 # 消息、工具、Provider、事件类型
-├── errors.ts                # HarnessError / ProviderError
-├── session.ts               # Session / InMemorySession
+├── errors.ts                # HarnessError / ProviderError / ConfigError
 ├── agent.ts                 # createAgent / Agent loop
 ├── cli.ts                   # 交互式 CLI（parseArgs + loadHarnessConfig + bootstrap）
 ├── config/                  # 分层 YAML 配置：发现、解析、校验、合并、解析 profile 与密钥
+├── session/
+│   ├── types.ts             # Session / SessionFactory 接口
+│   ├── memory.ts            # InMemorySession
+│   ├── file.ts              # FileSession（JSONL 持久化）
+│   └── factory.ts           # createSessionFactory
 ├── runtime/
 │   └── bootstrap.ts         # createHarnessFromConfig 运行时装配
 ├── tools/
@@ -245,4 +264,4 @@ test/                        # 单元测试与示例测试
 
 ## 当前范围
 
-当前版本支持分层 YAML 配置、多模型 profile 与 `openai-compatible` Provider。以下内容**暂不支持**：Web UI、多 Agent 编排、会话持久化（`session.storage` 仅支持 `memory`）、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。`skills` 与 `mcp` 配置段已预留结构，运行时能力尚未接入。
+当前版本支持分层 YAML 配置、多模型 profile、`openai-compatible` Provider 与 JSONL 文件会话持久化。以下内容**暂不支持**：Web UI、多 Agent 编排、数据库形式的会话存储、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。`skills` 与 `mcp` 配置段已预留结构，运行时能力尚未接入。

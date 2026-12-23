@@ -55,16 +55,8 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
   }
 
   const sessionData = data.session ?? {};
-  const storage = sessionData.storage ?? 'memory';
-  if (storage === 'file') {
-    throw new ConfigError('会话持久化（session.storage: file）尚未启用，请使用 memory', {
-      code: 'CONFIG_FEATURE_NOT_ENABLED',
-      fieldPath: 'session.storage',
-      source: lookupOrigin(context.origins, 'session.storage') ?? lookupOrigin(context.origins, 'session'),
-    });
-  }
   const session: ResolvedSessionConfig = {
-    storage,
+    storage: sessionData.storage ?? 'memory',
     dir: sessionData.dir ?? path.join(context.projectRoot, '.harness', 'sessions'),
   };
 

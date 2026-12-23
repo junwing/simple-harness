@@ -57,7 +57,7 @@ types / errors
 
 - `types.ts`：核心数据类型（消息、内容块、工具、Provider、事件）。
 - `errors.ts`：错误类型。
-- `session.ts`：会话与消息历史（内存实现）。
+- `session/`：`Session` 接口、`InMemorySession`、JSONL `FileSession` 与 `SessionFactory`（按 `storage` 创建或回放会话）。
 - `tools/`：工具注册表与轻量 JSON Schema 校验。
 - `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile 与密钥解析；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
 - `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible`）。
@@ -82,7 +82,11 @@ types / errors
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型
 │   ├── errors.ts                # 错误定义
-│   ├── session.ts               # Session / InMemorySession
+│   ├── session/
+│   │   ├── types.ts             # Session / SessionFactory
+│   │   ├── memory.ts            # InMemorySession
+│   │   ├── file.ts              # FileSession（JSONL）
+│   │   └── factory.ts           # createSessionFactory
 │   ├── agent.ts                 # createAgent / Agent loop
 │   ├── cli.ts                   # CLI 入口
 │   ├── config/                  # 分层配置加载与解析
@@ -207,10 +211,19 @@ export interface Session {
 }
 
 export class InMemorySession implements Session {}
+
+export class FileSession implements Session {}
+
+export interface SessionFactory {
+  open(options?: { id?: string }): Session;
+}
 ```
 
 - 保存完整消息历史（含 system 之外的所有 user/assistant 消息）。
 - 不做自动上下文压缩或裁剪；这是明确的非目标，不要顺手实现。
+- `session.storage` 支持 `memory`（默认）与 `file`；`bootstrap` 通过 `createSessionFactory` 按配置选择实现，传入 `sessionId` 可续接已有会话。
+- `FileSession` 文件布局：`<session.dir>/<sessionId>.jsonl`，首行为 `meta` 记录（version、id、createdAt、model、profile、cwd），其后追加 `message` / `clear` 记录；`clear()` 追加标记而不截断文件。
+- 回放容错：忽略末尾不完整记录与无法解析/未知类型的记录并告警；会话 id 需为安全文件名（禁止路径分隔符）。
 
 ### 4.5 Agent 与事件
 
@@ -310,7 +323,7 @@ Agent loop 约定：
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | M0 工程基线 | `package.json`、`tsconfig.json`、`tsconfig.build.json`、`.gitignore`、一个冒烟测试 | `pnpm typecheck` 与 `pnpm test` 通过 |
-| M1 核心与工具系统 | `types.ts`、`errors.ts`、`session.ts`、`tools/registry.ts`、`tools/schema.ts` 及测试 | 校验器、注册表、会话行为均有单测 |
+| M1 核心与工具系统 | `types.ts`、`errors.ts`、`session/`、`tools/registry.ts`、`tools/schema.ts` 及测试 | 校验器、注册表、会话行为均有单测 |
 | M2 Provider | Provider 接口（`types.ts`）与 `OpenAICompatibleProvider`：SSE 流解析、工具调用分片聚合、错误映射 | 注入 fake `fetch` 的测试覆盖文本流、工具调用、非 2xx、中断 |
 | M3 Agent loop | `agent.ts`、`createAgent`、事件流、`maxSteps`、工具错误回填、取消 | 注入 fake `Provider` 的测试覆盖：纯文本、单/多工具调用、工具报错、`maxSteps`、会话多轮保持、abort |
 | M4 CLI | 交互式 REPL、环境变量配置、流式渲染、`/exit` `/clear` | 类型检查与单测通过；人工验证可对接 OpenAI 兼容端点 |
@@ -325,7 +338,7 @@ Agent loop 约定：
 - Web / 桌面 UI
 - 多 Agent 编排、subagent、任务分解
 - MCP 协议
-- 会话持久化（数据库/文件）
+- 数据库形式的会话存储（当前仅支持 JSONL 文件会话）
 - 权限审批系统
 - 上下文压缩、摘要、历史裁剪
 - 工具并行执行

@@ -36,7 +36,7 @@ agent:
   maxTokens: 4096
   temperature: 0.7
 
-# 会话存储预留：当前仅支持 memory，file 将在持久化阶段启用
+# 会话存储：memory（默认）或 file（每个会话一个 JSONL 文件）
 session:
   storage: memory
   dir: .harness/sessions

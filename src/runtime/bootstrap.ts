@@ -1,11 +1,10 @@
 import { createAgent } from '../agent.ts';
 import type { Agent } from '../agent.ts';
 import type { ResolvedConfig } from '../config/types.ts';
-import { HarnessError } from '../errors.ts';
 import { createDefaultProviderRegistry } from '../providers/registry.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
-import { InMemorySession } from '../session.ts';
-import type { Session } from '../session.ts';
+import { createSessionFactory } from '../session/index.ts';
+import type { Session } from '../session/index.ts';
 import type { ToolRegistry } from '../tools/registry.ts';
 import type { Provider } from '../types.ts';
 
@@ -15,6 +14,12 @@ export interface CreateHarnessDeps {
   tools?: ToolRegistry;
   /** 可替换的 Provider 注册表；默认使用内置注册表。 */
   registry?: ProviderRegistry;
+  /** 续接已有会话时传入 id；不传则创建新会话（供后续 `--session` 使用）。 */
+  sessionId?: string;
+  /** 写入会话元数据的当前工作目录，默认 `process.cwd()`。 */
+  cwd?: string;
+  /** 会话回放告警输出，默认输出到 console.warn。 */
+  warn?: (message: string) => void;
 }
 
 /** 根据已解析配置装配出的运行时对象。 */
@@ -34,7 +39,7 @@ export function createHarnessFromConfig(
 ): HarnessRuntime {
   const registry = deps.registry ?? createDefaultProviderRegistry();
   const provider = registry.create(config.model, deps.fetch !== undefined ? { fetch: deps.fetch } : {});
-  const session = createSession(config);
+  const session = createSession(config, deps);
   const agent = createAgent({
     provider,
     session,
@@ -47,12 +52,16 @@ export function createHarnessFromConfig(
   return { agent, provider, session };
 }
 
-function createSession(config: ResolvedConfig): Session {
-  if (config.session.storage === 'memory') {
-    return new InMemorySession();
-  }
-  // Resolve 阶段已拦截尚未启用的存储类型，这里保留兜底检查。
-  throw new HarnessError(`不支持的会话存储：${String(config.session.storage)}`, {
-    code: 'CONFIG_FEATURE_NOT_ENABLED',
+function createSession(config: ResolvedConfig, deps: CreateHarnessDeps): Session {
+  const factory = createSessionFactory({
+    storage: config.session.storage,
+    dir: config.session.dir,
+    meta: {
+      model: config.model.model,
+      ...(config.profile !== undefined ? { profile: config.profile } : {}),
+      cwd: deps.cwd ?? process.cwd(),
+    },
+    ...(deps.warn !== undefined ? { warn: deps.warn } : {}),
   });
+  return factory.open(deps.sessionId !== undefined ? { id: deps.sessionId } : undefined);
 }

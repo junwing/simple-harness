@@ -35,8 +35,16 @@ export type {
   ResolvedSkillsConfig,
 } from './config/index.ts';
 
-export { InMemorySession } from './session.ts';
-export type { Session } from './session.ts';
+export { FileSession, InMemorySession, createSessionFactory } from './session/index.ts';
+export type {
+  FileSessionOptions,
+  Session,
+  SessionFactory,
+  SessionFactoryOptions,
+  SessionMeta,
+  SessionMetaContext,
+  SessionOpenOptions,
+} from './session/index.ts';
 
 export { ToolRegistry } from './tools/registry.ts';
 export { validateValue } from './tools/schema.ts';

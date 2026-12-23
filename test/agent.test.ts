@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createAgent } from '../src/agent.ts';
 import { ProviderError } from '../src/errors.ts';
-import { InMemorySession } from '../src/session.ts';
+import { InMemorySession } from '../src/session/index.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import type {
   AgentEvent,

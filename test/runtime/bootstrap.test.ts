@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -9,7 +9,7 @@ import { HarnessError } from '../../src/errors.ts';
 import { OpenAICompatibleProvider } from '../../src/providers/openai-compatible.ts';
 import { ProviderRegistry } from '../../src/providers/registry.ts';
 import { createHarnessFromConfig } from '../../src/runtime/bootstrap.ts';
-import { InMemorySession } from '../../src/session.ts';
+import { FileSession, InMemorySession } from '../../src/session/index.ts';
 import { ToolRegistry } from '../../src/tools/registry.ts';
 import type { Provider, ToolDefinition } from '../../src/types.ts';
 
@@ -205,6 +205,68 @@ models:
   assert.equal(await collectText(runtime.agent, 'go'), 'done');
   assert.deepEqual(executed, ['ping']);
   assert.equal(runtime.session.messages.length, 4);
+});
+
+test('bootstrap 在 file 存储下写入 JSONL 并支持 sessionId 续接回放', async (t) => {
+  const ws = createWorkspace(t);
+  writeProjectConfig(
+    ws,
+    `defaultProfile: main
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://file.example.test/v1
+    model: file-model
+    apiKeyEnv: TEST_API_KEY
+profiles:
+  main:
+    model: m1
+session:
+  storage: file
+  dir: .harness/sessions
+`,
+  );
+  const env: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key' };
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  assert.equal(config.session.storage, 'file');
+
+  const { fetch: firstFetch } = createFakeFetch();
+  const first = createHarnessFromConfig(config, {
+    fetch: firstFetch,
+    sessionId: 'resume-1',
+    cwd: ws.project,
+  });
+  assert.ok(first.session instanceof FileSession);
+  assert.equal(first.session.id, 'resume-1');
+  assert.equal(await collectText(first.agent, 'first'), 'hello');
+  assert.equal(first.session.messages.length, 2);
+
+  const sessionPath = path.join(ws.project, '.harness', 'sessions', 'resume-1.jsonl');
+  const records = readFileSync(sessionPath, 'utf8')
+    .trimEnd()
+    .split('\n')
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  assert.equal(records.length, 3);
+  assert.equal(records[0]?.type, 'meta');
+  assert.equal(records[0]?.id, 'resume-1');
+  assert.equal(records[0]?.model, 'file-model');
+  assert.equal(records[0]?.profile, 'main');
+  assert.equal(records[0]?.cwd, ws.project);
+
+  const { fetch: resumedFetch, requests } = createFakeFetch();
+  const resumed = createHarnessFromConfig(config, {
+    fetch: resumedFetch,
+    sessionId: 'resume-1',
+    cwd: ws.project,
+  });
+  assert.deepEqual(resumed.session.messages, first.session.messages);
+  assert.equal(await collectText(resumed.agent, 'second'), 'hello');
+  assert.equal(resumed.session.messages.length, 4);
+  assert.deepEqual(requests[0]?.body.messages, [
+    { role: 'user', content: 'first' },
+    { role: 'assistant', content: 'hello' },
+    { role: 'user', content: 'second' },
+  ]);
 });
 
 test('未注册的 Provider 类型在装配阶段报 CONFIG_PROVIDER_NOT_FOUND', (t) => {

@@ -412,7 +412,7 @@ test('密钥：用户层明文可用、HARNESS_API_KEY 兜底且 redactConfig �
   assert.equal(declaredMissing.fieldPath, 'models.main.apiKeyEnv');
 });
 
-test('未知字段、类型错误、版本与未启用功能给出稳定错误码', (t) => {
+test('未知字段、类型错误与版本给出稳定错误码', (t) => {
   const ws = createWorkspace(t);
 
   userConfig(ws, `${MODEL_BLOCK}foo: bar
@@ -449,15 +449,6 @@ test('未知字段、类型错误、版本与未启用功能给出稳定错误�
     'CONFIG_VERSION_UNSUPPORTED',
   );
   assert.equal(unsupported.fieldPath, 'version');
-
-  userConfig(ws, `${MODEL_BLOCK}session:
-  storage: file
-`);
-  const feature = assertConfigError(
-    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
-    'CONFIG_FEATURE_NOT_ENABLED',
-  );
-  assert.equal(feature.fieldPath, 'session.storage');
 });
 
 test('YAML 重复键与自定义标签在解析阶段被拒绝', (t) => {

@@ -141,9 +141,9 @@ agent:
   maxTokens: 4096
   temperature: 0.7
 
-# 会话存储预留
+# 会话存储
 session:
-  storage: memory        # memory | file（file 随持久化阶段启用）
+  storage: memory        # memory | file（file 使用 JSONL 持久化）
   dir: .harness/sessions
 
 # Skills 能力预留
@@ -219,7 +219,7 @@ mcp:
 | `CONFIG_VERSION_UNSUPPORTED` | 不支持的 `version` |
 | `CONFIG_PROFILE_NOT_FOUND` / `CONFIG_MODEL_NOT_FOUND` / `CONFIG_MODEL_MISSING` | 引用解析失败 |
 | `CONFIG_SECRET_IN_PROJECT` / `CONFIG_SECRET_MISSING` | 密钥策略违规或缺失 |
-| `CONFIG_FEATURE_NOT_ENABLED` | 使用尚未启用的取值（如持久化未上线时的 `storage: file`） |
+| `CONFIG_FEATURE_NOT_ENABLED` | 使用尚未启用的能力取值（预留给后续 Skills / MCP 阶段） |
 
 ## 4. 模块划分
 
@@ -325,7 +325,7 @@ export function createHarnessFromConfig(
 装配步骤：
 
 1. `ProviderRegistry.get(config.model.type).create(config.model, deps)` → `Provider`（内置 `openai-compatible` 包装现有类）。
-2. `SessionFactory` 按 `session.storage` 创建 `Session`（当前仅 `memory`；`file` 待持久化阶段注册）。
+2. `SessionFactory` 按 `session.storage` 创建 `Session`（`memory` → `InMemorySession`，`file` → `FileSession`）；传入 `sessionId` 时可回放已有文件会话。
 3. `ToolRegistry` 注册内置工具（当前无内置工具，保留扩展口）+ 未来 Skills / MCP 注册的工具。
 4. `createAgent({ provider, session, tools, ...config.agent })`。
 5. CLI 只做参数解析与事件渲染，不再直接拼装 Provider（解除 [cli.ts](../src/cli.ts) 对具体 Provider 类的直接依赖）。
@@ -341,7 +341,7 @@ export function createHarnessFromConfig(
 
 ### 5.5 会话持久化预留细节
 
-- `session.storage` 当前枚举 `memory | file`：P1/P2 阶段对 `file` 报 `CONFIG_FEATURE_NOT_ENABLED`，P3 注册实现后放行。
+- `session.storage` 枚举 `memory | file`：配置层始终接受两者，装配阶段由 `SessionFactory` 按取值选择 `InMemorySession` 或 `FileSession`。
 - 文件布局：`<session.dir>/<sessionId>.jsonl`，每行一个 JSON 记录，首行为 `{"type":"meta","version":1,"id","createdAt","model","profile","cwd"}`，其后为 `{"type":"message","message":...}`；`clear()` 追加 `{"type":"clear"}` 标记而非截断文件，便于审计与回放。
 - `SessionFactory.open({ id? })`：不传 id 新建 UUID 会话；传 id 加载已有会话（为后续 `--session` 续接做准备）。
 - 回放容错：忽略末尾不完整行并告警；遇到未知记录类型跳过并告警，保证升级兼容。
