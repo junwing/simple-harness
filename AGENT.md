@@ -46,10 +46,10 @@
 ```
 types / errors
    ↑        ↑          ↑
- tools    session   config（errors + tools/schema）
+ tools    session    config（errors + tools/schema）
    ↑        ↑          ↑
- agent   providers/registry
-      ↑        ↑
+ agent   providers/registry   skills / mcp
+      ↑        ↑                   ↑
    runtime/bootstrap
           ↑
          cli            (examples 仅依赖 src/index.ts)
@@ -60,10 +60,12 @@ types / errors
 - `session/`：`Session` 接口、`InMemorySession`、JSONL `FileSession` 与 `SessionFactory`（按 `storage` 创建或回放会话）。
 - `tools/`：工具注册表与轻量 JSON Schema 校验。
 - `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile 与密钥解析；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
-- `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible`）。
+- `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible` 与 `anthropic`）。
+- `skills/`：`SkillRegistry` 扫描 `<skill>/SKILL.md` 与可选 `tools.mjs`，产出提示词片段和 `skill__<name>__<tool>` 工具。
+- `mcp/`：`McpManager`、最小 JSON-RPC 2.0 客户端与 stdio / HTTP 传输，产出 `mcp__<serverId>__<tool>` 工具。
 - `agent.ts`：核心 agent loop。
-- `runtime/bootstrap.ts`：Composition Root，按 `ResolvedConfig` 装配 Provider、Session、Agent。
-- `cli.ts`：交互式 CLI，使用 `node:util.parseArgs` 解析参数，只做参数解析、配置加载与事件渲染。
+- `runtime/bootstrap.ts`：异步 Composition Root，按 `ResolvedConfig` 装配 Provider、Session、Skills / MCP 工具与 Agent，并通过 `runtime.close()` 关闭 MCP 连接。
+- `cli.ts`：交互式 CLI，使用 `node:util.parseArgs` 解析参数，只做参数解析、配置加载、运行时启动/关闭与事件渲染。
 - 核心库不包含任何具体业务工具（文件、命令、网络等）。
 
 目标目录结构：
@@ -90,14 +92,28 @@ types / errors
 │   ├── agent.ts                 # createAgent / Agent loop
 │   ├── cli.ts                   # CLI 入口
 │   ├── config/                  # 分层配置加载与解析
+│   ├── skills/
+│   │   ├── types.ts             # Skill 类型
+│   │   ├── registry.ts          # SkillRegistry
+│   │   └── index.ts
+│   ├── mcp/
+│   │   ├── types.ts             # MCP 传输抽象
+│   │   ├── protocol.ts          # JSON-RPC 辅助
+│   │   ├── client.ts            # McpClient
+│   │   ├── stdio.ts             # stdio 传输
+│   │   ├── http.ts              # HTTP 传输
+│   │   ├── manager.ts           # McpManager
+│   │   └── index.ts
 │   ├── runtime/
-│   │   └── bootstrap.ts         # createHarnessFromConfig
+│   │   └── bootstrap.ts         # createHarnessFromConfig（异步）
 │   ├── tools/
 │   │   ├── registry.ts          # ToolRegistry
 │   │   └── schema.ts            # JSON Schema 轻量校验
 │   └── providers/
 │       ├── registry.ts          # ProviderRegistry
-│       └── openai-compatible.ts # OpenAI 兼容流式 Provider
+│       ├── sse.ts               # 共享 SSE 解析
+│       ├── openai-compatible.ts # OpenAI 兼容流式 Provider
+│       └── anthropic.ts         # Anthropic Messages 流式 Provider
 ├── test/                        # 与 src 镜像的单元/集成测试
 └── examples/                    # 可运行示例
 ```
@@ -198,7 +214,8 @@ export interface Provider {
 
 - Provider 自身持有端点、模型名、密钥等配置；不在 `ChatRequest` 中传模型配置。
 - 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
-- 首个实现：`OpenAICompatibleProvider`，配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
+- 内置实现：`OpenAICompatibleProvider`（Chat Completions）与 `AnthropicProvider`（Messages API），配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试；SSE 解析共享 `providers/sse.ts`。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
+- `ProviderRegistry` 按模型 `type` 创建实例；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 
 ### 4.4 Session
 
@@ -275,6 +292,7 @@ Agent loop 约定：
 - `HarnessError extends Error`：基类，带 `code`。
 - `ProviderError extends HarnessError`：HTTP / 流解析等 Provider 层错误，附 `status` 等上下文。
 - `ConfigError extends HarnessError`：配置读取、解析、校验、引用解析与未启用功能错误，带稳定错误码与来源定位。
+- Skills / MCP 错误同样使用 `HarnessError` 稳定错误码：`SKILL_NAME_CONFLICT`、`SKILL_TOOL_CONFLICT`、`MCP_SERVER_REQUIRED_FAILED`、`MCP_RPC_ERROR`、`MCP_TIMEOUT`、`MCP_TRANSPORT_CLOSED`、`MCP_TOOL_ERROR` 等。
 
 错误信息应包含足够定位上下文，但绝不泄露密钥或完整凭据。
 
@@ -282,10 +300,10 @@ Agent loop 约定：
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
-- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），再通过 `createHarnessFromConfig` 装配运行时；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`。
+- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），再 `await createHarnessFromConfig` 装配运行时；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
 - 支持 `/exit`、`/clear`；其余交互保持最小。
-- CLI 默认不内置任何文件/命令等有副作用的工具。
+- CLI 自身不内置任何文件/命令等有副作用的工具；启用的 Skills / MCP 工具由 bootstrap 注册。
 
 ## 5. 开发命令
 
@@ -316,6 +334,8 @@ Agent loop 约定：
 
 - **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
 - **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
+- **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；工具命名空间 `skill__<name>__<tool>`，由 `SkillRegistry` 加载并注入 system 提示词。
+- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 启动连接；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
 
 ## 8. 路线图与验收标准
@@ -337,7 +357,6 @@ Agent loop 约定：
 
 - Web / 桌面 UI
 - 多 Agent 编排、subagent、任务分解
-- MCP 协议
 - 数据库形式的会话存储（当前仅支持 JSONL 文件会话）
 - 权限审批系统
 - 上下文压缩、摘要、历史裁剪

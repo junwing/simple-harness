@@ -9,6 +9,7 @@ import { HarnessError } from '../../src/errors.ts';
 import { OpenAICompatibleProvider } from '../../src/providers/openai-compatible.ts';
 import { ProviderRegistry } from '../../src/providers/registry.ts';
 import { createHarnessFromConfig } from '../../src/runtime/bootstrap.ts';
+import type { HarnessRuntime } from '../../src/runtime/bootstrap.ts';
 import { FileSession, InMemorySession } from '../../src/session/index.ts';
 import { ToolRegistry } from '../../src/tools/registry.ts';
 import type { Provider, ToolDefinition } from '../../src/types.ts';
@@ -105,7 +106,7 @@ agent:
   system: 基础系统提示
 `;
 
-async function collectText(agent: ReturnType<typeof createHarnessFromConfig>['agent'], input: string): Promise<string> {
+async function collectText(agent: HarnessRuntime['agent'], input: string): Promise<string> {
   let text = '';
   for await (const event of agent.run(input)) {
     if (event.type === 'text_delta') {
@@ -122,7 +123,7 @@ test('bootstrap 按配置装配 Provider / Session / Agent，并随 profile 切�
 
   const { fetch: fakeFetch, requests } = createFakeFetch();
   const firstConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
-  const first = createHarnessFromConfig(firstConfig, { fetch: fakeFetch });
+  const first = await createHarnessFromConfig(firstConfig, { fetch: fakeFetch });
 
   assert.ok(first.provider instanceof OpenAICompatibleProvider);
   assert.ok(first.session instanceof InMemorySession);
@@ -137,7 +138,7 @@ test('bootstrap 按配置装配 Provider / Session / Agent，并随 profile 切�
   ]);
 
   const secondConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env, profile: 'p2' });
-  const second = createHarnessFromConfig(secondConfig, { fetch: fakeFetch });
+  const second = await createHarnessFromConfig(secondConfig, { fetch: fakeFetch });
   assert.equal(await collectText(second.agent, 'again'), 'hello');
   assert.equal(requests[1]?.url, 'https://b.example.test/v1/chat/completions');
   assert.equal(requests[1]?.body.model, 'model-b');
@@ -198,13 +199,14 @@ models:
     home: ws.home,
     env: { TEST_API_KEY: 'fake-key' },
   });
-  const runtime = createHarnessFromConfig(config, { registry, tools });
+  const runtime = await createHarnessFromConfig(config, { registry, tools });
 
   assert.equal(runtime.provider, fakeProvider);
   assert.deepEqual(executed, []);
   assert.equal(await collectText(runtime.agent, 'go'), 'done');
   assert.deepEqual(executed, ['ping']);
   assert.equal(runtime.session.messages.length, 4);
+  await runtime.close();
 });
 
 test('bootstrap 在 file 存储下写入 JSONL 并支持 sessionId 续接回放', async (t) => {
@@ -231,7 +233,7 @@ session:
   assert.equal(config.session.storage, 'file');
 
   const { fetch: firstFetch } = createFakeFetch();
-  const first = createHarnessFromConfig(config, {
+  const first = await createHarnessFromConfig(config, {
     fetch: firstFetch,
     sessionId: 'resume-1',
     cwd: ws.project,
@@ -254,7 +256,7 @@ session:
   assert.equal(records[0]?.cwd, ws.project);
 
   const { fetch: resumedFetch, requests } = createFakeFetch();
-  const resumed = createHarnessFromConfig(config, {
+  const resumed = await createHarnessFromConfig(config, {
     fetch: resumedFetch,
     sessionId: 'resume-1',
     cwd: ws.project,
@@ -267,9 +269,247 @@ session:
     { role: 'assistant', content: 'hello' },
     { role: 'user', content: 'second' },
   ]);
+  await first.close();
+  await resumed.close();
 });
 
-test('未注册的 Provider 类型在装配阶段报 CONFIG_PROVIDER_NOT_FOUND', (t) => {
+test('bootstrap 将 Skills 提示词注入 system 并把技能工具暴露给模型', async (t) => {
+  const ws = createWorkspace(t);
+  const skillsRoot = path.join(ws.project, '.harness', 'skills');
+  const demoDir = path.join(skillsRoot, 'demo');
+  mkdirSync(demoDir, { recursive: true });
+  writeFileSync(
+    path.join(demoDir, 'SKILL.md'),
+    `---
+name: demo
+description: 演示技能
+---
+演示技能说明。
+`,
+    'utf8',
+  );
+  writeFileSync(
+    path.join(demoDir, 'tools.mjs'),
+    `export const tools = [
+  {
+    name: 'ping',
+    description: '返回 pong',
+    inputSchema: { type: 'object' },
+    execute: () => 'pong',
+  },
+];
+`,
+    'utf8',
+  );
+  writeProjectConfig(
+    ws,
+    `defaultProfile: main
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://skills.example.test/v1
+    model: skill-model
+    apiKeyEnv: TEST_API_KEY
+profiles:
+  main:
+    model: m1
+agent:
+  system: 基础提示
+skills:
+  enabled: [demo]
+  dirs:
+    - ${JSON.stringify(skillsRoot)}
+`,
+  );
+
+  const requests: CapturedRequest[] = [];
+  let callCount = 0;
+  const fakeFetch = (async (input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    requests.push({
+      url: String(input),
+      authorization: new Headers(init?.headers).get('authorization'),
+      body,
+    });
+    callCount += 1;
+    if (callCount === 1) {
+      return sseResponse([
+        dataLine({
+          choices: [
+            {
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: 'call_skill',
+                    function: { name: 'skill__demo__ping', arguments: '{}' },
+                  },
+                ],
+              },
+              finish_reason: 'tool_calls',
+            },
+          ],
+        }),
+        'data: [DONE]\n\n',
+      ]);
+    }
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  const config = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: { TEST_API_KEY: 'secret-key' },
+  });
+  const tools = new ToolRegistry();
+  const runtime = await createHarnessFromConfig(config, { fetch: fakeFetch, tools });
+  const events: Array<{ type: string; result?: { content: string } }> = [];
+  for await (const event of runtime.agent.run('go')) {
+    events.push(event);
+  }
+
+  assert.equal(runtime.session.messages.length, 4);
+  assert.equal(events.some((event) => event.type === 'tool_end' && event.result?.content === 'pong'), true);
+  assert.equal(requests.length, 2);
+  const firstMessages = requests[0]?.body.messages as Array<{ role: string; content: unknown }>;
+  assert.deepEqual(firstMessages[0], {
+    role: 'system',
+    content: '基础提示\n\n## demo\n演示技能\n\n演示技能说明。',
+  });
+  const firstTools = requests[0]?.body.tools as Array<{ function?: { name?: string } }>;
+  assert.equal(firstTools[0]?.function?.name, 'skill__demo__ping');
+  assert.ok(tools.get('skill__demo__ping'));
+  await runtime.close();
+});
+
+test('bootstrap 通过 HTTP MCP 服务注册工具并参与 agent 执行', async (t) => {
+  const ws = createWorkspace(t);
+  writeProjectConfig(
+    ws,
+    `defaultProfile: main
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://mcp-provider.example.test/v1
+    model: mcp-model
+    apiKeyEnv: TEST_API_KEY
+profiles:
+  main:
+    model: m1
+mcp:
+  servers:
+    remote:
+      transport: http
+      url: https://mcp.example.test/rpc
+      headersEnv:
+        Authorization: MCP_TOKEN
+      enabled: true
+      required: true
+      timeoutMs: 1000
+`,
+  );
+
+  const mcpMethods: string[] = [];
+  let providerCalls = 0;
+  const fakeFetch = (async (input, init) => {
+    const url = String(input);
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (url.endsWith('/chat/completions')) {
+      providerCalls += 1;
+      if (providerCalls === 1) {
+        return sseResponse([
+          dataLine({
+            choices: [
+              {
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: 'call_mcp',
+                      function: { name: 'mcp__remote__echo', arguments: '{"text":"hello"}' },
+                    },
+                  ],
+                },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          }),
+          'data: [DONE]\n\n',
+        ]);
+      }
+      return sseResponse([
+        dataLine({ choices: [{ delta: { content: '完成' }, finish_reason: 'stop' }] }),
+        'data: [DONE]\n\n',
+      ]);
+    }
+    if (url !== 'https://mcp.example.test/rpc') {
+      throw new Error(`unexpected url: ${url}`);
+    }
+    mcpMethods.push(String(body.method));
+    if (body.method === 'initialize') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock' } },
+      });
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          tools: [
+            {
+              name: 'echo',
+              description: '远端回显',
+              inputSchema: {
+                type: 'object',
+                properties: { text: { type: 'string' } },
+                required: ['text'],
+              },
+            },
+          ],
+        },
+      });
+    }
+    if (body.method === 'tools/call') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { content: [{ type: 'text', text: 'remote:hello' }] },
+      });
+    }
+    return new Response('unexpected', { status: 400 });
+  }) satisfies typeof fetch;
+
+  const env: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key', MCP_TOKEN: 'token-123' };
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  const tools = new ToolRegistry();
+  const runtime = await createHarnessFromConfig(config, { fetch: fakeFetch, tools, env });
+  const events: Array<{ type: string; result?: { content: string } }> = [];
+  for await (const event of runtime.agent.run('go')) {
+    events.push(event);
+  }
+
+  assert.equal(events.some((event) => event.type === 'tool_end' && event.result?.content === 'remote:hello'), true);
+  assert.deepEqual(mcpMethods, [
+    'initialize',
+    'notifications/initialized',
+    'tools/list',
+    'tools/call',
+  ]);
+  assert.deepEqual(tools.list().map((tool) => tool.name), ['mcp__remote__echo']);
+  assert.equal(runtime.session.messages.length, 4);
+  await runtime.close();
+});
+
+test('未注册的 Provider 类型在装配阶段报 CONFIG_PROVIDER_NOT_FOUND', async (t) => {
   const ws = createWorkspace(t);
   writeProjectConfig(
     ws,
@@ -288,14 +528,11 @@ models:
     env: { TEST_API_KEY: 'some-key' },
   });
 
-  assert.throws(
-    () => createHarnessFromConfig(config),
-    (error: unknown) => {
-      assert.ok(error instanceof HarnessError);
-      assert.equal(error.code, 'CONFIG_PROVIDER_NOT_FOUND');
-      assert.match(error.message, /unregistered/);
-      assert.match(error.message, /openai-compatible/);
-      return true;
-    },
-  );
+  await assert.rejects(createHarnessFromConfig(config), (error: unknown) => {
+    assert.ok(error instanceof HarnessError);
+    assert.equal(error.code, 'CONFIG_PROVIDER_NOT_FOUND');
+    assert.match(error.message, /unregistered/);
+    assert.match(error.message, /openai-compatible/);
+    return true;
+  });
 });

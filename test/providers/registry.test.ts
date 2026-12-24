@@ -21,7 +21,7 @@ const model: ResolvedModelConfig = {
 test('默认注册表内置 openai-compatible 并注入 fetch', () => {
   const registry = createDefaultProviderRegistry();
   assert.equal(registry.has('openai-compatible'), true);
-  assert.deepEqual(registry.types(), ['openai-compatible']);
+  assert.deepEqual(registry.types(), ['openai-compatible', 'anthropic']);
 
   const fakeFetch = (async () => {
     throw new Error('unused');

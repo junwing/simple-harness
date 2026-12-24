@@ -9,6 +9,7 @@ import type {
   ToolSpec,
   Usage,
 } from '../types.ts';
+import { parseSse } from './sse.ts';
 
 /** 构造 OpenAI 兼容 Provider 的配置。 */
 export interface OpenAICompatibleProviderOptions {
@@ -336,59 +337,4 @@ async function readErrorBody(response: Response): Promise<string> {
   } catch {
     return '';
   }
-}
-
-/** 解析 SSE 响应体，按事件产出 `data:` 负载；处理跨分片行、CRLF 与多行 data。 */
-async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let dataLines: string[] = [];
-
-  function* dispatch(): Generator<string> {
-    if (dataLines.length === 0) {
-      return;
-    }
-    const payload = dataLines.join('\n');
-    dataLines = [];
-    yield payload;
-  }
-
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let newlineIndex = buffer.indexOf('\n');
-    while (newlineIndex !== -1) {
-      let line = buffer.slice(0, newlineIndex);
-      buffer = buffer.slice(newlineIndex + 1);
-      if (line.endsWith('\r')) {
-        line = line.slice(0, -1);
-      }
-
-      if (line === '') {
-        yield* dispatch();
-      } else if (line.startsWith('data:')) {
-        let value = line.slice(5);
-        if (value.startsWith(' ')) {
-          value = value.slice(1);
-        }
-        dataLines.push(value);
-      }
-      newlineIndex = buffer.indexOf('\n');
-    }
-  }
-
-  buffer += decoder.decode();
-  if (buffer !== '') {
-    let line = buffer;
-    if (line.endsWith('\r')) {
-      line = line.slice(0, -1);
-    }
-    if (line.startsWith('data:')) {
-      let value = line.slice(5);
-      if (value.startsWith(' ')) {
-        value = value.slice(1);
-      }
-      dataLines.push(value);
-    }
-  }
-  yield* dispatch();
 }

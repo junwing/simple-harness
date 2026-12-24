@@ -1,6 +1,7 @@
 import type { ResolvedModelConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
 import type { Provider } from '../types.ts';
+import { AnthropicProvider } from './anthropic.ts';
 import { OpenAICompatibleProvider } from './openai-compatible.ts';
 
 export interface ProviderFactoryDeps {
@@ -56,12 +57,21 @@ export class ProviderRegistry {
   }
 }
 
-/** 创建内置 Provider 注册表；当前仅注册 `openai-compatible`。 */
+/** 创建内置 Provider 注册表：`openai-compatible` 与 `anthropic`。 */
 export function createDefaultProviderRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
   registry.register('openai-compatible', {
     create: (model, deps) =>
       new OpenAICompatibleProvider({
+        baseUrl: model.baseUrl,
+        apiKey: model.apiKey,
+        model: model.model,
+        ...(deps?.fetch !== undefined ? { fetch: deps.fetch } : {}),
+      }),
+  });
+  registry.register('anthropic', {
+    create: (model, deps) =>
+      new AnthropicProvider({
         baseUrl: model.baseUrl,
         apiKey: model.apiKey,
         model: model.model,

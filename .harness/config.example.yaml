@@ -17,12 +17,13 @@ profiles:
       temperature: 0.3
 
 # 模型连接定义：只描述连哪里、用哪个模型、怎么鉴权
+# type 可为 openai-compatible（Chat Completions）或 anthropic（Messages API）
 models:
   claude-compatible:
-    type: openai-compatible
-    baseUrl: https://api.example.com/v1
+    type: anthropic
+    baseUrl: https://api.anthropic.com/v1
     model: claude-sonnet-4-5
-    apiKeyEnv: HARNESS_API_KEY
+    apiKeyEnv: ANTHROPIC_API_KEY
   gpt-mini:
     type: openai-compatible
     baseUrl: https://api.openai.com/v1
@@ -41,7 +42,8 @@ session:
   storage: memory
   dir: .harness/sessions
 
-# Skills 能力预留
+# Skills 能力：扫描 dirs 下的 <skill>/SKILL.md 与可选 tools.mjs
+# enabled 为空表示不限制；disabled 优先于 enabled
 skills:
   dirs:
     - ~/.harness/skills
@@ -49,7 +51,8 @@ skills:
   enabled: []
   disabled: []
 
-# MCP 能力预留：默认关闭，后续阶段接入
+# MCP 服务：enabled 为 true 时在装配阶段连接
+# required 为 true 时连接失败会终止启动；headersEnv 将请求头映射到环境变量
 mcp:
   servers:
     filesystem:
@@ -58,3 +61,12 @@ mcp:
       args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
       env: {}
       enabled: false
+      required: false
+    remote-docs:
+      transport: http
+      url: https://mcp.example.com/rpc
+      headersEnv:
+        Authorization: MCP_TOKEN
+      enabled: false
+      required: false
+      timeoutMs: 30000

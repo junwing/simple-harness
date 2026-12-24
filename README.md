@@ -78,7 +78,12 @@ pnpm start
 
 其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
 
-只要服务兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，就可以替换为其他服务地址和模型名。
+内置 Provider 类型：
+
+- `openai-compatible`：兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，填写任意兼容服务地址即可。
+- `anthropic`：Anthropic Messages API，`baseUrl` 例如 `https://api.anthropic.com/v1`，`apiKeyEnv: ANTHROPIC_API_KEY`。
+
+也可通过 `ProviderRegistry.register` 注册自定义类型，核心 Agent 无需改动。
 
 ### 会话持久化
 
@@ -93,6 +98,68 @@ session:
 - `file` 存储会在会话目录下为每个会话生成 `<id>.jsonl`：首行是 meta 记录，其后逐条追加 message / `clear` 记录；`/clear` 追加 clear 标记而非截断文件，便于审计与回放。
 - 会话目录默认 `<projectRoot>/.harness/sessions`，已加入 `.gitignore`。
 - 回放时忽略末尾不完整记录与未知记录类型并告警，保证升级或异常中断后仍可继续使用。
+
+### Skills
+
+`skills.dirs` 下的每个子目录可放置 `SKILL.md` 与可选 `tools.mjs`：
+
+```text
+.harness/skills/demo/
+├── SKILL.md
+└── tools.mjs
+```
+
+```markdown
+---
+name: demo
+description: 演示技能
+---
+这里写注入到系统提示词中的技能说明。
+```
+
+```js
+export const tools = [
+  {
+    name: 'ping',
+    description: '返回 pong',
+    inputSchema: { type: 'object' },
+    execute: () => 'pong',
+  },
+];
+```
+
+- `SKILL.md` 的 frontmatter 与正文会被解析为提示词片段，追加到 `agent.system` 基础提示之后。
+- `tools.mjs` 导出数组（`export const tools` 或 `export default`），工具以 `skill__<name>__<tool>` 命名注册。
+- `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 或重复工具在装配阶段报错。
+- 目录不存在会静默跳过，解析或加载失败以告警方式跳过该项。
+
+### MCP
+
+`mcp.servers` 中的服务在 `enabled: true` 时于装配阶段连接（`initialize` + `tools/list`），工具以 `mcp__<serverId>__<toolName>` 命名注册：
+
+```yaml
+mcp:
+  servers:
+    filesystem:
+      transport: stdio
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      enabled: false
+      required: false
+      timeoutMs: 30000
+    remote-docs:
+      transport: http
+      url: https://mcp.example.com/rpc
+      headersEnv:
+        Authorization: MCP_TOKEN
+      enabled: false
+      required: false
+```
+
+- `stdio` 使用子进程换行分隔 JSON-RPC 2.0，`http` 使用 JSON-RPC over HTTP；无需 MCP SDK。
+- `headersEnv` 是「请求头 → 环境变量名」映射，令牌不写入配置文件。
+- `required: false`（默认）时连接失败仅告警并跳过；`required: true` 时启动失败会中止装配；`timeoutMs` 控制单次调用超时（默认 30000）。
+- CLI 退出时会关闭已建立的 MCP 连接。
 
 ## 使用 CLI
 
@@ -112,7 +179,7 @@ pnpm start -- --profile code
 - 模型回复文本写入 **stdout**；提示符、工具调用状态、错误与提示写入 **stderr**，方便将模型文本重定向到文件：`pnpm start > reply.txt`。
 - 配置解析失败（文件缺失、校验错误、缺少必要环境变量等）会打印具体原因并以退出码 `1` 退出；`--help` 输出用法。
 - 单轮请求失败只打印 `[error] ...`，REPL 会继续接受下一条输入。
-- CLI 默认**不注册任何工具**，核心库也不内置文件 / Shell 等有副作用的工具。
+- CLI 自身不内置任何业务工具；工具来自配置启用的 Skills 与 MCP 服务。核心库也不内置文件 / Shell 等有副作用的工具。
 
 ## 作为库使用
 
@@ -216,8 +283,10 @@ node examples/custom-tool.ts
 | `InMemorySession` | 内存会话，提供 `id`、`messages`、`append`、`clear` |
 | `FileSession` / `createSessionFactory` | JSONL 文件会话与按 `storage` 创建会话的工厂；`createHarnessFromConfig` 传入 `sessionId` 可续接已有文件会话 |
 | `loadHarnessConfig(options)` | 加载分层 YAML / 环境变量 / CLI 配置，返回只读 `ResolvedConfig` |
-| `createHarnessFromConfig(config, deps)` | 按配置装配 `provider`、`session` 与 `agent`；可注入 `fetch`、`tools`、`registry`、`sessionId` |
-| `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible`），可注册新类型 |
+| `createHarnessFromConfig(config, deps)` | 异步装配 `provider`、`session`、工具与 `agent`，返回含 `close()` 的运行时；可注入 `fetch`、`tools`、`registry`、`sessionId`、`env`、`warn` |
+| `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible` 与 `anthropic`），可注册新类型 |
+| `SkillRegistry` | 扫描 Skills 目录，产出提示词片段与 `skill__<name>__<tool>` 工具 |
+| `McpManager` / `McpClient` / `StdioTransport` / `HttpTransport` | 连接 MCP 服务、注册 `mcp__<serverId>__<tool>` 工具并在退出时关闭连接 |
 | `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]` |
 | `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
 | `redactConfig` | 生成脱敏后的配置副本，用于日志与错误展示 |
@@ -249,12 +318,22 @@ src/
 │   └── factory.ts           # createSessionFactory
 ├── runtime/
 │   └── bootstrap.ts         # createHarnessFromConfig 运行时装配
+├── skills/
+│   ├── types.ts             # Skill 相关类型
+│   └── registry.ts          # SkillRegistry（SKILL.md / tools.mjs）
+├── mcp/
+│   ├── client.ts            # MCP 最小客户端
+│   ├── stdio.ts             # stdio JSON-RPC 传输
+│   ├── http.ts              # HTTP JSON-RPC 传输
+│   └── manager.ts           # McpManager
 ├── tools/
 │   ├── registry.ts          # ToolRegistry
 │   └── schema.ts            # 轻量 JSON Schema 校验
 └── providers/
     ├── registry.ts          # ProviderRegistry
-    └── openai-compatible.ts # OpenAI 兼容流式 Provider
+    ├── sse.ts               # 共享 SSE 解析
+    ├── openai-compatible.ts # OpenAI 兼容流式 Provider
+    └── anthropic.ts         # Anthropic Messages 流式 Provider
 .harness/
 └── config.example.yaml      # 项目级配置示例
 examples/
@@ -264,4 +343,4 @@ test/                        # 单元测试与示例测试
 
 ## 当前范围
 
-当前版本支持分层 YAML 配置、多模型 profile、`openai-compatible` Provider 与 JSONL 文件会话持久化。以下内容**暂不支持**：Web UI、多 Agent 编排、数据库形式的会话存储、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。`skills` 与 `mcp` 配置段已预留结构，运行时能力尚未接入。
+当前版本支持分层 YAML 配置、多模型 profile、`openai-compatible` / `anthropic` Provider、JSONL 文件会话持久化、Skills 与 MCP（stdio / HTTP）。以下内容**暂不支持**：Web UI、多 Agent 编排、数据库形式的会话存储、权限审批、上下文压缩、工具并行执行、内置文件 / Shell 等具体工具。

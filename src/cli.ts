@@ -207,7 +207,7 @@ async function main(): Promise<void> {
       ...(args.profile !== undefined ? { profile: args.profile } : {}),
       ...(args.model !== undefined ? { model: args.model } : {}),
     });
-    runtime = createHarnessFromConfig(config);
+    runtime = await createHarnessFromConfig(config);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     writers.stderr.write(`${message}\n`);
@@ -246,6 +246,7 @@ async function main(): Promise<void> {
     );
   } finally {
     rl.close();
+    await runtime.close();
   }
 }
 

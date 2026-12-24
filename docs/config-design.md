@@ -51,8 +51,8 @@ flowchart TB
   BOOT --> PR[ProviderRegistry]
   BOOT --> SF[SessionFactory]
   BOOT --> TR[ToolRegistry]
-  BOOT -. 预留 .-> SK[SkillRegistry]
-  BOOT -. 预留 .-> MC[McpManager]
+  BOOT --> SK[SkillRegistry]
+  BOOT --> MC[McpManager]
   PR --> AG[Agent Runtime]
   TR --> AG
   SK -.-> TR
@@ -64,7 +64,7 @@ flowchart TB
 数据流分为两条清晰的边界：
 
 - **配置管线**（Discovery → Parser → 单层归一化 → Merge → Env → Profile → Resolve）：纯逻辑 + 只读文件，可注入 `cwd`、`home`、`env`，完全可测。
-- **装配管线**（Composition Root → 各 Registry → Agent Runtime）：唯一产生副作用（创建 Provider、打开会话存储、未来启动 MCP 连接）的阶段。
+- **装配管线**（Composition Root → 各 Registry → Agent Runtime）：唯一产生副作用（创建 Provider、打开会话存储、加载 Skills、连接 MCP 服务）的阶段。
 
 ## 3. 配置文件体系
 
@@ -146,7 +146,7 @@ session:
   storage: memory        # memory | file（file 使用 JSONL 持久化）
   dir: .harness/sessions
 
-# Skills 能力预留
+# Skills 能力：扫描目录下的 <skill>/SKILL.md 与可选 tools.mjs
 skills:
   dirs:
     - ~/.harness/skills
@@ -154,7 +154,7 @@ skills:
   enabled: []            # 空数组 = 不启用白名单约束
   disabled: []
 
-# MCP 能力预留
+# MCP 服务：enabled 为 true 时在装配阶段连接
 mcp:
   servers:
     filesystem:
@@ -163,6 +163,7 @@ mcp:
       args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
       env: {}
       enabled: false
+      required: false
 ```
 
 字段约定：
@@ -237,17 +238,20 @@ src/
 │   ├── validate.ts     # 引用与语义校验、默认值补齐、冻结
 │   └── index.ts        # loadHarnessConfig() 与公共类型导出
 ├── providers/
-│   ├── openai-compatible.ts  # 现有实现
+│   ├── sse.ts                # 共享 SSE 解析
+│   ├── openai-compatible.ts  # OpenAI 兼容流式实现
+│   ├── anthropic.ts          # Anthropic Messages 流式实现
 │   └── registry.ts           # ProviderRegistry + 内置类型注册
 ├── session/
 │   ├── types.ts        # Session / SessionFactory
 │   ├── memory.ts       # InMemorySession（由 src/session.ts 迁移）
-│   └── file.ts         # FileSession（持久化阶段新增）
+│   ├── file.ts         # FileSession（JSONL 持久化）
+│   └── factory.ts      # createSessionFactory
 ├── runtime/
-│   └── bootstrap.ts    # Composition Root：ResolvedConfig → Agent / 运行时对象
+│   └── bootstrap.ts    # Composition Root：ResolvedConfig → Agent / 运行时对象（异步）
 ├── cli.ts              # 基于 node:util.parseArgs 的参数解析 + 调用 bootstrap
-├── skills/             # 预留：types.ts / registry.ts / loader.ts
-├── mcp/                # 预留：types.ts / manager.ts / transport/
+├── skills/             # types.ts / registry.ts / index.ts
+├── mcp/                # types.ts / protocol.ts / client.ts / stdio.ts / http.ts / manager.ts
 └── index.ts            # 统一导出
 ```
 
@@ -256,11 +260,11 @@ src/
 | 模块 | 职责 | 允许依赖 |
 | --- | --- | --- |
 | `config/*` | 配置读取、校验、合并、解析 | `node:fs`、`node:path`、`node:os`、`yaml`、`errors.ts`、`tools/schema.ts` |
-| `providers/registry.ts` | 按 `type` 创建 `Provider`，内置注册 `openai-compatible` | `providers/*`、`types.ts`、`errors.ts` |
-| `session/*` | 会话接口与存储实现 | `types.ts` |
-| `runtime/bootstrap.ts` | 把 `ResolvedConfig` 装配成 `Agent` 及运行时对象 | 以上全部 |
+| `providers/registry.ts` | 按 `type` 创建 `Provider`，内置注册 `openai-compatible` 与 `anthropic` | `providers/*`、`types.ts`、`errors.ts` |
+| `session/*` | 会话接口与存储实现 | `types.ts`、`errors.ts` |
+| `runtime/bootstrap.ts` | 把 `ResolvedConfig` 装配成 `Agent` 及运行时对象（异步），管理 MCP 生命周期 | 以上全部 |
 | `cli.ts` | 解析 CLI 参数、错误渲染、REPL | `config`、`runtime` |
-| `skills/*` / `mcp/*` | 扩展能力实现与配置消费 | `types.ts`、`tools/registry.ts`，不反向依赖 `config` 内部 |
+| `skills/*` / `mcp/*` | 扩展能力实现与配置消费 | `types.ts`、`tools/registry.ts`、`errors.ts`、`config/types.ts`（skills 额外复用 `config/parser.ts` 解析 frontmatter），不反向依赖 `config` 内部运行时逻辑 |
 
 关键约束：`config` 模块只产出数据，不 import 任何 Provider / Session / Agent 的运行时代码，保证配置内核可独立单测、可被未来其他入口复用。
 
@@ -291,7 +295,7 @@ export interface ResolvedConfig {
 4. **Merge**：按 3.2 规则由低到高合并，输出普通对象 + origin map。
 5. **Env Overlay**：按 3.4 映射生成最高文件之上的覆盖层（不改变文件层来源信息）。
 6. **Profile**：按解析顺序选定 profile，叠加其 `model` / `agent` / `session` / `skills` / `mcp`，解析活动模型 id 并校验引用存在。
-7. **Resolve**：补齐默认值；按 3.4 解析密钥；校验跨字段约束（如 `transport: stdio` 必须有 `command`）；检查未启用能力的取值；`Object.freeze` 输出 `ResolvedConfig`。
+7. **Resolve**：补齐默认值；按 3.4 解析密钥；校验跨字段约束（如 `transport: stdio` 必须有 `command`）；`Object.freeze` 输出 `ResolvedConfig`。
 
 伪代码形态：
 
@@ -315,20 +319,29 @@ export function loadHarnessConfig(
 ### 5.3 运行时装配（Composition Root）
 
 ```ts
-/** 根据已解析配置形态的配置装配运行时；依赖可注入，便于无网络测试。 */
-export function createHarnessFromConfig(
+/** 根据已解析配置装配运行时；异步加载 Skills / 连接 MCP，依赖可注入便于离线测试。 */
+export async function createHarnessFromConfig(
   config: ResolvedConfig,
-  deps?: { fetch?: typeof fetch; tools?: ToolRegistry },
-): { agent: Agent; provider: Provider; session: Session }
+  deps?: {
+    fetch?: typeof fetch;
+    tools?: ToolRegistry;
+    registry?: ProviderRegistry;
+    sessionId?: string;
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    warn?: (message: string) => void;
+  },
+): Promise<{ agent: Agent; provider: Provider; session: Session; close(): Promise<void> }>
 ```
 
 装配步骤：
 
-1. `ProviderRegistry.get(config.model.type).create(config.model, deps)` → `Provider`（内置 `openai-compatible` 包装现有类）。
+1. `ProviderRegistry.create(config.model, deps)` → `Provider`（内置 `openai-compatible` 与 `anthropic`）。
 2. `SessionFactory` 按 `session.storage` 创建 `Session`（`memory` → `InMemorySession`，`file` → `FileSession`）；传入 `sessionId` 时可回放已有文件会话。
-3. `ToolRegistry` 注册内置工具（当前无内置工具，保留扩展口）+ 未来 Skills / MCP 注册的工具。
-4. `createAgent({ provider, session, tools, ...config.agent })`。
-5. CLI 只做参数解析与事件渲染，不再直接拼装 Provider（解除 [cli.ts](../src/cli.ts) 对具体 Provider 类的直接依赖）。
+3. `SkillRegistry.load(config.skills)` → 注册 `skill__<name>__<tool>` 工具，并把提示词片段拼到 `agent.system` 之后。
+4. `McpManager.start(config.mcp, tools)` → 按 `enabled` 连接 MCP 服务并注册 `mcp__<serverId>__<tool>`；`required: false` 的失败只告警跳过，`required: true` 失败中止装配并清理已连接服务。
+5. `createAgent({ provider, session, tools, ...config.agent })`。
+6. CLI 只做参数解析与事件渲染，`await` 装配、退出时 `await runtime.close()`（解除 [cli.ts](../src/cli.ts) 对具体 Provider 类的直接依赖）。
 
 ### 5.4 分阶段落地与验收
 
@@ -366,7 +379,7 @@ export function createHarnessFromConfig(
 
 YAML 安全基线：`uniqueKeys: true`（重复键报错）、`maxAliasCount: 100`（防别名膨胀）、拒绝自定义标签、单文件大小上限（1 MB）、解析错误回报行列号。`yaml` 的 `parseDocument` 不会执行任意代码。
 
-## 7. 扩展能力预留说明
+## 7. 扩展能力说明
 
 ### 7.1 多模型接入
 
@@ -377,20 +390,20 @@ YAML 安全基线：`uniqueKeys: true`（重复键报错）、`maxAliasCount: 10
 export interface ProviderFactory {
   create(model: ResolvedModelConfig, deps: { fetch?: typeof fetch }): Provider;
 }
-// 内置：registry.register('openai-compatible', ...)
+// 内置：registry.register('openai-compatible', ...) / registry.register('anthropic', ...)
 ```
 
-- **扩展路径**：新增 `src/providers/anthropic.ts` 等实现并注册即可；核心 Agent 仅依赖 `Provider` 接口（[types.ts](../src/types.ts)），无需改动。配置模块不感知具体类型，未注册的 `type` 在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
+- **扩展路径**：新增 `src/providers/<name>.ts` 实现并在 `createDefaultProviderRegistry` 注册（或调用方注入自定义 `ProviderRegistry`）；核心 Agent 仅依赖 `Provider` 接口（[types.ts](../src/types.ts)），无需改动。已内置 `openai-compatible` 与 `anthropic`。配置模块不感知具体类型，未注册的 `type` 在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 - 未选 profile 时也可通过 `--model <id>` 直接指定模型定义；`HARNESS_MODEL` 仅覆盖模型名字段，避免与模型 id 语义混淆。
 
 ### 7.2 Skills 能力扩展
 
 - **配置层（已冻结）**：`skills.dirs`（多目录，按层路径规则归一化）、`skills.enabled`（白名单，空 = 不限制）、`skills.disabled`（黑名单，优先生效）。均为数组、遵循整体替换规则，项目层可覆盖用户层。
-- **运行时层**：`SkillRegistry` 扫描 `dirs` 下的 `SKILL.md`（frontmatter + 正文），产出两类贡献：
+- **运行时层**：`SkillRegistry` 扫描 `dirs` 下每个子目录的 `SKILL.md`（可选 YAML frontmatter `name` / `description` + 正文）与可选 `tools.mjs`，产出两类贡献：
   1. 提示词片段 → 由 bootstrap 拼装进 `agent.system`（基础 system + 启用 skill 的说明）；
   2. 工具定义 → 转为 `ToolDefinition` 注册到 `ToolRegistry`。
-- **命名与冲突**：skill 工具名统一命名空间（如 `skill__<name>__<tool>`），与 MCP、内置工具互不冲突；重名在注册阶段报错。
-- **隔离原则**：配置加载只校验字段类型与目录路径格式，不要求目录存在（避免换机即报错）；实际扫描失败为装配期告警。`config` 模块不引入 skills 逻辑，`skills` 模块只消费 `ResolvedSkillsConfig`。
+- **命名与冲突**：skill 工具名统一命名空间 `skill__<name>__<tool>`，与 MCP、内置工具互不冲突；重名 Skill 报 `SKILL_NAME_CONFLICT`，同 Skill 工具重名报 `SKILL_TOOL_CONFLICT`，跨来源重复由 `ToolRegistry` 报错。
+- **隔离原则**：配置加载只校验字段类型与目录路径格式，不要求目录存在（避免换机即报错），目录不存在时静默跳过；读取、frontmatter 解析或 `tools.mjs` 加载失败为装配期告警并跳过该项。`config` 模块不引入 skills 逻辑，`skills` 模块消费 `ResolvedSkillsConfig`，仅复用 `config/parser.ts` 解析 frontmatter。
 
 ### 7.3 MCP 协议适配
 
@@ -403,11 +416,11 @@ export interface ProviderFactory {
   | `url` / `headersEnv` | `http` 必填项；`headersEnv` 为「请求头 → 环境变量名」映射，避免明文令牌入库 |
   | `enabled` | 默认 `false`，允许项目层按 key 覆盖用户层 |
   | `required` | 默认 `false`；为 `true` 时连接失败直接终止启动 |
-  | `timeoutMs` | 单次调用超时，预留 |
+  | `timeoutMs` | 单次调用超时，未设置时默认 30000 ms |
 
-- **运行时层**：`McpManager` 在装配阶段按 `enabled` 建立连接（懒启动亦可），把 MCP 工具描述适配为 `ToolDefinition` 注册进 `ToolRegistry`，工具名格式 `mcp__<serverId>__<toolName>`。
-- **实现约束**：不引入 MCP SDK；自行实现最小 JSON-RPC 2.0 客户端（stdio 使用换行分隔 JSON，HTTP 使用 JSON-RPC over HTTP），只覆盖 `initialize`、`tools/list`、`tools/call` 三种方法即可满足首版需求。
-- **生命周期**：`McpManager.close()` 由 bootstrap 在退出时调用；连接失败时若 `required: false` 则告警并跳过该 server，不阻塞其余能力。
+- **运行时层**：`McpManager` 在装配阶段按 `enabled` 建立连接（`initialize` + `notifications/initialized` + `tools/list`），把 MCP 工具描述适配为 `ToolDefinition` 注册进 `ToolRegistry`，工具名格式 `mcp__<serverId>__<toolName>`。
+- **实现约束**：不引入 MCP SDK；自行实现最小 JSON-RPC 2.0 客户端（stdio 使用换行分隔 JSON，HTTP 使用 JSON-RPC over HTTP 并保留 `Mcp-Session-Id`），覆盖 `initialize`、`tools/list`、`tools/call` 三种方法满足首版需求。
+- **生命周期**：`McpManager.close()` 由 bootstrap 包装为 `runtime.close()`，CLI 退出时调用；连接失败时若 `required: false` 则告警并跳过该 server，不阻塞其余能力；`required: true` 则中止装配并关闭已连接服务。
 - **核心无侵入**：Agent 只看到普通 `ToolDefinition`，MCP 的协议细节完全封装在 `src/mcp/` 内。
 
 ### 7.4 其他预留位
@@ -430,5 +443,5 @@ export interface ProviderFactory {
 | 分层合并规则理解成本 | 用户不确定某个值来自哪层 | 固定规则表 + 合并 origin 记录 + 错误指明来源；`--config` 提供单文件确定性模式 |
 | YAML 解析安全与依赖 | 解析器成为唯一外部依赖 | 安全解析选项、大小与别名限制、仅 `parser.ts` 引用以便未来替换 |
 | 密钥泄漏 | 团队仓库误提交密钥 | 项目层禁止 `apiKey`；日志与错误脱敏；本地文件入 `.gitignore` |
-| 预留字段过多导致「配置可写但无效」 | 用户困惑 | 未启用能力显式报 `CONFIG_FEATURE_NOT_ENABLED`；每个阶段只放行已实现取值 |
+| 配置字段过多导致「配置可写但无效」 | 用户困惑 | 所有配置段（含 Skills / MCP）均已接入运行时；未启用能力显式报 `CONFIG_FEATURE_NOT_ENABLED` |
 | 多模型 / Skills / MCP 演进影响核心 | 改动扩散到 Agent 循环 | 扩展均通过 `Provider` / `ToolRegistry` / `SessionFactory` 既有接口接入，核心类型不动 |

@@ -52,8 +52,27 @@ export type { ValidationResult } from './tools/schema.ts';
 
 export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
 export type { OpenAICompatibleProviderOptions } from './providers/openai-compatible.ts';
+export { AnthropicProvider } from './providers/anthropic.ts';
+export type { AnthropicProviderOptions } from './providers/anthropic.ts';
 export { ProviderRegistry, createDefaultProviderRegistry } from './providers/registry.ts';
 export type { ProviderFactory, ProviderFactoryDeps } from './providers/registry.ts';
+
+export { HttpTransport, McpClient, McpManager, StdioTransport } from './mcp/index.ts';
+export type {
+  HttpTransportOptions,
+  McpManagerOptions,
+  McpToolCallResult,
+  McpToolSpec,
+  McpTransport,
+  StdioTransportOptions,
+} from './mcp/index.ts';
+
+export { SkillRegistry } from './skills/index.ts';
+export type {
+  SkillContributions,
+  SkillDefinition,
+  SkillRegistryOptions,
+} from './skills/index.ts';
 
 export { createAgent } from './agent.ts';
 export type { Agent, AgentOptions } from './agent.ts';
