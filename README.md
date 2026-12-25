@@ -64,6 +64,7 @@ CLI 选项：
 | `--config <path>` | 指定配置文件（跳过自动发现） |
 | `--profile <name>` | 选择 profile（切换模型与运行时参数） |
 | `--model <id>` | 指定模型定义 id |
+| `--trust-project` | 信任项目配置中的 Skill 工具模块与 stdio MCP 服务 |
 | `-h, --help` | 显示用法 |
 
 不使用配置文件时仍兼容环境变量：
@@ -76,7 +77,9 @@ export HARNESS_MODEL="gpt-4o-mini"
 pnpm start
 ```
 
-其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
+其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）、`HARNESS_TRUST_PROJECT=true`（等价 `--trust-project`）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
+
+项目级配置默认可执行内容受信任保护：项目 `.harness/skills` 中的 `tools.mjs` 以及受项目层配置影响的 stdio MCP 服务在默认情况下不会导入或启动（仅告警并跳过）。只有在确认项目可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会加载；项目 YAML 自身无法声明信任。用户级配置与本地覆盖配置中的服务不受此限制，HTTP MCP 服务也不受此限制。
 
 内置 Provider 类型：
 
@@ -97,7 +100,7 @@ session:
 
 - `file` 存储会在会话目录下为每个会话生成 `<id>.jsonl`：首行是 meta 记录，其后逐条追加 message / `clear` 记录；`/clear` 追加 clear 标记而非截断文件，便于审计与回放。
 - 会话目录默认 `<projectRoot>/.harness/sessions`，已加入 `.gitignore`。
-- 回放时忽略末尾不完整记录与未知记录类型并告警，保证升级或异常中断后仍可继续使用。
+- 回放时，末尾缺少换行但已是完整 JSON 的记录会正常应用（后续追加自动补换行）；仅忽略未写完的半截 JSON 与未知记录类型并告警，保证升级或异常中断后仍可继续使用且状态一致。
 
 ### Skills
 
@@ -131,6 +134,7 @@ export const tools = [
 - `SKILL.md` 的 frontmatter 与正文会被解析为提示词片段，追加到 `agent.system` 基础提示之后。
 - `tools.mjs` 导出数组（`export const tools` 或 `export default`），工具以 `skill__<name>__<tool>` 命名注册。
 - `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 或重复工具在装配阶段报错。
+- 项目级 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目层配置的 `skills.dirs`）未显式信任时只加载 `SKILL.md` 提示词，不导入 `tools.mjs`；用户目录不受限制。
 - 目录不存在会静默跳过，解析或加载失败以告警方式跳过该项。
 
 ### MCP
@@ -156,7 +160,8 @@ mcp:
       required: false
 ```
 
-- `stdio` 使用子进程换行分隔 JSON-RPC 2.0，`http` 使用 JSON-RPC over HTTP；无需 MCP SDK。
+- `stdio` 使用子进程换行分隔 JSON-RPC 2.0，`http` 使用 JSON-RPC over HTTP；无需 MCP SDK。`tools/list` 自动跟随 `nextCursor` 拉取全部分页后统一注册工具。
+- 受项目层配置影响的 `stdio` 服务需显式信任（`--trust-project` / `HARNESS_TRUST_PROJECT=true` / `trustProject: true`）才会启动子进程，未信任时告警跳过。
 - `headersEnv` 是「请求头 → 环境变量名」映射，令牌不写入配置文件。
 - `required: false`（默认）时连接失败仅告警并跳过；`required: true` 时启动失败会中止装配；`timeoutMs` 控制单次调用超时（默认 30000）。
 - CLI 退出时会关闭已建立的 MCP 连接。

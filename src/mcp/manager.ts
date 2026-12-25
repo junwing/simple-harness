@@ -17,6 +17,8 @@ export interface McpManagerOptions {
   fetch?: typeof fetch;
   /** 读取 headersEnv 指向的环境变量，默认 process.env。 */
   env?: NodeJS.ProcessEnv;
+  /** 是否信任项目配置中的 stdio 服务，默认 false。 */
+  trustProject?: boolean;
 }
 
 /**
@@ -28,6 +30,7 @@ export class McpManager {
   private readonly warn: (message: string) => void;
   private readonly fetchImpl: typeof fetch | undefined;
   private readonly env: NodeJS.ProcessEnv;
+  private readonly trustProject: boolean;
 
   constructor(options: McpManagerOptions = {}) {
     this.warn =
@@ -37,11 +40,18 @@ export class McpManager {
       });
     this.fetchImpl = options.fetch;
     this.env = options.env ?? process.env;
+    this.trustProject = options.trustProject ?? false;
   }
 
   async start(config: ResolvedMcpConfig, tools: ToolRegistry): Promise<void> {
     for (const [serverId, server] of Object.entries(config.servers)) {
       if (!server.enabled) {
+        continue;
+      }
+      if (server.transport === 'stdio' && server.fromProject && !this.trustProject) {
+        this.warn(
+          `未信任项目配置，跳过启动 stdio MCP 服务 "${serverId}"（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+        );
         continue;
       }
       await this.connectServer(serverId, server, tools);

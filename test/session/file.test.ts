@@ -137,6 +137,49 @@ test('FileSession 忽略末尾不完整记录与未知记录类型并告警', (t
   assert.equal(thirdWarnings.some((message) => message.includes('未知会话记录类型')), true);
 });
 
+test('FileSession 对末尾无换行的完整 JSON 记录保持一致回放，追加后不再意外出现', (t) => {
+  const dir = createTempDir(t);
+  const session = new FileSession({ dir, meta: META, id: 'tail-json', warn: () => {} });
+  session.append(USER_MESSAGE);
+
+  // 写入完整 JSON 但故意不带换行（模拟写入尾部时中断在换行符之前）。
+  appendFileSync(
+    session.filePath,
+    JSON.stringify({ type: 'message', message: ASSISTANT_MESSAGE }),
+    'utf8',
+  );
+
+  const warnings: string[] = [];
+  const recovered = new FileSession({
+    dir,
+    meta: META,
+    id: 'tail-json',
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual(recovered.messages, [USER_MESSAGE, ASSISTANT_MESSAGE]);
+
+  const thirdMessage: Message = { role: 'user', content: [{ type: 'text', text: '继续' }] };
+  recovered.append(thirdMessage);
+  const reopened = new FileSession({ dir, meta: META, id: 'tail-json', warn: () => {} });
+  assert.deepEqual(reopened.messages, [USER_MESSAGE, ASSISTANT_MESSAGE, thirdMessage]);
+  assert.deepEqual(recovered.messages, reopened.messages);
+  assert.equal(readFileSync(reopened.filePath, 'utf8').endsWith('\n'), true);
+});
+
+test('FileSession 末尾无换行的完整 clear 记录立即生效，后续追加不会复活历史', (t) => {
+  const dir = createTempDir(t);
+  const session = new FileSession({ dir, meta: META, id: 'tail-clear', warn: () => {} });
+  session.append(USER_MESSAGE);
+  appendFileSync(session.filePath, JSON.stringify({ type: 'clear' }), 'utf8');
+
+  const recovered = new FileSession({ dir, meta: META, id: 'tail-clear', warn: () => {} });
+  assert.deepEqual(recovered.messages, []);
+
+  recovered.append(ASSISTANT_MESSAGE);
+  const reopened = new FileSession({ dir, meta: META, id: 'tail-clear', warn: () => {} });
+  assert.deepEqual(reopened.messages, [ASSISTANT_MESSAGE]);
+});
+
 test('FileSession 拒绝不安全的会话 id', (t) => {
   const dir = createTempDir(t);
   const factory = createSessionFactory({ storage: 'file', dir, meta: META });

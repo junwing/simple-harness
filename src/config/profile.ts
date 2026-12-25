@@ -1,5 +1,5 @@
 import { ConfigError } from './errors.ts';
-import { cloneMergeResult, lookupOrigin, mergeConfigMap } from './merge.ts';
+import { cloneMergeResult, lookupOrigin, lookupOriginLayer, mergeConfigMap } from './merge.ts';
 import type { ConfigMap, MergeResult } from './merge.ts';
 import type { NormalizedConfig } from './types.ts';
 
@@ -69,8 +69,10 @@ export function applyProfile(base: MergeResult, options: ApplyProfileOptions): A
 
   const result = cloneMergeResult(base);
   if (Object.keys(overlay).length > 0 && name !== undefined) {
-    const profileOrigin = lookupOrigin(base.origins, `profiles.${name}`) ?? '配置文件';
-    mergeConfigMap(result, overlay, `${profileOrigin}（profile "${name}"）`);
+    const profilePath = `profiles.${name}`;
+    const profileOrigin = lookupOrigin(base.origins, profilePath) ?? '配置文件';
+    const profileLayer = lookupOriginLayer(base.originLayers, profilePath);
+    mergeConfigMap(result, overlay, `${profileOrigin}（profile "${name}"）`, profileLayer);
   }
   return {
     config: result,

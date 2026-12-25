@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { ConfigError, formatLayerSource } from './errors.ts';
 import type { ConfigLayer } from './types.ts';
@@ -22,7 +22,8 @@ export interface DiscoveryResult {
 
 /** 发现参与加载的配置文件层；即使不发现文件，也会计算 projectRoot 供默认值使用。 */
 export function discoverConfigLayers(options: DiscoverConfigLayersOptions): DiscoveryResult {
-  const projectRoot = findProjectRoot(options.cwd);
+  const userConfigPath = path.join(options.home, '.harness', 'config.yaml');
+  const projectRoot = findProjectRoot(options.cwd, userConfigPath);
   if (options.discover === false) {
     return { projectRoot, layers: [] };
   }
@@ -42,10 +43,11 @@ export function discoverConfigLayers(options: DiscoverConfigLayersOptions): Disc
   }
 
   const layers: ConfigLayer[] = [];
+  const seenPaths = new Set<string>();
   const candidates: ConfigLayer[] = [
     {
       layer: 'user',
-      filePath: path.join(options.home, '.harness', 'config.yaml'),
+      filePath: userConfigPath,
       root: path.join(options.home, '.harness'),
       allowLiteralSecret: true,
     },
@@ -63,20 +65,35 @@ export function discoverConfigLayers(options: DiscoverConfigLayersOptions): Disc
     },
   ];
   for (const candidate of candidates) {
-    if (existsSync(candidate.filePath)) {
-      layers.push(candidate);
+    // 按真实路径去重：避免在 home 或其后代目录启动时把用户配置当作项目配置重复加载。
+    const canonical = canonicalPath(candidate.filePath);
+    if (!existsSync(candidate.filePath) || seenPaths.has(canonical)) {
+      continue;
     }
+    seenPaths.add(canonical);
+    layers.push(candidate);
   }
   return { projectRoot, layers };
 }
 
-/** 从 cwd 向上查找最近的、包含 `.harness/config.yaml` 或 `.git` 的目录。 */
-function findProjectRoot(cwd: string): string {
+function canonicalPath(filePath: string): string {
+  try {
+    return realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
+/** 从 cwd 向上查找最近的、包含项目 `.harness/config.yaml` 或 `.git` 的目录（忽略用户级配置）。 */
+function findProjectRoot(cwd: string, userConfigPath: string): string {
+  const canonicalUserConfig = canonicalPath(userConfigPath);
   let current = cwd;
   for (;;) {
-    const hasConfig = existsSync(path.join(current, '.harness', 'config.yaml'));
+    const configPath = path.join(current, '.harness', 'config.yaml');
+    const hasProjectConfig =
+      existsSync(configPath) && canonicalPath(configPath) !== canonicalUserConfig;
     const hasGit = existsSync(path.join(current, '.git'));
-    if (hasConfig || hasGit) {
+    if (hasProjectConfig || hasGit) {
       return current;
     }
     const parent = path.dirname(current);

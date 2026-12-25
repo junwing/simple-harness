@@ -67,10 +67,14 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     const text = readConfigFile(layer);
     const parsed = parseYamlConfig(text, source);
     const normalized = normalizeLayer(parsed, layer, home);
-    mergeConfigMap(merged, normalized as unknown as ConfigMap, source);
+    mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
   }
 
+  // 信任只能由调用方显式参数或环境变量授予，绝不读取项目 YAML 中的自授权配置。
+  const envTrust = env.HARNESS_TRUST_PROJECT?.trim().toLowerCase();
+  const trustProject =
+    options.trustProject ?? (envTrust === '1' || envTrust === 'true');
   const envOverrides = readEnvOverrides(env);
   const profiled = applyProfile(merged, {
     profileSelector: options.profile,
@@ -86,6 +90,8 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     modelSelector: options.model,
     profileModelSelector: profiled.modelSelector,
     origins: profiled.config.origins,
+    originLayers: profiled.config.originLayers,
+    trustProject,
     sources,
     warnings,
   });

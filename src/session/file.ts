@@ -145,7 +145,10 @@ function replaySessionText(
   return result;
 }
 
-/** 末尾没有换行符的行视为可能写了一半，忽略并告警。 */
+/**
+ * 末尾没有换行符的行：若已是完整 JSON 则正常回放（后续追加时会补换行，回放结果保持一致）；
+ * 仅将无法解析的半截 JSON 视为未写完而忽略并告警。
+ */
 function splitCompleteLines(
   text: string,
   filePath: string,
@@ -153,10 +156,21 @@ function splitCompleteLines(
 ): string[] {
   const lines = text.split('\n');
   const last = lines.pop();
-  if (last !== undefined && last !== '') {
+  if (last !== undefined && last !== '' && !isCompleteJson(last)) {
     warn(`忽略末尾不完整会话记录：${filePath}`);
+  } else if (last !== undefined && last !== '') {
+    lines.push(last);
   }
   return lines;
+}
+
+function isCompleteJson(line: string): boolean {
+  try {
+    JSON.parse(line.endsWith('\r') ? line.slice(0, -1) : line);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function parseRecord(

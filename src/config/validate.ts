@@ -3,8 +3,9 @@ import { ConfigError } from './errors.ts';
 import type { ConfigErrorCode } from './errors.ts';
 import { readEnvValue } from './env.ts';
 import type { EnvOverrides } from './env.ts';
-import { lookupOrigin } from './merge.ts';
+import { lookupOrigin, lookupOriginLayer } from './merge.ts';
 import type {
+  ConfigLayerName,
   ConfigSourceInfo,
   ConfigWarning,
   McpServerConfig,
@@ -32,6 +33,8 @@ export interface ResolveContext {
   /** profile 中声明的模型定义 id。 */
   profileModelSelector?: string;
   origins: Map<string, string>;
+  originLayers: Map<string, ConfigLayerName>;
+  trustProject: boolean;
   sources: ConfigSourceInfo[];
   warnings: ConfigWarning[];
 }
@@ -60,16 +63,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
     dir: sessionData.dir ?? path.join(context.projectRoot, '.harness', 'sessions'),
   };
 
-  const skillsData = data.skills ?? {};
-  const skills: ResolvedSkillsConfig = {
-    dirs: skillsData.dirs ?? [
-      path.join(context.home, '.harness', 'skills'),
-      path.join(context.projectRoot, '.harness', 'skills'),
-    ],
-    enabled: skillsData.enabled ?? [],
-    disabled: skillsData.disabled ?? [],
-  };
-
+  const skills = resolveSkills(data, context);
   const mcp = resolveMcp(data, context);
 
   const resolved: ResolvedConfig = {
@@ -80,6 +74,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
     session,
     skills,
     mcp,
+    trustProject: context.trustProject,
     sources: context.sources.map((source) => ({ ...source })),
     warnings: context.warnings.map((warning) => ({ ...warning })),
   };
@@ -239,6 +234,44 @@ function resolveLegacyEnvModel(context: ResolveContext): ResolvedModelConfig {
   );
 }
 
+function resolveSkills(data: NormalizedConfig, context: ResolveContext): ResolvedSkillsConfig {
+  const skillsData = data.skills ?? {};
+  const userSkillsDir = path.join(context.home, '.harness', 'skills');
+  const projectSkillsDir = path.join(context.projectRoot, '.harness', 'skills');
+  // home 与 projectRoot 重合时默认目录去重，避免同一 Skill 被扫描两次。
+  const defaultDirs = [...new Set([userSkillsDir, projectSkillsDir])];
+  const dirs = skillsData.dirs ?? defaultDirs;
+  const untrustedDirs = context.trustProject
+    ? []
+    : resolveUntrustedSkillDirs(dirs, skillsData.dirs !== undefined, userSkillsDir, projectSkillsDir, context);
+
+  return {
+    dirs,
+    enabled: skillsData.enabled ?? [],
+    disabled: skillsData.disabled ?? [],
+    untrustedDirs,
+  };
+}
+
+function resolveUntrustedSkillDirs(
+  dirs: string[],
+  explicitlyConfigured: boolean,
+  userSkillsDir: string,
+  projectSkillsDir: string,
+  context: ResolveContext,
+): string[] {
+  const fromProjectLayer =
+    explicitlyConfigured &&
+    lookupOriginLayer(context.originLayers, 'skills.dirs') === 'project';
+  // 项目层指定的目录数组整体不可信；默认场景下仅项目内默认 Skills 目录不可信（用户目录除外）。
+  return dirs.filter((dir) => {
+    if (dir === userSkillsDir) {
+      return false;
+    }
+    return fromProjectLayer || dir === projectSkillsDir;
+  });
+}
+
 function resolveMcp(data: NormalizedConfig, context: ResolveContext): ResolvedMcpConfig {
   const serversData = data.mcp?.servers ?? {};
   const servers: Record<string, ResolvedMcpServerConfig> = {};
@@ -266,6 +299,9 @@ function resolveMcpServer(
   };
 
   const { transport, command, url } = server;
+  // 项目层只要参与过该服务任一子字段或 enabled 的定义，即使部分字段后被本地层覆盖，也视为项目来源。
+  const fromProject = hasProjectOrigin(context.originLayers, fieldBase);
+  const projectOrigin = fromProject ? { fromProject: true } : {};
   if (transport === undefined) {
     return fail('缺少必填字段 transport', 'transport');
   }
@@ -288,6 +324,7 @@ function resolveMcpServer(
       enabled: server.enabled ?? false,
       required: server.required ?? false,
       ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
+      ...projectOrigin,
     };
   }
 
@@ -312,7 +349,17 @@ function resolveMcpServer(
     enabled: server.enabled ?? false,
     required: server.required ?? false,
     ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
+    ...projectOrigin,
   };
+}
+
+function hasProjectOrigin(originLayers: Map<string, ConfigLayerName>, fieldBase: string): boolean {
+  for (const [key, layer] of originLayers) {
+    if ((key === fieldBase || key.startsWith(`${fieldBase}.`)) && layer === 'project') {
+      return true;
+    }
+  }
+  return false;
 }
 
 function deepFreeze<T>(value: T): T {

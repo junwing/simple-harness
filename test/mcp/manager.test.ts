@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -284,4 +284,68 @@ test('McpManager 通过 HTTP 发送 JSON-RPC、处理会话头与 headersEnv', a
   assert.equal(missingWarnings.length, 1);
   assert.match(missingWarnings[0] ?? '', /MISSING_TOKEN/);
   await missingManager.close();
+});
+
+test('McpManager 对项目来源的 stdio 服务要求显式信任，并拉取分页工具', async (t) => {
+  const dir = createTempDir(t);
+  const scriptPath = path.join(dir, 'paged-server.mjs');
+  const markerPath = path.join(dir, 'spawned.marker');
+  writeFileSync(
+    scriptPath,
+    `import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+writeFileSync(${JSON.stringify(markerPath)}, 'spawned');
+const rl = createInterface({ input: process.stdin });
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + '\\n');
+}
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const request = JSON.parse(line);
+  if (request.id === undefined) return;
+  if (request.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: request.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'paged' } } });
+    return;
+  }
+  if (request.method === 'tools/list') {
+    const cursor = request.params?.cursor;
+    if (cursor === undefined) {
+      send({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'page_one' }], nextCursor: 'p2' } });
+      return;
+    }
+    if (cursor === 'p2') {
+      send({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'page_two' }], nextCursor: 'p3' } });
+      return;
+    }
+    send({ jsonrpc: '2.0', id: request.id, result: { tools: [{ name: 'page_three' }] } });
+    return;
+  }
+  send({ jsonrpc: '2.0', id: request.id, result: { content: [{ type: 'text', text: 'ok' }] } });
+});
+`,
+    'utf8',
+  );
+
+  const warnings: string[] = [];
+  const untrustedTools = new ToolRegistry();
+  const untrusted = new McpManager({ warn: (message) => warnings.push(message) });
+  await untrusted.start({ servers: { proj: stdioServer(scriptPath, { fromProject: true }) } }, untrustedTools);
+  assert.deepEqual(untrustedTools.list(), []);
+  assert.equal(existsSync(markerPath), false);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? '', /未信任项目配置/);
+  await untrusted.close();
+
+  const trustedTools = new ToolRegistry();
+  const trusted = new McpManager({ trustProject: true, warn: (message) => warnings.push(message) });
+  t.after(() => trusted.close());
+  await trusted.start({ servers: { proj: stdioServer(scriptPath, { fromProject: true }) } }, trustedTools);
+  assert.deepEqual(trustedTools.list().map((tool) => tool.name), [
+    'mcp__proj__page_one',
+    'mcp__proj__page_two',
+    'mcp__proj__page_three',
+  ]);
+  assert.equal(existsSync(markerPath), true);
+  assert.equal(warnings.length, 1);
+  await trusted.close();
 });

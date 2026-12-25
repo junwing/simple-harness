@@ -25,11 +25,33 @@ export class McpClient {
   }
 
   async listTools(timeoutMs?: number): Promise<McpToolSpec[]> {
-    const result = await this.transport.request('tools/list', {}, timeoutMs);
-    if (!isRecord(result) || !Array.isArray(result.tools)) {
-      throw new HarnessError('MCP tools/list 响应格式无效', { code: 'MCP_PROTOCOL_ERROR' });
+    const tools: McpToolSpec[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      const params: Record<string, unknown> = cursor !== undefined ? { cursor } : {};
+      const result = await this.transport.request('tools/list', params, timeoutMs);
+      if (!isRecord(result) || !Array.isArray(result.tools)) {
+        throw new HarnessError('MCP tools/list 响应格式无效', { code: 'MCP_PROTOCOL_ERROR' });
+      }
+      for (const entry of result.tools) {
+        tools.push(parseMcpTool(entry, tools.length));
+      }
+      if (result.nextCursor === undefined || result.nextCursor === null) {
+        return tools;
+      }
+      if (typeof result.nextCursor !== 'string' || result.nextCursor === '') {
+        throw new HarnessError('MCP tools/list 响应 nextCursor 无效', { code: 'MCP_PROTOCOL_ERROR' });
+      }
+      // 防止服务端返回重复游标导致无限循环。
+      if (seenCursors.has(result.nextCursor)) {
+        throw new HarnessError(`MCP tools/list 返回重复的分页游标：${result.nextCursor}`, {
+          code: 'MCP_PROTOCOL_ERROR',
+        });
+      }
+      seenCursors.add(result.nextCursor);
+      cursor = result.nextCursor;
     }
-    return result.tools.map((entry, index) => parseMcpTool(entry, index));
   }
 
   async callTool(

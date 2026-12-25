@@ -58,6 +58,7 @@ export async function createHarnessFromConfig(
     ...warnOption,
     ...(deps.fetch !== undefined ? { fetch: deps.fetch } : {}),
     env: deps.env ?? process.env,
+    trustProject: config.trustProject,
   });
   try {
     await mcpManager.start(config.mcp, tools);

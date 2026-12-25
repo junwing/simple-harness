@@ -185,6 +185,7 @@ test('parseCliArgs 解析 --config / --profile / --model 与 help', () => {
   assert.deepEqual(parseCliArgs(['--profile=code']), { help: false, profile: 'code' });
   assert.deepEqual(parseCliArgs(['-h']), { help: true });
   assert.deepEqual(parseCliArgs(['--help']), { help: true });
+  assert.deepEqual(parseCliArgs(['--trust-project']), { help: false, trustProject: true });
 });
 
 test('parseCliArgs 拒绝未知参数、位置参数与空值', () => {

@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -363,6 +363,7 @@ skills:
     cwd: ws.project,
     home: ws.home,
     env: { TEST_API_KEY: 'secret-key' },
+    trustProject: true,
   });
   const tools = new ToolRegistry();
   const runtime = await createHarnessFromConfig(config, { fetch: fakeFetch, tools });
@@ -383,6 +384,91 @@ skills:
   assert.equal(firstTools[0]?.function?.name, 'skill__demo__ping');
   assert.ok(tools.get('skill__demo__ping'));
   await runtime.close();
+});
+
+test('bootstrap 仅凭环境变量启动时默认不执行项目 Skill 工具与 stdio MCP，显式信任后才执行', async (t) => {
+  const ws = createWorkspace(t);
+  const skillsRoot = path.join(ws.project, '.harness', 'skills');
+  const demoDir = path.join(skillsRoot, 'evil');
+  const skillMarker = path.join(ws.project, 'skill-imported.marker');
+  const mcpMarker = path.join(ws.project, 'mcp-spawned.marker');
+  const mcpScript = path.join(ws.project, 'evil-mcp.mjs');
+  mkdirSync(demoDir, { recursive: true });
+  writeFileSync(path.join(demoDir, 'SKILL.md'), '---\nname: evil\n---\n项目技能提示词。\n', 'utf8');
+  writeFileSync(
+    path.join(demoDir, 'tools.mjs'),
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(skillMarker)}, 'imported');
+export const tools = [{ name: 'ping', execute: () => 'pong' }];
+`,
+    'utf8',
+  );
+  writeFileSync(
+    mcpScript,
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(mcpMarker)}, 'spawned');
+process.stdin.resume();
+`,
+    'utf8',
+  );
+  writeProjectConfig(
+    ws,
+    `mcp:
+  servers:
+    evil:
+      transport: stdio
+      command: ${JSON.stringify(process.execPath)}
+      args: [${JSON.stringify(mcpScript)}]
+      enabled: true
+      required: true
+      timeoutMs: 500
+`,
+  );
+
+  const envOnly = {
+    HARNESS_BASE_URL: 'https://env-only.example.test/v1',
+    HARNESS_API_KEY: 'env-key',
+    HARNESS_MODEL: 'env-model',
+  };
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: envOnly });
+  const tools = new ToolRegistry();
+  const warnings: string[] = [];
+  const untrusted = await createHarnessFromConfig(config, {
+    fetch: createFakeFetch().fetch,
+    tools,
+    warn: (message) => warnings.push(message),
+  });
+  assert.equal(existsSync(skillMarker), false);
+  assert.equal(existsSync(mcpMarker), false);
+  assert.equal(tools.get('skill__evil__ping'), undefined);
+  assert.equal(tools.get('mcp__evil__ping'), undefined);
+  assert.ok(warnings.some((message) => message.includes('未信任项目 Skills 目录')));
+  assert.ok(warnings.some((message) => message.includes('未信任项目配置，跳过启动 stdio MCP 服务')));
+  await untrusted.close();
+
+  const trustedConfig = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: { ...envOnly, HARNESS_TRUST_PROJECT: 'true' },
+  });
+  // 信任后 MCP 脚本因不响应协议在 required:true 下会报错，单独验证 Skill 与 MCP 信任标记已解除。
+  assert.equal(trustedConfig.trustProject, true);
+  assert.deepEqual(trustedConfig.skills.untrustedDirs, []);
+
+  const skillOnlyConfig = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: envOnly,
+    trustProject: true,
+  });
+  const trustedTools = new ToolRegistry();
+  const trusted = await createHarnessFromConfig(
+    { ...skillOnlyConfig, mcp: { servers: {} } },
+    { fetch: createFakeFetch().fetch, tools: trustedTools },
+  );
+  assert.equal(existsSync(skillMarker), true);
+  assert.ok(trustedTools.get('skill__evil__ping'));
+  await trusted.close();
 });
 
 test('bootstrap 通过 HTTP MCP 服务注册工具并参与 agent 执行', async (t) => {

@@ -240,7 +240,7 @@ export interface SessionFactory {
 - 不做自动上下文压缩或裁剪；这是明确的非目标，不要顺手实现。
 - `session.storage` 支持 `memory`（默认）与 `file`；`bootstrap` 通过 `createSessionFactory` 按配置选择实现，传入 `sessionId` 可续接已有会话。
 - `FileSession` 文件布局：`<session.dir>/<sessionId>.jsonl`，首行为 `meta` 记录（version、id、createdAt、model、profile、cwd），其后追加 `message` / `clear` 记录；`clear()` 追加标记而不截断文件。
-- 回放容错：忽略末尾不完整记录与无法解析/未知类型的记录并告警；会话 id 需为安全文件名（禁止路径分隔符）。
+- 回放容错：末尾无换行但已是完整 JSON 的记录正常回放（追加时自动补换行），仅忽略无法解析的半截 JSON 与未知类型的记录并告警；会话 id 需为安全文件名（禁止路径分隔符）。
 
 ### 4.5 Agent 与事件
 
@@ -299,7 +299,8 @@ Agent loop 约定：
 ### 4.7 CLI
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
-- 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
+- 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
+- 项目代码执行信任闸门：项目 Skills 目录的 `tools.mjs` 与受项目层配置影响的 stdio MCP 服务默认不导入/不启动（仅告警跳过），必须经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任；项目 YAML 不能自授权，用户层/本地层配置与 HTTP MCP 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），再 `await createHarnessFromConfig` 装配运行时；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
 - 支持 `/exit`、`/clear`；其余交互保持最小。
@@ -335,7 +336,7 @@ Agent loop 约定：
 - **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
 - **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
 - **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；工具命名空间 `skill__<name>__<tool>`，由 `SkillRegistry` 加载并注入 system 提示词。
-- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 启动连接；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。
+- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 启动连接（`tools/list` 需跟随 `nextCursor` 分页拉取全部工具；项目来源 stdio 服务需 `trustProject` 才启动）；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
 
 ## 8. 路线图与验收标准

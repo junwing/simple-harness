@@ -29,6 +29,7 @@ export interface CliArgs {
   config?: string;
   profile?: string;
   model?: string;
+  trustProject?: boolean;
   help: boolean;
 }
 
@@ -39,10 +40,11 @@ export const CLI_USAGE = `用法：harness [选项]
   --config <path>   指定配置文件（跳过自动发现）
   --profile <name>  选择运行时 profile
   --model <id>      指定模型定义 id
+  --trust-project   信任项目配置中的 Skill 工具与 stdio MCP 服务
   -h, --help        显示帮助信息
 
 环境变量：
-  HARNESS_CONFIG、HARNESS_PROFILE、HARNESS_BASE_URL、HARNESS_MODEL、HARNESS_API_KEY
+  HARNESS_CONFIG、HARNESS_PROFILE、HARNESS_BASE_URL、HARNESS_MODEL、HARNESS_API_KEY、HARNESS_TRUST_PROJECT
 `;
 
 /** 解析命令行参数；解析失败或选项值为空时抛出 `HarnessError`。 */
@@ -50,6 +52,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let config: string | undefined;
   let profile: string | undefined;
   let model: string | undefined;
+  let trustProject = false;
   let help: boolean;
   try {
     const { values } = parseArgs({
@@ -58,6 +61,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         config: { type: 'string' },
         profile: { type: 'string' },
         model: { type: 'string' },
+        'trust-project': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
       allowPositionals: false,
@@ -66,6 +70,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     config = requireNonEmptyOption(values.config, '--config');
     profile = requireNonEmptyOption(values.profile, '--profile');
     model = requireNonEmptyOption(values.model, '--model');
+    trustProject = values['trust-project'] === true;
     help = values.help === true;
   } catch (cause) {
     if (cause instanceof HarnessError) {
@@ -82,6 +87,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     ...(config !== undefined ? { config } : {}),
     ...(profile !== undefined ? { profile } : {}),
     ...(model !== undefined ? { model } : {}),
+    ...(trustProject ? { trustProject } : {}),
   };
 }
 
@@ -206,6 +212,7 @@ async function main(): Promise<void> {
       ...(args.config !== undefined ? { configPath: args.config } : {}),
       ...(args.profile !== undefined ? { profile: args.profile } : {}),
       ...(args.model !== undefined ? { model: args.model } : {}),
+      ...(args.trustProject !== undefined ? { trustProject: args.trustProject } : {}),
     });
     runtime = await createHarnessFromConfig(config);
   } catch (error) {

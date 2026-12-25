@@ -113,6 +113,8 @@ export interface ResolvedSkillsConfig {
   dirs: string[];
   enabled: string[];
   disabled: string[];
+  /** 来自未信任项目配置的目录：仅加载提示词，不导入其中的 tools.mjs。 */
+  untrustedDirs?: string[];
 }
 
 export interface ResolvedMcpServerConfig {
@@ -125,6 +127,8 @@ export interface ResolvedMcpServerConfig {
   enabled: boolean;
   required: boolean;
   timeoutMs?: number;
+  /** 配置受项目级文件影响；stdio 服务需显式信任后才启动。 */
+  fromProject?: boolean;
 }
 
 export interface ResolvedMcpConfig {
@@ -140,6 +144,8 @@ export interface ResolvedConfig {
   session: ResolvedSessionConfig;
   skills: ResolvedSkillsConfig;
   mcp: ResolvedMcpConfig;
+  /** 是否显式信任项目级配置中的可执行扩展（Skill 工具与项目 stdio MCP）。 */
+  trustProject: boolean;
   sources: ConfigSourceInfo[];
   warnings: ConfigWarning[];
 }
@@ -159,4 +165,6 @@ export interface LoadHarnessConfigOptions {
   model?: string;
   /** 是否发现配置文件，默认 true；设为 false 时仅使用环境变量与内置默认值。 */
   discover?: boolean;
+  /** 显式信任项目级 Skill 工具与 stdio MCP 服务；默认 false，也可由 HARNESS_TRUST_PROJECT 开启。 */
+  trustProject?: boolean;
 }

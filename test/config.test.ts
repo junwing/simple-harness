@@ -153,6 +153,7 @@ mcp:
       headersEnv: {},
       enabled: false,
       required: false,
+      fromProject: true,
     },
     remote: {
       transport: 'http',
@@ -162,6 +163,7 @@ mcp:
       headersEnv: {},
       enabled: true,
       required: false,
+      fromProject: true,
     },
   });
 });
@@ -212,9 +214,90 @@ test('缺失可选配置时补齐内置默认值', (t) => {
     ],
     enabled: [],
     disabled: [],
+    untrustedDirs: [path.join(ws.project, '.harness', 'skills')],
   });
+  assert.equal(config.trustProject, false);
   assert.deepEqual(config.mcp, { servers: {} });
   assert.deepEqual(config.warnings, []);
+});
+
+test('cwd 位于 home 或其无标记后代目录时，用户配置不会被当作项目配置重复加载', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(
+    ws,
+    `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: user-model
+    apiKey: user-literal-key
+session:
+  dir: relative-sessions
+`,
+  );
+  const nested = path.join(ws.home, 'work', 'sub');
+  mkdirSync(nested, { recursive: true });
+
+  for (const cwd of [ws.home, nested]) {
+    const config = loadHarnessConfig({ cwd, home: ws.home, env: {} });
+    assert.deepEqual(config.sources, [
+      { layer: 'user', path: path.join(ws.home, '.harness', 'config.yaml') },
+    ]);
+    assert.equal(config.model.apiKey, 'user-literal-key');
+    assert.equal(config.session.dir, path.join(ws.home, '.harness', 'relative-sessions'));
+    assert.equal(config.trustProject, false);
+  }
+});
+
+test('home 存在 .git 时重合的用户配置路径仍去重，且默认 skills.dirs 不重复', (t) => {
+  const ws = createWorkspace(t);
+  mkdirSync(path.join(ws.home, '.git'));
+  userConfig(ws, MODEL_BLOCK);
+
+  const config = loadHarnessConfig({ cwd: ws.home, home: ws.home, env: BASE_ENV });
+  assert.deepEqual(config.sources, [
+    { layer: 'user', path: path.join(ws.home, '.harness', 'config.yaml') },
+  ]);
+  assert.deepEqual(config.skills.dirs, [path.join(ws.home, '.harness', 'skills')]);
+  assert.deepEqual(config.skills.untrustedDirs, []);
+});
+
+test('项目信任仅能通过显式选项或环境变量授予，项目 YAML 不能自授权', (t) => {
+  const ws = createWorkspace(t);
+  projectConfig(ws, `${MODEL_BLOCK}mcp:
+  servers:
+    local-tool:
+      transport: stdio
+      command: node
+      enabled: true
+`);
+
+  const defaultConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(defaultConfig.trustProject, false);
+  assert.equal(defaultConfig.mcp.servers['local-tool']?.fromProject, true);
+
+  const trustedByOption = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: BASE_ENV,
+    trustProject: true,
+  });
+  assert.equal(trustedByOption.trustProject, true);
+  assert.deepEqual(trustedByOption.skills.untrustedDirs, []);
+
+  const trustedByEnv = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: { ...BASE_ENV, HARNESS_TRUST_PROJECT: 'true' },
+  });
+  assert.equal(trustedByEnv.trustProject, true);
+
+  projectConfig(ws, `${MODEL_BLOCK}trustProject: true\n`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_UNKNOWN_KEY',
+  );
 });
 
 test('profile 按 CLI > 环境变量 > defaultProfile 选择并覆盖运行时参数', (t) => {
