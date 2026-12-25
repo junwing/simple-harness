@@ -6,7 +6,7 @@ export interface ValidationResult {
 }
 
 /**
- * 按 JSON Schema 子集（type、properties、required、items、enum）校验值。
+ * 按 JSON Schema 子集（type、properties、required、items、enum、anyOf、const）校验值。
  * 未列出的关键字会被忽略；错误路径以 `$` 表示根值。
  */
 export function validateValue(schema: JsonSchema, value: unknown): ValidationResult {
@@ -16,9 +16,17 @@ export function validateValue(schema: JsonSchema, value: unknown): ValidationRes
 }
 
 function validateNode(schema: JsonSchema, value: unknown, path: string, errors: string[]): void {
-  if (schema.type !== undefined && !matchesType(value, schema.type)) {
-    errors.push(`${path}: expected ${schema.type}, got ${describeType(value)}`);
+  if (schema.type !== undefined && !matchesSchemaType(value, schema.type)) {
+    errors.push(`${path}: expected ${formatTypes(schema.type)}, got ${describeType(value)}`);
     return;
+  }
+
+  if (schema.const !== undefined && !deepEqual(schema.const, value)) {
+    errors.push(`${path}: value does not match const`);
+  }
+
+  if (schema.anyOf !== undefined && !schema.anyOf.some((subSchema) => validateValue(subSchema, value).valid)) {
+    errors.push(`${path}: value does not match any schema in anyOf`);
   }
 
   const allowed = schema.enum;
@@ -52,6 +60,17 @@ function validateNode(schema: JsonSchema, value: unknown, path: string, errors: 
       validateNode(items, item, `${path}[${index}]`, errors);
     }
   }
+}
+
+function matchesSchemaType(value: unknown, type: SchemaType | SchemaType[]): boolean {
+  if (Array.isArray(type)) {
+    return type.some((candidate) => matchesType(value, candidate));
+  }
+  return matchesType(value, type);
+}
+
+function formatTypes(type: SchemaType | SchemaType[]): string {
+  return Array.isArray(type) ? type.join('|') : type;
 }
 
 function matchesType(value: unknown, type: SchemaType): boolean {

@@ -12,8 +12,7 @@ export type ConfigErrorCode =
   | 'CONFIG_MODEL_NOT_FOUND'
   | 'CONFIG_MODEL_MISSING'
   | 'CONFIG_SECRET_IN_PROJECT'
-  | 'CONFIG_SECRET_MISSING'
-  | 'CONFIG_FEATURE_NOT_ENABLED';
+  | 'CONFIG_SECRET_MISSING';
 
 export interface ConfigErrorOptions {
   code: ConfigErrorCode;

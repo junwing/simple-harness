@@ -60,27 +60,32 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     discover: options.discover !== false,
   });
 
+  // 信任只能由调用方显式参数或环境变量授予，绝不读取项目 YAML 中的自授权配置。
+  const envTrust = env.HARNESS_TRUST_PROJECT?.trim().toLowerCase();
+  const trustProject =
+    options.trustProject ?? (envTrust === '1' || envTrust === 'true');
+
   const merged = createMergeResult();
   const sources: ConfigSourceInfo[] = [];
+  const warnings: ConfigWarning[] = [];
+  const ignoredProjectFields = new Set<string>();
   for (const layer of discovery.layers) {
     const source = formatLayerSource(layer);
     const text = readConfigFile(layer);
     const parsed = parseYamlConfig(text, source);
     const normalized = normalizeLayer(parsed, layer, home);
+    if (layer.layer === 'project' && !trustProject) {
+      stripUntrustedProjectModelFields(normalized, warnings, ignoredProjectFields);
+    }
     mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
   }
 
-  // 信任只能由调用方显式参数或环境变量授予，绝不读取项目 YAML 中的自授权配置。
-  const envTrust = env.HARNESS_TRUST_PROJECT?.trim().toLowerCase();
-  const trustProject =
-    options.trustProject ?? (envTrust === '1' || envTrust === 'true');
   const envOverrides = readEnvOverrides(env);
   const profiled = applyProfile(merged, {
     profileSelector: options.profile,
     envProfile: envOverrides.profile,
   });
-  const warnings: ConfigWarning[] = [];
   return resolveConfig(profiled.config.value as unknown as NormalizedConfig, {
     env,
     envOverrides,
@@ -92,9 +97,46 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     origins: profiled.config.origins,
     originLayers: profiled.config.originLayers,
     trustProject,
+    ignoredProjectFields,
     sources,
     warnings,
   });
+}
+
+/**
+ * 未信任项目层时移除会改变密钥或网络去向的字段（模型 baseUrl / apiKeyEnv），
+ * 保留用户层与本地层可能提供的同名值，并记录告警与忽略字段用于错误提示。
+ */
+function stripUntrustedProjectModelFields(
+  config: NormalizedConfig,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  if (config.models === undefined) {
+    return;
+  }
+  for (const [id, model] of Object.entries(config.models)) {
+    let stripped = false;
+    for (const field of ['baseUrl', 'apiKeyEnv'] as const) {
+      if (model[field] === undefined) {
+        continue;
+      }
+      delete model[field];
+      stripped = true;
+      const fieldPath = `models.${id}.${field}`;
+      ignoredFields.add(fieldPath);
+      warnings.push({
+        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+        message: `未信任项目配置，已忽略 ${fieldPath}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      });
+    }
+    if (stripped && Object.keys(model).length === 0) {
+      delete config.models[id];
+    }
+  }
+  if (Object.keys(config.models).length === 0) {
+    delete config.models;
+  }
 }
 
 /** 生成脱敏后的配置副本，用于日志或错误展示，避免明文密钥泄漏。 */

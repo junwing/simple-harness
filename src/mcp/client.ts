@@ -58,11 +58,13 @@ export class McpClient {
     name: string,
     input: Record<string, unknown>,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     const result = await this.transport.request(
       'tools/call',
       { name, arguments: input },
       timeoutMs,
+      signal,
     );
     if (!isRecord(result)) {
       throw new HarnessError('MCP tools/call 响应格式无效', { code: 'MCP_PROTOCOL_ERROR' });

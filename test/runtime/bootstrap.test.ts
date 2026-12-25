@@ -122,7 +122,7 @@ test('bootstrap 按配置装配 Provider / Session / Agent，并随 profile 切�
   const env: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key' };
 
   const { fetch: fakeFetch, requests } = createFakeFetch();
-  const firstConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  const firstConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env, trustProject: true });
   const first = await createHarnessFromConfig(firstConfig, { fetch: fakeFetch });
 
   assert.ok(first.provider instanceof OpenAICompatibleProvider);
@@ -137,7 +137,13 @@ test('bootstrap 按配置装配 Provider / Session / Agent，并随 profile 切�
     { role: 'user', content: 'hi' },
   ]);
 
-  const secondConfig = loadHarnessConfig({ cwd: ws.project, home: ws.home, env, profile: 'p2' });
+  const secondConfig = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env,
+    profile: 'p2',
+    trustProject: true,
+  });
   const second = await createHarnessFromConfig(secondConfig, { fetch: fakeFetch });
   assert.equal(await collectText(second.agent, 'again'), 'hello');
   assert.equal(requests[1]?.url, 'https://b.example.test/v1/chat/completions');
@@ -198,6 +204,7 @@ models:
     cwd: ws.project,
     home: ws.home,
     env: { TEST_API_KEY: 'fake-key' },
+    trustProject: true,
   });
   const runtime = await createHarnessFromConfig(config, { registry, tools });
 
@@ -229,7 +236,7 @@ session:
 `,
   );
   const env: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key' };
-  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env, trustProject: true });
   assert.equal(config.session.storage, 'file');
 
   const { fetch: firstFetch } = createFakeFetch();
@@ -575,7 +582,7 @@ mcp:
   }) satisfies typeof fetch;
 
   const env: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key', MCP_TOKEN: 'token-123' };
-  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env, trustProject: true });
   const tools = new ToolRegistry();
   const runtime = await createHarnessFromConfig(config, { fetch: fakeFetch, tools, env });
   const events: Array<{ type: string; result?: { content: string } }> = [];
@@ -612,6 +619,7 @@ models:
     cwd: ws.project,
     home: ws.home,
     env: { TEST_API_KEY: 'some-key' },
+    trustProject: true,
   });
 
   await assert.rejects(createHarnessFromConfig(config), (error: unknown) => {

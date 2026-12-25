@@ -197,6 +197,7 @@ mcp:
 2. 字面量 `apiKey` 仅允许出现在用户级与本地覆盖层；**项目级出现 `apiKey` 直接报 `CONFIG_SECRET_IN_PROJECT`**，从机制上防止误提交。
 3. 解析顺序：字面量 `apiKey` > `apiKeyEnv` 指向的环境变量 > `HARNESS_API_KEY` 兜底（仅当模型条目未声明前两者时，避免破坏多模型各自密钥）；缺失时报 `CONFIG_SECRET_MISSING`（指明模型 id 与变量名）。
 4. 解析出的密钥仅保存在内存中的 `ResolvedConfig`；提供统一的脱敏序列化用于日志与错误输出，一律显示为 `***`，校验报错不回显该字段的值。
+5. 信任边界：未信任项目层的 `baseUrl` / `apiKeyEnv` 在合并阶段被移除并告警（可通过 `--trust-project` 或 `HARNESS_TRUST_PROJECT=true` 信任）；未信任项目层的 `session.dir` 不得越出 `projectRoot`，越界回退默认目录并告警。
 
 **环境变量覆盖映射**（保持与现有 [cli.ts](../src/cli.ts) 用法兼容）：
 
@@ -220,7 +221,6 @@ mcp:
 | `CONFIG_VERSION_UNSUPPORTED` | 不支持的 `version` |
 | `CONFIG_PROFILE_NOT_FOUND` / `CONFIG_MODEL_NOT_FOUND` / `CONFIG_MODEL_MISSING` | 引用解析失败 |
 | `CONFIG_SECRET_IN_PROJECT` / `CONFIG_SECRET_MISSING` | 密钥策略违规或缺失 |
-| `CONFIG_FEATURE_NOT_ENABLED` | 使用尚未启用的能力取值（预留给后续 Skills / MCP 阶段） |
 
 ## 4. 模块划分
 
@@ -237,8 +237,9 @@ src/
 │   ├── profile.ts      # profile 选择与叠加
 │   ├── validate.ts     # 引用与语义校验、默认值补齐、冻结
 │   └── index.ts        # loadHarnessConfig() 与公共类型导出
+├── sse.ts                    # 共享 SSE 解析
 ├── providers/
-│   ├── sse.ts                # 共享 SSE 解析
+│   ├── retry.ts              # 请求超时与重试退避
 │   ├── openai-compatible.ts  # OpenAI 兼容流式实现
 │   ├── anthropic.ts          # Anthropic Messages 流式实现
 │   └── registry.ts           # ProviderRegistry + 内置类型注册
@@ -443,5 +444,5 @@ export interface ProviderFactory {
 | 分层合并规则理解成本 | 用户不确定某个值来自哪层 | 固定规则表 + 合并 origin 记录 + 错误指明来源；`--config` 提供单文件确定性模式 |
 | YAML 解析安全与依赖 | 解析器成为唯一外部依赖 | 安全解析选项、大小与别名限制、仅 `parser.ts` 引用以便未来替换 |
 | 密钥泄漏 | 团队仓库误提交密钥 | 项目层禁止 `apiKey`；日志与错误脱敏；本地文件入 `.gitignore` |
-| 配置字段过多导致「配置可写但无效」 | 用户困惑 | 所有配置段（含 Skills / MCP）均已接入运行时；未启用能力显式报 `CONFIG_FEATURE_NOT_ENABLED` |
+| 配置字段过多导致「配置可写但无效」 | 用户困惑 | 所有配置段（含 Skills / MCP）均已接入运行时；项目层受信任保护的字段未信任时显式告警 |
 | 多模型 / Skills / MCP 演进影响核心 | 改动扩散到 Agent 循环 | 扩展均通过 `Provider` / `ToolRegistry` / `SessionFactory` 既有接口接入，核心类型不动 |

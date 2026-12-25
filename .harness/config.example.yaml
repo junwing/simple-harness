@@ -1,5 +1,6 @@
-# Harness 项目级配置示例。
-# 复制为 .harness/config.yaml 使用；个人覆盖与密钥放到 .harness/config.local.yaml（已 gitignore）。
+# Harness 配置示例。
+# 个人使用建议复制为 ~/.harness/config.yaml 或项目 .harness/config.local.yaml（已 gitignore）。
+# 若放在项目级 .harness/config.yaml，models 的 baseUrl / apiKeyEnv 需 `--trust-project` 才生效，项目级禁止明文密钥。
 version: 1
 
 # 运行时预设：选择模型，并可覆盖 agent / session / skills / mcp

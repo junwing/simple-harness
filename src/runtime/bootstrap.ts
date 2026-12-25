@@ -7,6 +7,7 @@ import type { ProviderRegistry } from '../providers/registry.ts';
 import { createSessionFactory } from '../session/index.ts';
 import type { Session } from '../session/index.ts';
 import { SkillRegistry } from '../skills/index.ts';
+import type { SkillContributions } from '../skills/index.ts';
 import { ToolRegistry } from '../tools/registry.ts';
 import type { Provider } from '../types.ts';
 
@@ -49,19 +50,48 @@ export async function createHarnessFromConfig(
   const tools = deps.tools ?? new ToolRegistry();
   const warnOption = deps.warn !== undefined ? { warn: deps.warn } : {};
 
-  const skillContributions = await new SkillRegistry(warnOption).load(config.skills);
-  for (const tool of skillContributions.tools) {
-    tools.register(tool);
-  }
-
   const mcpManager = new McpManager({
     ...warnOption,
     ...(deps.fetch !== undefined ? { fetch: deps.fetch } : {}),
     env: deps.env ?? process.env,
     trustProject: config.trustProject,
   });
+
+  // Skills 与 MCP 连接并行；MCP 工具先写入暂存注册表，保持「Skills 在前、MCP 按配置顺序」的稳定注册顺序。
+  const mcpTools = new ToolRegistry();
+  const existingToolNames = new Set<string>();
+  for (const spec of tools.list()) {
+    const existing = tools.get(spec.name);
+    if (existing !== undefined) {
+      existingToolNames.add(spec.name);
+      mcpTools.register(existing);
+    }
+  }
+
+  let skillContributions: SkillContributions;
   try {
-    await mcpManager.start(config.mcp, tools);
+    [skillContributions] = await Promise.all([
+      new SkillRegistry(warnOption).load(config.skills),
+      mcpManager.start(config.mcp, mcpTools),
+    ]);
+  } catch (error) {
+    await mcpManager.close();
+    throw error;
+  }
+
+  try {
+    for (const tool of skillContributions.tools) {
+      tools.register(tool);
+    }
+    for (const spec of mcpTools.list()) {
+      if (existingToolNames.has(spec.name)) {
+        continue;
+      }
+      const tool = mcpTools.get(spec.name);
+      if (tool !== undefined) {
+        tools.register(tool);
+      }
+    }
   } catch (error) {
     await mcpManager.close();
     throw error;

@@ -9,7 +9,8 @@ import type {
   ToolSpec,
   Usage,
 } from '../types.ts';
-import { parseSse } from './sse.ts';
+import { parseSse } from '../sse.ts';
+import { fetchWithRetry } from './retry.ts';
 
 export interface AnthropicProviderOptions {
   /** Anthropic Messages API 基础地址，例如 `https://api.anthropic.com/v1`。 */
@@ -18,15 +19,31 @@ export interface AnthropicProviderOptions {
   model: string;
   /** 可注入自定义 fetch，便于测试；默认使用全局 `fetch`。 */
   fetch?: typeof fetch;
+  /** 等待响应头超时（毫秒），默认 60000；<= 0 禁用。 */
+  timeoutMs?: number;
+  /** 429 / 5xx 与网络错误的最大重试次数，默认 2。 */
+  maxRetries?: number;
+  /** 指数退避的基础间隔（毫秒），默认 300。 */
+  retryBaseDelayMs?: number;
 }
 
 const ANTHROPIC_VERSION = '2023-06-01';
 const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 300;
+
+interface AnthropicUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+}
 
 interface AnthropicStreamEvent {
   type?: string;
   index?: number;
-  message?: { usage?: { input_tokens?: number; output_tokens?: number } };
+  message?: { usage?: AnthropicUsage };
   content_block?: {
     type?: string;
     id?: string;
@@ -40,7 +57,7 @@ interface AnthropicStreamEvent {
     partial_json?: string;
     stop_reason?: string | null;
   };
-  usage?: { output_tokens?: number };
+  usage?: AnthropicUsage;
   error?: { message?: string; type?: string };
 }
 
@@ -61,28 +78,43 @@ export class AnthropicProvider implements Provider {
   private readonly apiKey: string;
   private readonly model: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
 
   constructor(options: AnthropicProviderOptions) {
     this.endpoint = `${options.baseUrl.replace(/\/+$/, '')}/messages`;
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.fetchImpl = options.fetch ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
   }
 
   async *stream(request: ChatRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
     signal?.throwIfAborted();
 
-    const response = await this.fetchImpl(this.endpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        'x-api-key': this.apiKey,
-        'anthropic-version': ANTHROPIC_VERSION,
+    const response = await fetchWithRetry(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          'x-api-key': this.apiKey,
+          'anthropic-version': ANTHROPIC_VERSION,
+        },
+        body: JSON.stringify(buildRequestBody(this.model, request)),
       },
-      body: JSON.stringify(buildRequestBody(this.model, request)),
-      signal,
-    });
+      {
+        fetchImpl: this.fetchImpl,
+        timeoutMs: this.timeoutMs,
+        maxRetries: this.maxRetries,
+        retryBaseDelayMs: this.retryBaseDelayMs,
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    );
     signal?.throwIfAborted();
 
     if (!response.ok) {
@@ -99,6 +131,10 @@ export class AnthropicProvider implements Provider {
     const pendingTools = new Map<number, ToolBlockState>();
     let finishReason: string | null = null;
     let usage: Usage | undefined;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadInputTokens: number | undefined;
+    let cacheCreationInputTokens: number | undefined;
     let emittedToolCalls = 0;
 
     for await (const data of parseSse(response.body)) {
@@ -115,10 +151,23 @@ export class AnthropicProvider implements Provider {
       if (event.type === 'message_start') {
         const eventUsage = event.message?.usage;
         if (eventUsage !== undefined) {
-          usage = {
-            inputTokens: eventUsage.input_tokens ?? 0,
-            outputTokens: eventUsage.output_tokens ?? 0,
-          };
+          const cacheRead = eventUsage.cache_read_input_tokens ?? 0;
+          const cacheCreation = eventUsage.cache_creation_input_tokens ?? 0;
+          // 总输入 token = 未缓存输入 + 缓存写入 + 缓存读取，避免缓存命中时低估上下文规模。
+          inputTokens = (eventUsage.input_tokens ?? 0) + cacheCreation + cacheRead;
+          outputTokens = eventUsage.output_tokens ?? 0;
+          if (eventUsage.cache_read_input_tokens !== undefined) {
+            cacheReadInputTokens = cacheRead;
+          }
+          if (eventUsage.cache_creation_input_tokens !== undefined) {
+            cacheCreationInputTokens = cacheCreation;
+          }
+          usage = buildUsage(
+            inputTokens,
+            outputTokens,
+            cacheReadInputTokens,
+            cacheCreationInputTokens,
+          );
         }
         continue;
       }
@@ -127,10 +176,13 @@ export class AnthropicProvider implements Provider {
           finishReason = event.delta.stop_reason;
         }
         if (event.usage !== undefined) {
-          usage = {
-            inputTokens: usage?.inputTokens ?? 0,
-            outputTokens: event.usage.output_tokens ?? usage?.outputTokens ?? 0,
-          };
+          outputTokens = event.usage.output_tokens ?? outputTokens;
+          usage = buildUsage(
+            inputTokens,
+            outputTokens,
+            cacheReadInputTokens,
+            cacheCreationInputTokens,
+          );
         }
         continue;
       }
@@ -189,6 +241,22 @@ export class AnthropicProvider implements Provider {
   }
 }
 
+function buildUsage(
+  inputTokens: number,
+  outputTokens: number,
+  cacheReadInputTokens: number | undefined,
+  cacheCreationInputTokens: number | undefined,
+): Usage {
+  const usage: Usage = { inputTokens, outputTokens };
+  if (cacheReadInputTokens !== undefined) {
+    usage.cacheReadInputTokens = cacheReadInputTokens;
+  }
+  if (cacheCreationInputTokens !== undefined) {
+    usage.cacheCreationInputTokens = cacheCreationInputTokens;
+  }
+  return usage;
+}
+
 function buildRequestBody(model: string, request: ChatRequest): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model,
@@ -197,10 +265,18 @@ function buildRequestBody(model: string, request: ChatRequest): Record<string, u
     messages: toAnthropicMessages(request.messages),
   };
   if (request.system !== undefined && request.system !== '') {
-    body.system = request.system;
+    // Anthropic 只有显式 cache_control 才会做提示缓存；Agent 每步重发稳定前缀，收益最大。
+    body.system = [
+      { type: 'text', text: request.system, cache_control: { type: 'ephemeral' } },
+    ];
   }
   if (request.tools !== undefined && request.tools.length > 0) {
-    body.tools = request.tools.map(toAnthropicTool);
+    const tools = request.tools.map(toAnthropicTool);
+    const lastTool = tools.at(-1);
+    if (lastTool !== undefined) {
+      tools[tools.length - 1] = { ...lastTool, cache_control: { type: 'ephemeral' } };
+    }
+    body.tools = tools;
   }
   if (request.temperature !== undefined) {
     body.temperature = request.temperature;

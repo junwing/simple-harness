@@ -226,10 +226,26 @@ function mergeUsage(total: Usage | undefined, next: Usage | undefined): Usage | 
   if (next === undefined) {
     return total;
   }
-  return {
+  const merged: Usage = {
     inputTokens: total.inputTokens + next.inputTokens,
     outputTokens: total.outputTokens + next.outputTokens,
   };
+  const cacheRead = addOptional(total.cacheReadInputTokens, next.cacheReadInputTokens);
+  if (cacheRead !== undefined) {
+    merged.cacheReadInputTokens = cacheRead;
+  }
+  const cacheCreation = addOptional(total.cacheCreationInputTokens, next.cacheCreationInputTokens);
+  if (cacheCreation !== undefined) {
+    merged.cacheCreationInputTokens = cacheCreation;
+  }
+  return merged;
+}
+
+function addOptional(left: number | undefined, right: number | undefined): number | undefined {
+  if (left === undefined && right === undefined) {
+    return undefined;
+  }
+  return (left ?? 0) + (right ?? 0);
 }
 
 function finishEvent(reason: 'completed' | 'max_steps', usage: Usage | undefined): AgentEvent {

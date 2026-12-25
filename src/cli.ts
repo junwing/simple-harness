@@ -29,6 +29,7 @@ export interface CliArgs {
   config?: string;
   profile?: string;
   model?: string;
+  session?: string;
   trustProject?: boolean;
   help: boolean;
 }
@@ -40,7 +41,8 @@ export const CLI_USAGE = `用法：harness [选项]
   --config <path>   指定配置文件（跳过自动发现）
   --profile <name>  选择运行时 profile
   --model <id>      指定模型定义 id
-  --trust-project   信任项目配置中的 Skill 工具与 stdio MCP 服务
+  --session <id>    续接已有文件会话（不传则新建）
+  --trust-project   信任项目配置中的 Skill 工具、MCP 服务与模型连接设置
   -h, --help        显示帮助信息
 
 环境变量：
@@ -52,6 +54,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
   let config: string | undefined;
   let profile: string | undefined;
   let model: string | undefined;
+  let session: string | undefined;
   let trustProject = false;
   let help: boolean;
   try {
@@ -61,6 +64,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
         config: { type: 'string' },
         profile: { type: 'string' },
         model: { type: 'string' },
+        session: { type: 'string' },
         'trust-project': { type: 'boolean' },
         help: { type: 'boolean', short: 'h' },
       },
@@ -70,6 +74,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     config = requireNonEmptyOption(values.config, '--config');
     profile = requireNonEmptyOption(values.profile, '--profile');
     model = requireNonEmptyOption(values.model, '--model');
+    session = requireNonEmptyOption(values.session, '--session');
     trustProject = values['trust-project'] === true;
     help = values.help === true;
   } catch (cause) {
@@ -87,6 +92,7 @@ export function parseCliArgs(argv: string[]): CliArgs {
     ...(config !== undefined ? { config } : {}),
     ...(profile !== undefined ? { profile } : {}),
     ...(model !== undefined ? { model } : {}),
+    ...(session !== undefined ? { session } : {}),
     ...(trustProject ? { trustProject } : {}),
   };
 }
@@ -141,10 +147,15 @@ function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliC
  * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
  * 运行错误在这里转成 stderr 输出，便于 REPL 继续处理后续输入。
  */
-export async function streamTurn(agent: Agent, input: string, writers: CliWriters): Promise<void> {
+export async function streamTurn(
+  agent: Agent,
+  input: string,
+  writers: CliWriters,
+  signal?: AbortSignal,
+): Promise<void> {
   let wroteText = false;
   try {
-    for await (const event of agent.run(input)) {
+    for await (const event of agent.run(input, signal !== undefined ? { signal } : undefined)) {
       if (event.type === 'text_delta') {
         writers.stdout.write(event.text);
         wroteText = true;
@@ -157,7 +168,11 @@ export async function streamTurn(agent: Agent, input: string, writers: CliWriter
       }
     }
   } catch (error) {
-    writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
+    if (error instanceof Error && error.name === 'AbortError') {
+      writers.stderr.write('[error] 操作已取消\n');
+    } else {
+      writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
+    }
   } finally {
     if (wroteText) {
       writers.stdout.write('\n');
@@ -165,11 +180,17 @@ export async function streamTurn(agent: Agent, input: string, writers: CliWriter
   }
 }
 
+export interface RunReplOptions {
+  /** 当前轮次的 AbortController 变化时回调；回合结束时回调 undefined。 */
+  onTurnController?: (controller: AbortController | undefined) => void;
+}
+
 /** 交互式 REPL 循环：逐行读取输入，处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
   lines: AsyncIterable<string>,
+  options: RunReplOptions = {},
 ): Promise<void> {
   for await (const rawLine of lines) {
     const line = rawLine.trim();
@@ -184,7 +205,13 @@ export async function runRepl(
       writers.stderr.write('会话已清空\n');
       continue;
     }
-    await streamTurn(agent, line, writers);
+    const controller = new AbortController();
+    options.onTurnController?.(controller);
+    try {
+      await streamTurn(agent, line, writers, controller.signal);
+    } finally {
+      options.onTurnController?.(undefined);
+    }
   }
 }
 
@@ -214,7 +241,13 @@ async function main(): Promise<void> {
       ...(args.model !== undefined ? { model: args.model } : {}),
       ...(args.trustProject !== undefined ? { trustProject: args.trustProject } : {}),
     });
-    runtime = await createHarnessFromConfig(config);
+    for (const warning of config.warnings) {
+      writers.stderr.write(`[config] ${warning.message}\n`);
+    }
+    runtime = await createHarnessFromConfig(
+      config,
+      args.session !== undefined ? { sessionId: args.session } : {},
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     writers.stderr.write(`${message}\n`);
@@ -223,7 +256,9 @@ async function main(): Promise<void> {
   }
 
   const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
-  writers.stderr.write(`模型：${config.model.model}${profileHint}（输入 /exit 退出，/clear 清空会话）\n`);
+  writers.stderr.write(
+    `模型：${config.model.model}${profileHint}，会话：${runtime.session.id}（输入 /exit 退出，/clear 清空会话）\n`,
+  );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
   const rl = createInterface({
@@ -235,6 +270,22 @@ async function main(): Promise<void> {
   rl.on('close', () => {
     rlClosed = true;
   });
+
+  let turnController: AbortController | undefined;
+  const handleInterrupt = (): void => {
+    if (turnController !== undefined) {
+      turnController.abort();
+      return;
+    }
+    rl.close();
+  };
+  const handleTerminate = (): void => {
+    turnController?.abort();
+    rl.close();
+  };
+  rl.on('SIGINT', handleInterrupt);
+  process.on('SIGINT', handleInterrupt);
+  process.once('SIGTERM', handleTerminate);
   try {
     rl.setPrompt('> ');
     rl.prompt();
@@ -250,8 +301,16 @@ async function main(): Promise<void> {
           }
         }
       })(),
+      {
+        onTurnController: (controller) => {
+          turnController = controller;
+        },
+      },
     );
   } finally {
+    process.off('SIGINT', handleInterrupt);
+    process.off('SIGTERM', handleTerminate);
+    rl.removeListener('SIGINT', handleInterrupt);
     rl.close();
     await runtime.close();
   }

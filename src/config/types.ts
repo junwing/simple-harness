@@ -56,6 +56,8 @@ export interface McpServerConfig {
   command?: string;
   args?: string[];
   env?: Record<string, string>;
+  /** 是否让 stdio 子进程继承完整 process.env；默认 false，仅透传基础变量。 */
+  inheritEnv?: boolean;
   url?: string;
   headersEnv?: Record<string, string>;
   enabled?: boolean;
@@ -122,12 +124,14 @@ export interface ResolvedMcpServerConfig {
   command?: string;
   args: string[];
   env: Record<string, string>;
+  /** 是否让 stdio 子进程继承完整 process.env；默认 false。 */
+  inheritEnv?: boolean;
   url?: string;
   headersEnv: Record<string, string>;
   enabled: boolean;
   required: boolean;
   timeoutMs?: number;
-  /** 配置受项目级文件影响；stdio 服务需显式信任后才启动。 */
+  /** 配置受项目级文件影响；服务需显式信任后才会连接。 */
   fromProject?: boolean;
 }
 

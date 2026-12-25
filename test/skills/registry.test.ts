@@ -139,6 +139,31 @@ description: 写作助手
   );
 });
 
+test('SkillRegistry 拒绝非 ASCII Skill 名，并跳过超长或非法最终工具名', async (t) => {
+  const root = createTempDir(t);
+  writeSkill(root, 'chinese', '---\nname: 我的技能\n---\n提示词。\n');
+  writeSkill(root, 'dotted', '---\nname: my.skill\n---\n提示词。\n');
+  writeSkill(
+    root,
+    'long-tools',
+    '---\nname: long-tools\n---\n仍保留提示词。\n',
+    `export const tools = [
+  { name: 'ok', execute: () => 'ok' },
+  { name: ${JSON.stringify('x'.repeat(60))}, execute: () => 'too-long' },
+];
+`,
+  );
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([root]));
+
+  assert.deepEqual(contributions.skills.map((skill) => skill.name), ['long-tools']);
+  assert.deepEqual(contributions.tools.map((tool) => tool.name), ['skill__long-tools__ok']);
+  assert.equal(warnings.some((message) => message.includes('Skill 名称不合法')), true);
+  assert.equal(warnings.some((message) => message.includes('不符合模型要求')), true);
+});
+
 test('SkillRegistry 对无效 Skill / 工具告警跳过，对重名报错', async (t) => {
   const root = createTempDir(t);
   writeSkill(root, 'broken', '---\nname: broken\n正文没有闭合 frontmatter');

@@ -37,6 +37,7 @@ const MCP_SERVER_KEYS = [
   'command',
   'args',
   'env',
+  'inheritEnv',
   'url',
   'headersEnv',
   'enabled',
@@ -100,6 +101,7 @@ const MCP_SERVER_SCHEMA: JsonSchema = {
     command: { type: 'string' },
     args: { type: 'array', items: { type: 'string' } },
     env: { type: 'object' },
+    inheritEnv: { type: 'boolean' },
     url: { type: 'string' },
     headersEnv: { type: 'object' },
     enabled: { type: 'boolean' },
@@ -380,6 +382,9 @@ function normalizeMcpServer(
   }
   if (value.env !== undefined) {
     result.env = takeStringRecord(layer, `${fieldPath}.env`, value.env, { allowEmptyValues: true });
+  }
+  if (value.inheritEnv !== undefined) {
+    result.inheritEnv = takeBoolean(layer, `${fieldPath}.inheritEnv`, value.inheritEnv);
   }
   if (value.url !== undefined) {
     result.url = takeNonEmptyString(layer, `${fieldPath}.url`, value.url);

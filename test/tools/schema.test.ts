@@ -90,3 +90,39 @@ test('类型不匹配时停止对该值的深层校验', () => {
 
   assert.deepEqual(validateValue(schema, null).errors, ['$: expected object, got null']);
 });
+
+test('type 数组匹配任一类型即可', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: { a: { type: ['string', 'null'] } },
+    required: ['a'],
+  };
+
+  assert.equal(validateValue(schema, { a: 'x' }).valid, true);
+  assert.equal(validateValue(schema, { a: null }).valid, true);
+  assert.deepEqual(validateValue(schema, { a: 1 }).errors, [
+    '$.a: expected string|null, got number',
+  ]);
+});
+
+test('anyOf 与 const 关键字参与校验', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: {
+      mode: { const: 'fast' },
+      value: {
+        anyOf: [{ type: 'string' }, { type: 'number' }],
+      },
+    },
+    required: ['mode', 'value'],
+  };
+
+  assert.equal(validateValue(schema, { mode: 'fast', value: 'a' }).valid, true);
+  assert.equal(validateValue(schema, { mode: 'fast', value: 1 }).valid, true);
+  assert.deepEqual(validateValue(schema, { mode: 'fast', value: true }).errors, [
+    '$.value: value does not match any schema in anyOf',
+  ]);
+  assert.deepEqual(validateValue(schema, { mode: 'slow', value: 'a' }).errors, [
+    '$.mode: value does not match const',
+  ]);
+});

@@ -18,12 +18,17 @@ export type SchemaType = 'object' | 'string' | 'number' | 'integer' | 'boolean' 
 
 /** 工具参数使用的 JSON Schema 子集。 */
 export type JsonSchema = {
-  type?: SchemaType;
+  /** 单个类型或类型数组（如 `['string', 'null']`）。 */
+  type?: SchemaType | SchemaType[];
   description?: string;
   properties?: Record<string, JsonSchema>;
   required?: string[];
   items?: JsonSchema;
   enum?: unknown[];
+  /** 值匹配任一子 schema 即可。 */
+  anyOf?: JsonSchema[];
+  /** 值必须与给定字面量深度相等。 */
+  const?: unknown;
 };
 
 /** 提供给模型和注册表的工具描述。 */
@@ -60,8 +65,13 @@ export interface ToolResult {
 }
 
 export interface Usage {
+  /** 总输入 token（含缓存读取与缓存写入）。 */
   inputTokens: number;
   outputTokens: number;
+  /** 命中提示缓存的输入 token（Anthropic cache_read_input_tokens 等）。 */
+  cacheReadInputTokens?: number;
+  /** 写入提示缓存的输入 token（Anthropic cache_creation_input_tokens 等）。 */
+  cacheCreationInputTokens?: number;
 }
 
 /** 传给 Provider 的一次模型请求。 */

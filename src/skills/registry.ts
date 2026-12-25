@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { parseYamlConfig } from '../config/parser.ts';
 import type { ResolvedSkillsConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
+import { isValidToolName } from '../tools/registry.ts';
 import type { JsonSchema, ToolContext, ToolDefinition } from '../types.ts';
 import type {
   SkillContributions,
@@ -12,7 +13,8 @@ import type {
   SkillRegistryOptions,
 } from './types.ts';
 
-const SKILL_NAME_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N}._-]*$/u;
+// Skill 名会进入工具名（skill__<name>__<tool>），收敛为 ASCII 以兼容模型侧函数名约束。
+const SKILL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 const TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 
 interface ParsedSkillFile {
@@ -251,8 +253,15 @@ function adaptSkillTool(
     context: ToolContext,
   ) => Promise<unknown> | unknown;
   const inputSchema = (rawTool.inputSchema ?? { type: 'object' }) as JsonSchema;
+  const fullName = `skill__${skill.name}__${rawTool.name}`;
+  if (!isValidToolName(fullName)) {
+    warn(
+      `Skill 工具名 "${fullName}" 不符合模型要求（仅允许 1-64 位字母、数字、下划线与连字符），已跳过：${toolsPath}`,
+    );
+    return undefined;
+  }
   return {
-    name: `skill__${skill.name}__${rawTool.name}`,
+    name: fullName,
     description: typeof rawTool.description === 'string' ? rawTool.description : '',
     inputSchema,
     execute: (input, context) => execute.call(rawTool, input, context),

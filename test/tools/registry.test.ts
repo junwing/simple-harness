@@ -45,3 +45,15 @@ test('重复注册同名工具时抛出 HarnessError', () => {
     (error: unknown) => error instanceof HarnessError && error.code === 'TOOL_ALREADY_REGISTERED',
   );
 });
+
+test('拒绝不符合模型要求的工具名（字符集与长度）', () => {
+  const registry = new ToolRegistry();
+
+  for (const name of ['bad name', '中文工具', 'a'.repeat(65), 'dot.name']) {
+    assert.throws(
+      () => registry.register({ ...echo, name }),
+      (error: unknown) => error instanceof HarnessError && error.code === 'TOOL_NAME_INVALID',
+    );
+  }
+  assert.doesNotThrow(() => registry.register({ ...echo, name: 'a'.repeat(64) }));
+});

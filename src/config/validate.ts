@@ -35,6 +35,8 @@ export interface ResolveContext {
   origins: Map<string, string>;
   originLayers: Map<string, ConfigLayerName>;
   trustProject: boolean;
+  /** 未信任项目层时被忽略的字段路径，用于给出可操作的错误提示。 */
+  ignoredProjectFields: Set<string>;
   sources: ConfigSourceInfo[];
   warnings: ConfigWarning[];
 }
@@ -58,9 +60,24 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
   }
 
   const sessionData = data.session ?? {};
+  const defaultSessionDir = path.join(context.projectRoot, '.harness', 'sessions');
+  let sessionDir = sessionData.dir ?? defaultSessionDir;
+  // 未信任项目层不能把会话写入指向项目目录之外；越界时回退默认目录并告警。
+  if (
+    sessionData.dir !== undefined &&
+    !context.trustProject &&
+    lookupOriginLayer(context.originLayers, 'session.dir') === 'project' &&
+    !isPathWithin(context.projectRoot, sessionData.dir)
+  ) {
+    context.warnings.push({
+      code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+      message: `未信任项目配置，session.dir 超出项目目录，已回退默认目录 ${defaultSessionDir}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+    });
+    sessionDir = defaultSessionDir;
+  }
   const session: ResolvedSessionConfig = {
     storage: sessionData.storage ?? 'memory',
-    dir: sessionData.dir ?? path.join(context.projectRoot, '.harness', 'sessions'),
+    dir: sessionDir,
   };
 
   const skills = resolveSkills(data, context);
@@ -163,7 +180,10 @@ function validateModelCompleteness(
   }
   if (envOverrides?.baseUrl === undefined && model.baseUrl === undefined) {
     const hint = envOverrides !== undefined ? '，也可通过 HARNESS_BASE_URL 提供' : '';
-    throw new ConfigError(`模型 "${id}" 缺少必填字段 baseUrl${hint}`, {
+    const trustHint = context.ignoredProjectFields.has(`${fieldBase}.baseUrl`)
+      ? '（项目层 baseUrl 因未信任已被忽略，可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）'
+      : '';
+    throw new ConfigError(`模型 "${id}" 缺少必填字段 baseUrl${hint}${trustHint}`, {
       code: 'CONFIG_VALIDATION_ERROR',
       fieldPath: `${fieldBase}.baseUrl`,
       source: sourceFor('baseUrl'),
@@ -202,7 +222,10 @@ function resolveModelApiKey(
   if (context.envOverrides.apiKey !== undefined) {
     return context.envOverrides.apiKey;
   }
-  throw new ConfigError(`模型 "${id}" 缺少 API Key：请配置 apiKeyEnv 或设置 HARNESS_API_KEY`, {
+  const trustHint = context.ignoredProjectFields.has(`${fieldBase}.apiKeyEnv`)
+    ? '（项目层 apiKeyEnv 因未信任已被忽略，可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）'
+    : '';
+  throw new ConfigError(`模型 "${id}" 缺少 API Key：请配置 apiKeyEnv 或设置 HARNESS_API_KEY${trustHint}`, {
     code: 'CONFIG_SECRET_MISSING',
     fieldPath: fieldBase,
     source: lookupOrigin(context.origins, fieldBase),
@@ -320,6 +343,7 @@ function resolveMcpServer(
       command,
       args: server.args ?? [],
       env: { ...(server.env ?? {}) },
+      ...(server.inheritEnv !== undefined ? { inheritEnv: server.inheritEnv } : {}),
       headersEnv: {},
       enabled: server.enabled ?? false,
       required: server.required ?? false,
@@ -339,6 +363,9 @@ function resolveMcpServer(
   }
   if (server.env !== undefined) {
     fail('使用 http 时不允许配置 env', 'env');
+  }
+  if (server.inheritEnv !== undefined) {
+    fail('使用 http 时不允许配置 inheritEnv', 'inheritEnv');
   }
   return {
     transport,
@@ -360,6 +387,11 @@ function hasProjectOrigin(originLayers: Map<string, ConfigLayerName>, fieldBase:
     }
   }
   return false;
+}
+
+function isPathWithin(root: string, target: string): boolean {
+  const relative = path.relative(root, target);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
 function deepFreeze<T>(value: T): T {

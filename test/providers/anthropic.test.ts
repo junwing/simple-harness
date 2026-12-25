@@ -119,7 +119,9 @@ test('AnthropicProvider 转换请求并聚合文本与工具调用流', async ()
   assert.equal(capturedBody?.max_tokens, 512);
   assert.equal(capturedBody?.stream, true);
   assert.equal(capturedBody?.temperature, 0.2);
-  assert.equal(capturedBody?.system, '系统提示');
+  assert.deepEqual(capturedBody?.system, [
+    { type: 'text', text: '系统提示', cache_control: { type: 'ephemeral' } },
+  ]);
   assert.deepEqual(capturedBody?.tools, [
     {
       name: 'weather',
@@ -129,6 +131,7 @@ test('AnthropicProvider 转换请求并聚合文本与工具调用流', async ()
         properties: { city: { type: 'string' } },
         required: ['city'],
       },
+      cache_control: { type: 'ephemeral' },
     },
   ]);
   assert.deepEqual(capturedBody?.messages, [
@@ -190,6 +193,7 @@ test('AnthropicProvider 默认 max_tokens 并在 HTTP 错误时抛出 ProviderEr
     baseUrl: 'https://api.anthropic.com/v1',
     apiKey: 'key',
     model: 'claude-test',
+    maxRetries: 0,
     fetch: (async () => new Response('overloaded', { status: 529 })) satisfies typeof fetch,
   });
   await assert.rejects(
@@ -205,6 +209,77 @@ test('AnthropicProvider 默认 max_tokens 并在 HTTP 错误时抛出 ProviderEr
       return true;
     },
   );
+});
+
+test('AnthropicProvider 汇总缓存读写 token 到 Usage', async () => {
+  const fakeFetch = (async () =>
+    eventStream([
+      {
+        type: 'message_start',
+        message: {
+          usage: {
+            input_tokens: 10,
+            cache_creation_input_tokens: 100,
+            cache_read_input_tokens: 900,
+            output_tokens: 1,
+          },
+        },
+      },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } },
+      { type: 'message_stop' },
+    ])) satisfies typeof fetch;
+  const provider = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: fakeFetch,
+  });
+
+  const events = await collect(provider, {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  });
+
+  assert.deepEqual(events, [
+    {
+      type: 'usage',
+      usage: {
+        inputTokens: 1010,
+        outputTokens: 5,
+        cacheReadInputTokens: 900,
+        cacheCreationInputTokens: 100,
+      },
+    },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('AnthropicProvider 对 529 响应重试后成功', async () => {
+  let attempts = 0;
+  const fakeFetch = (async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Response('overloaded', { status: 529 });
+    }
+    return eventStream([
+      { type: 'message_start', message: { usage: { input_tokens: 2, output_tokens: 1 } } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
+      { type: 'message_stop' },
+    ]);
+  }) satisfies typeof fetch;
+  const provider = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: fakeFetch,
+    maxRetries: 2,
+    retryBaseDelayMs: 1,
+  });
+
+  const events = await collect(provider, {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  });
+  assert.equal(attempts, 2);
+  assert.equal(events.at(-1)?.type, 'finish');
 });
 
 test('AnthropicProvider 处理流内错误与预取消信号', async () => {

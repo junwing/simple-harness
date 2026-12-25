@@ -21,6 +21,7 @@ export interface McpTransport {
     method: string,
     params?: Record<string, unknown>,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<unknown>;
   notify(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<void>;
   close(): Promise<void>;
