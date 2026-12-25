@@ -126,3 +126,58 @@ test('anyOf 与 const 关键字参与校验', () => {
     '$.mode: value does not match const',
   ]);
 });
+
+test('本地 $ref / $defs 解析并校验引用目标', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: { filter: { $ref: '#/$defs/Filter' } },
+    required: ['filter'],
+    $defs: {
+      Filter: {
+        type: 'object',
+        properties: { limit: { type: 'integer', minimum: 1 } },
+        required: ['limit'],
+      },
+    },
+  };
+
+  assert.equal(validateValue(schema, { filter: { limit: 5 } }).valid, true);
+  assert.deepEqual(validateValue(schema, { filter: {} }).errors, [
+    '$.filter.limit: required property is missing',
+  ]);
+  assert.deepEqual(validateValue(schema, { filter: { limit: 0 } }).errors, [
+    '$.filter.limit: number is less than minimum 1',
+  ]);
+
+  const cyclic: JsonSchema = {
+    $defs: { A: { $ref: '#/$defs/B' }, B: { $ref: '#/$defs/A' } },
+    $ref: '#/$defs/A',
+  };
+  assert.equal(validateValue(cyclic, 'anything').valid, true);
+});
+
+test('additionalProperties、oneOf、not 与字符串约束参与校验', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: { name: { type: 'string', minLength: 2, pattern: '^[a-z]+$' } },
+    additionalProperties: false,
+  };
+  assert.equal(validateValue(schema, { name: 'abc' }).valid, true);
+  assert.deepEqual(validateValue(schema, { name: 'A' }).errors, [
+    '$.name: string is shorter than minLength 2',
+    '$.name: string does not match pattern',
+  ]);
+  assert.deepEqual(validateValue(schema, { name: 'abc', extra: 1 }).errors, [
+    '$.extra: additional property is not allowed',
+  ]);
+
+  const choice: JsonSchema = {
+    oneOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }],
+    not: { const: 'no' },
+  };
+  assert.equal(validateValue(choice, 'yes').valid, true);
+  assert.deepEqual(validateValue(choice, 'no').errors, ['$: value must not match schema in not']);
+  assert.deepEqual(validateValue(choice, null).errors, [
+    '$: value must match exactly one schema in oneOf',
+  ]);
+});

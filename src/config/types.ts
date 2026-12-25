@@ -24,6 +24,9 @@ export interface ConfigWarning {
   message: string;
 }
 
+/** OpenAI 兼容 Provider 用于传递最大输出 token 的请求字段。 */
+export type ModelMaxTokensField = 'max_tokens' | 'max_completion_tokens';
+
 /** 模型连接定义；单层允许只写差异字段，合并后由 Resolve 校验完整性。 */
 export interface ModelConfig {
   type?: string;
@@ -31,6 +34,16 @@ export interface ModelConfig {
   model?: string;
   apiKey?: string;
   apiKeyEnv?: string;
+  /** 显式指定最大 token 字段，默认按模型名推断。 */
+  maxTokensField?: ModelMaxTokensField;
+  /** 等待响应头超时（毫秒）；0 表示禁用，默认 60000。 */
+  timeoutMs?: number;
+  /** 429 / 5xx 与网络错误的最大重试次数，默认 2。 */
+  maxRetries?: number;
+  /** 指数退避基础间隔（毫秒），默认 300。 */
+  retryBaseDelayMs?: number;
+  /** 流式响应相邻事件的空闲超时（毫秒）；0 表示禁用，默认 60000。 */
+  streamIdleTimeoutMs?: number;
 }
 
 export interface AgentConfig {
@@ -97,6 +110,11 @@ export interface ResolvedModelConfig {
   baseUrl: string;
   model: string;
   apiKey: string;
+  maxTokensField?: ModelMaxTokensField;
+  timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  streamIdleTimeoutMs?: number;
 }
 
 export interface ResolvedAgentConfig {
@@ -115,7 +133,7 @@ export interface ResolvedSkillsConfig {
   dirs: string[];
   enabled: string[];
   disabled: string[];
-  /** 来自未信任项目配置的目录：仅加载提示词，不导入其中的 tools.mjs。 */
+  /** 来自未信任仓库内配置的目录：整体跳过加载，不注入提示词也不导入 tools.mjs。 */
   untrustedDirs?: string[];
 }
 
@@ -148,7 +166,7 @@ export interface ResolvedConfig {
   session: ResolvedSessionConfig;
   skills: ResolvedSkillsConfig;
   mcp: ResolvedMcpConfig;
-  /** 是否显式信任项目级配置中的可执行扩展（Skill 工具与项目 stdio MCP）。 */
+  /** 是否显式信任仓库内配置（project / local 层）中的模型连接、Skills 提示词与可执行扩展。 */
   trustProject: boolean;
   sources: ConfigSourceInfo[];
   warnings: ConfigWarning[];

@@ -1,7 +1,15 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { ConfigError, formatLayerSource } from './errors.ts';
-import type { ConfigLayer } from './types.ts';
+import type { ConfigLayer, ConfigLayerName } from './types.ts';
+
+/**
+ * 自动发现且位于 projectRoot 内的层（project 与 local）由仓库内容提供：
+ * 本地覆盖文件同样可能被第三方仓库提交，未显式信任时需与项目层同等受闸门约束。
+ */
+export function isProjectControlledLayer(layer: ConfigLayerName | undefined): boolean {
+  return layer === 'project' || layer === 'local';
+}
 
 export interface DiscoverConfigLayersOptions {
   /** 已解析为绝对路径的工作目录。 */

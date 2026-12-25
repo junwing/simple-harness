@@ -151,6 +151,18 @@ export type JsonSchema = {
   enum?: unknown[];
   anyOf?: JsonSchema[];
   const?: unknown;
+  $ref?: string;               // 本地引用，如 #/$defs/Filter
+  $defs?: Record<string, JsonSchema>;
+  definitions?: Record<string, JsonSchema>;
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  not?: JsonSchema;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
 };
 
 export interface ToolSpec {
@@ -176,11 +188,12 @@ export class ToolRegistry {
 }
 ```
 
-- 校验器只实现上述 schema 子集（`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`const`）；未列出的关键字忽略，不做断言。
+- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`；`format` 等未列出的注解关键字忽略。
 - 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
 - 工具失败不是致命错误：未知工具、参数校验失败、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
+- 取消发生在工具执行期间时，为所有未回填的 `tool_use` 补 `isError: true` 的 `tool_result`（content 为 `Tool call cancelled`），保证会话历史始终成对；`buildRequest` 还会为回放/异常中断产生的悬空 `tool_use` 临时补合成结果（不修改会话历史）。
 
 ### 4.3 Provider 抽象
 
@@ -221,9 +234,9 @@ export interface Provider {
 - Provider 自身持有端点、模型名、密钥等配置；不在 `ChatRequest` 中传模型配置。
 - 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
 - 内置实现：`OpenAICompatibleProvider`（Chat Completions）与 `AnthropicProvider`（Messages API），配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试；SSE 解析共享根目录 `sse.ts`。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
-- 请求默认等待响应头超时 60s，并对 429 / 5xx / 网络错误做最多 2 次指数退避重试（`timeoutMs`、`maxRetries`、`retryBaseDelayMs` 可注入覆盖）；超时抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消仍抛 `AbortError`。
-- OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`（可用 `maxTokensField` 显式覆盖）。Anthropic 分支在 system 与最后一个 tool 上打 `cache_control` 启用提示缓存，并把 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。
-- `ProviderRegistry` 按模型 `type` 创建实例；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
+- 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）。
+- OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。
+- `ProviderRegistry` 按模型 `type` 创建实例，并透传模型定义中的 `maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 
 ### 4.4 Session
 
@@ -308,8 +321,9 @@ Agent loop 约定：
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
-- 项目信任闸门：项目层 Skills 目录的 `tools.mjs`、受项目层影响的 stdio / HTTP MCP 服务、项目层指定的模型 `baseUrl` / `apiKeyEnv` 默认不生效（仅告警跳过/回退），项目层 `session.dir` 未信任时不得指向项目目录之外；必须经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任。项目 YAML 不能自授权，用户层/本地层配置不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
-- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时（传入 `--session` 可续接已有会话）；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；启动提示回显会话 id；退出时调用 `runtime.close()`。
+- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型 `baseUrl` / `apiKeyEnv` 与 `agent.system`（含 profile 内覆盖）忽略并告警；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
+- `agent.maxSteps` 硬上限 256、`agent.maxTokens` 硬上限 128000，超限报 `CONFIG_VALIDATION_ERROR`。
+- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
 - 支持 `/exit`、`/clear`；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
 - CLI 自身不内置任何文件/命令等有副作用的工具；启用的 Skills / MCP 工具由 bootstrap 注册。
@@ -343,8 +357,8 @@ Agent loop 约定：
 
 - **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
 - **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
-- **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；Skill 名收敛为 ASCII，工具命名空间 `skill__<name>__<tool>` 且最终名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（不合法则告警跳过该工具），由 `SkillRegistry` 加载并注入 system 提示词。
-- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 并发连接（`tools/list` 跟随 `nextCursor` 分页拉取，工具按配置顺序注册；项目来源的 stdio / HTTP 服务均需 `trustProject` 才连接）；`ToolContext.signal` 透传到 `tools/call`（stdio 拒绝 pending 请求、HTTP abort fetch）；stdio 子进程默认只透传基础环境变量，可用 `inheritEnv: true` 继承完整 `process.env`，stdout 非 JSON 日志行只告警忽略；HTTP 传输兼容 JSON 与 SSE 响应并在关闭时发送 DELETE 终止会话；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。
+- **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；Skill 名收敛为 ASCII，工具命名空间 `skill__<name>__<tool>` 且最终名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（不合法则告警跳过该工具），由 `SkillRegistry` 加载并注入 system 提示词；未信任的仓库内 Skills 目录整体跳过加载。
+- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 并发连接（`tools/list` 跟随 `nextCursor` 分页拉取，工具按配置顺序注册；来自仓库内配置层的 stdio / HTTP 服务均需 `trustProject` 才连接）；`ToolContext.signal` 透传到 `tools/call`（stdio 拒绝 pending 请求、HTTP abort fetch）；stdio 子进程默认只透传基础环境变量，可用 `inheritEnv: true` 继承完整 `process.env`，stdout 非 JSON 日志行只告警忽略；HTTP 传输兼容 JSON 与 SSE 响应并在关闭时发送 DELETE 终止会话；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。已知边界：当前为纯 request/response，协议版本固定 `2024-11-05`，尚未实现 `Last-Event-ID`、GET 订阅与协议版本协商。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
 
 ## 8. 路线图与验收标准

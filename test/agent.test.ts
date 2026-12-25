@@ -459,3 +459,100 @@ test('Provider 致命错误直接抛出，不写入 assistant 消息', async () 
     { role: 'user', content: [{ type: 'text', text: 'hi' }] },
   ]);
 });
+
+test('工具执行期间取消：补齐 isError tool_result，后续 run 不再出现悬空 tool_use', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'slow',
+    description: '等待取消',
+    inputSchema: { type: 'object' },
+    execute: (_input, context) =>
+      new Promise((_resolve, reject) => {
+        context.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'));
+        });
+      }),
+  });
+  const call = { id: 'call_cancel', name: 'slow', input: {} };
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '恢复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+  const controller = new AbortController();
+
+  await assert.rejects(
+    (async () => {
+      for await (const event of agent.run('慢工具', { signal: controller.signal })) {
+        if (event.type === 'tool_start') {
+          controller.abort();
+        }
+      }
+    })(),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: '慢工具' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call_cancel', name: 'slow', input: {} }] },
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 'call_cancel',
+          content: 'Tool call cancelled',
+          isError: true,
+        },
+      ],
+    },
+  ]);
+
+  const events = await collect(agent.run('继续'));
+  assert.equal(events.at(-1)?.type, 'run_end');
+  assert.deepEqual(provider.requests[1]?.messages.slice(0, 3), agent.session.messages.slice(0, 3));
+});
+
+test('回放存在悬空 tool_use 的会话时，请求自动补 isError tool_result', async () => {
+  const session = new InMemorySession('dangling');
+  session.append({ role: 'user', content: [{ type: 'text', text: '旧问题' }] });
+  session.append({
+    role: 'assistant',
+    content: [{ type: 'tool_use', id: 'old_call', name: 'old', input: {} }],
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '好的' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, session });
+
+  await collect(agent.run('继续'));
+
+  assert.deepEqual(provider.requests[0]?.messages, [
+    { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'old_call', name: 'old', input: {} }],
+    },
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 'old_call',
+          content: 'Tool call has no recorded result (interrupted)',
+          isError: true,
+        },
+        { type: 'text', text: '继续' },
+      ],
+    },
+  ]);
+});

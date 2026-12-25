@@ -37,7 +37,7 @@ node dist/cli.js
 CLI 参数 > 环境变量 > .harness/config.local.yaml > 项目 .harness/config.yaml > 用户 ~/.harness/config.yaml > 内置默认值
 ```
 
-完整示例见 [.harness/config.example.yaml](./.harness/config.example.yaml)。个人连接配置建议放到 `~/.harness/config.yaml` 或项目 `.harness/config.local.yaml`（已 `.gitignore`）；项目级配置禁止明文 `apiKey`，请使用 `apiKeyEnv` 引用环境变量。未信任项目配置中的 `baseUrl` / `apiKeyEnv` 会被忽略并告警，使用项目级连接配置需加 `--trust-project`。
+完整示例见 [.harness/config.example.yaml](./.harness/config.example.yaml)。个人连接配置建议放到 `~/.harness/config.yaml` 或项目 `.harness/config.local.yaml`（已 `.gitignore`）；项目级配置禁止明文 `apiKey`，请使用 `apiKeyEnv` 引用环境变量。未信任仓库内配置（项目层与本地覆盖层）中的 `baseUrl` / `apiKeyEnv` / `agent.system` 会被忽略并告警，使用这类连接配置需加 `--trust-project`。
 
 ```yaml
 version: 1
@@ -64,7 +64,7 @@ CLI 选项：
 | `--config <path>` | 指定配置文件（跳过自动发现） |
 | `--profile <name>` | 选择 profile（切换模型与运行时参数） |
 | `--model <id>` | 指定模型定义 id |
-| `--session <id>` | 续接已有文件会话（不传则新建） |
+| `--session <id>` | 续接已有文件会话（需 `session.storage: file`；不传则新建） |
 | `--trust-project` | 信任项目配置中的 Skill 工具模块、MCP 服务与模型连接设置 |
 | `-h, --help` | 显示用法 |
 
@@ -80,14 +80,16 @@ pnpm start
 
 其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）、`HARNESS_TRUST_PROJECT=true`（等价 `--trust-project`）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
 
-项目级配置默认受信任闸门保护：项目 `.harness/skills` 中的 `tools.mjs`、受项目层配置影响的 stdio / HTTP MCP 服务、项目层指定的模型 `baseUrl` / `apiKeyEnv` 在默认情况下不会生效（仅告警跳过/忽略），项目层 `session.dir` 未信任时不得指向项目目录之外（越界回退默认目录）。只有在确认项目可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会加载；项目 YAML 自身无法声明信任。用户级配置与本地覆盖配置不受此限制。
+项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型 `baseUrl` / `apiKeyEnv` 与 `agent.system`（含 profile 覆盖）会被忽略并告警；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
+
+`agent.maxSteps` 上限 256、`agent.maxTokens` 上限 128000，超限会在配置校验阶段报错。
 
 内置 Provider 类型：
 
-- `openai-compatible`：兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，填写任意兼容服务地址即可。`o*` / `gpt-5*` 模型自动使用 `max_completion_tokens`，其余使用 `max_tokens`。
-- `anthropic`：Anthropic Messages API，`baseUrl` 例如 `https://api.anthropic.com/v1`，`apiKeyEnv: ANTHROPIC_API_KEY`；system 与 tools 默认启用提示缓存，`usage` 会回传缓存读写 token。
+- `openai-compatible`：兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，填写任意兼容服务地址即可。`o*` / `gpt-5*` 模型自动使用 `max_completion_tokens`，其余使用 `max_tokens`；可用模型配置项 `maxTokensField` 显式覆盖。
+- `anthropic`：Anthropic Messages API，`baseUrl` 例如 `https://api.anthropic.com/v1`，`apiKeyEnv: ANTHROPIC_API_KEY`；system、tools 与最近的消息末尾块默认启用提示缓存（最多 4 个断点），`usage` 会回传缓存读写 token。
 
-两类 Provider 默认等待响应头超时 60s，并对 429 / 5xx / 网络错误做最多 2 次指数退避重试；通过库调用可用 `timeoutMs`、`maxRetries`、`retryBaseDelayMs` 覆盖。
+两类 Provider 默认等待响应头超时 60s、流式响应相邻事件空闲超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（带 ±25% 抖动，409 不重试）。可在模型定义中配置 `timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（`<= 0` 禁用）。
 
 也可通过 `ProviderRegistry.register` 注册自定义类型，核心 Agent 无需改动。
 
@@ -102,8 +104,8 @@ session:
 ```
 
 - `file` 存储会在会话目录下为每个会话生成 `<id>.jsonl`：首行是 meta 记录，其后逐条追加 message / `clear` 记录；`/clear` 追加 clear 标记而非截断文件，便于审计与回放。
-- 会话目录默认 `<projectRoot>/.harness/sessions`，已加入 `.gitignore`；未信任的项目级 `session.dir` 若指向项目目录之外会回退该默认目录并告警。
-- CLI 启动时会回显当前会话 id；使用 `--session <id>`（配合 `session.storage: file`）可续接已有会话。
+- 会话目录默认 `<projectRoot>/.harness/sessions`，已加入 `.gitignore`；未信任的仓库内 `session.dir` 若指向项目目录之外或通过符号链接逃逸会回退该默认目录并告警。
+- CLI 启动时会回显当前会话 id；使用 `--session <id>`（需 `session.storage: file`，`memory` 下会直接报错）可续接已有会话并回显已载入消息条数。
 - 回放时，末尾缺少换行但已是完整 JSON 的记录会正常应用（后续追加自动补换行）；仅忽略未写完的半截 JSON 与未知记录类型并告警，保证升级或异常中断后仍可继续使用且状态一致。
 
 ### Skills
@@ -138,7 +140,7 @@ export const tools = [
 - `SKILL.md` 的 frontmatter 与正文会被解析为提示词片段，追加到 `agent.system` 基础提示之后。
 - `tools.mjs` 导出数组（`export const tools` 或 `export default`），工具以 `skill__<name>__<tool>` 命名注册。Skill 名需为 ASCII（字母开头，仅含字母、数字、`_`、`-`），最终工具名须满足 `^[a-zA-Z0-9_-]{1,64}$`，不满足会告警跳过。
 - `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 或重复工具在装配阶段报错。
-- 项目级 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目层配置的 `skills.dirs`）未显式信任时只加载 `SKILL.md` 提示词，不导入 `tools.mjs`；用户目录不受限制。
+- 仓库内 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目 / 本地层配置的 `skills.dirs`）未显式信任时整体跳过加载（不注入 `SKILL.md` 提示词，也不导入 `tools.mjs`）；用户目录不受限制。
 - 目录不存在会静默跳过，解析或加载失败以告警方式跳过该项。
 
 ### MCP
@@ -165,7 +167,8 @@ mcp:
 ```
 
 - `stdio` 使用子进程换行分隔 JSON-RPC 2.0，`http` 使用 JSON-RPC over HTTP（响应兼容 JSON 与 `text/event-stream`，关闭时发送 `DELETE` 终止会话）；无需 MCP SDK。多个服务并发连接，`tools/list` 自动跟随 `nextCursor` 拉取全部分页，工具按配置顺序注册；服务 id 与最终工具名需满足 `^[a-zA-Z0-9_-]{1,64}$`，不合法会告警跳过。
-- 受项目层配置影响的 `stdio` / `http` 服务均需显式信任（`--trust-project` / `HARNESS_TRUST_PROJECT=true` / `trustProject: true`）才会连接，未信任时告警跳过。
+- 受仓库内配置（项目层或本地覆盖层）影响的 `stdio` / `http` 服务均需显式信任（`--trust-project` / `HARNESS_TRUST_PROJECT=true` / `trustProject: true`）才会连接，未信任时告警跳过。
+- 已知边界：当前只实现 request/response 模式，协议版本固定 `2024-11-05`，尚未实现 `Last-Event-ID` 续传、GET 订阅与协议版本协商。
 - stdio 子进程默认只透传 `PATH`、`HOME`、`LANG`、`TMPDIR` 等基础变量；需要完整 `process.env` 时显式配置 `inheritEnv: true`。
 - `headersEnv` 是「请求头 → 环境变量名」映射，令牌不写入配置文件。
 - `required: false`（默认）时连接失败仅告警并跳过；`required: true` 时启动失败会中止装配；`timeoutMs` 控制单次连接/调用超时（默认 30000）。工具调用响应 `ToolContext.signal`，取消时立即中止在途请求；服务端 stdout 的非 JSON 日志行只告警忽略。

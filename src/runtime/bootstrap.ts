@@ -135,6 +135,10 @@ function combineSystemPrompt(base: string | undefined, skillsPrompt: string): st
 }
 
 function createSession(config: ResolvedConfig, deps: CreateHarnessDeps): Session {
+  if (deps.sessionId !== undefined && config.session.storage === 'memory') {
+    const warn = deps.warn ?? ((message: string) => { console.warn(`[session] ${message}`); });
+    warn(`session.storage 为 memory，sessionId "${deps.sessionId}" 仅作为内存会话标识，无法续接历史`);
+  }
   const factory = createSessionFactory({
     storage: config.session.storage,
     dir: config.session.dir,

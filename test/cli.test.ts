@@ -345,6 +345,36 @@ session:
   assert.equal(existsSync(path.join(ws.project, '.harness', 'sessions', 'resume-me.jsonl')), true);
 });
 
+test('CLI --session 在 memory 存储下报错而非静默新建', async (t) => {
+  const ws = createCliWorkspace(t);
+  const configPath = path.join(ws.project, '.harness', 'config.yaml');
+  mkdirSync(path.dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    `model: m1
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: memory-model
+    apiKeyEnv: TEST_API_KEY
+session:
+  storage: memory
+`,
+    'utf8',
+  );
+
+  const result = await runCli(['--config', configPath, '--session', 'memory-session'], {
+    cwd: ws.project,
+    input: '/exit\n',
+    env: { TEST_API_KEY: 'test-key' },
+  });
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /--session/);
+  assert.match(result.stderr, /session\.storage/);
+});
+
 test('streamTurn 将 AbortSignal 传给 agent 并把取消渲染为错误信息', async () => {
   let receivedSignal: AbortSignal | undefined;
   const agent: Agent = {

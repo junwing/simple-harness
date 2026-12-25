@@ -135,7 +135,10 @@ test('AnthropicProvider 转换请求并聚合文本与工具调用流', async ()
     },
   ]);
   assert.deepEqual(capturedBody?.messages, [
-    { role: 'user', content: [{ type: 'text', text: '你好' }] },
+    {
+      role: 'user',
+      content: [{ type: 'text', text: '你好', cache_control: { type: 'ephemeral' } }],
+    },
     {
       role: 'assistant',
       content: [
@@ -146,7 +149,13 @@ test('AnthropicProvider 转换请求并聚合文本与工具调用流', async ()
     {
       role: 'user',
       content: [
-        { type: 'tool_result', tool_use_id: 'toolu_1', content: '晴', is_error: false },
+        {
+          type: 'tool_result',
+          tool_use_id: 'toolu_1',
+          content: '晴',
+          is_error: false,
+          cache_control: { type: 'ephemeral' },
+        },
       ],
     },
   ]);
@@ -280,6 +289,46 @@ test('AnthropicProvider 对 529 响应重试后成功', async () => {
   });
   assert.equal(attempts, 2);
   assert.equal(events.at(-1)?.type, 'finish');
+});
+
+test('AnthropicProvider 提示缓存断点不超过 4 个且覆盖消息历史', async () => {
+  let body: Record<string, unknown> | undefined;
+  const fakeFetch = (async (_input, init) => {
+    body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return eventStream([
+      { type: 'message_start', message: { usage: { input_tokens: 2, output_tokens: 1 } } },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 1 } },
+      { type: 'message_stop' },
+    ]);
+  }) satisfies typeof fetch;
+  const provider = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: fakeFetch,
+  });
+
+  await collect(provider, {
+    system: '系统',
+    tools: [
+      { name: 'noop', description: 'noop', inputSchema: { type: 'object' } },
+    ],
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'm1' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a1' }] },
+      { role: 'user', content: [{ type: 'text', text: 'm2' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'a2' }] },
+      { role: 'user', content: [{ type: 'text', text: 'm3' }] },
+    ],
+  });
+
+  const serialized = JSON.stringify(body);
+  const breakpointCount = (serialized.match(/cache_control/g) ?? []).length;
+  assert.equal(breakpointCount, 4);
+  const messages = body?.messages as Array<{ role: string; content: Array<{ text?: string; cache_control?: unknown }> }>;
+  assert.equal(messages.at(-1)?.content.at(-1)?.cache_control !== undefined, true);
+  assert.equal(messages.at(-3)?.content.at(-1)?.cache_control !== undefined, true);
+  assert.equal(messages.at(-5)?.content.at(-1)?.cache_control, undefined);
 });
 
 test('AnthropicProvider 处理流内错误与预取消信号', async () => {

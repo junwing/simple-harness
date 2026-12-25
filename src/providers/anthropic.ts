@@ -10,7 +10,7 @@ import type {
   Usage,
 } from '../types.ts';
 import { parseSse } from '../sse.ts';
-import { fetchWithRetry } from './retry.ts';
+import { fetchWithRetry, withIdleTimeout } from './retry.ts';
 
 export interface AnthropicProviderOptions {
   /** Anthropic Messages API 基础地址，例如 `https://api.anthropic.com/v1`。 */
@@ -25,6 +25,8 @@ export interface AnthropicProviderOptions {
   maxRetries?: number;
   /** 指数退避的基础间隔（毫秒），默认 300。 */
   retryBaseDelayMs?: number;
+  /** 流式响应相邻事件的空闲超时（毫秒），默认 60000；<= 0 禁用。 */
+  streamIdleTimeoutMs?: number;
 }
 
 const ANTHROPIC_VERSION = '2023-06-01';
@@ -32,6 +34,9 @@ const DEFAULT_MAX_TOKENS = 4096;
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 300;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
+/** Anthropic 单次请求最多允许 4 个 cache_control 断点。 */
+const MAX_CACHE_BREAKPOINTS = 4;
 
 interface AnthropicUsage {
   input_tokens?: number;
@@ -81,6 +86,7 @@ export class AnthropicProvider implements Provider {
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
+  private readonly streamIdleTimeoutMs: number;
 
   constructor(options: AnthropicProviderOptions) {
     this.endpoint = `${options.baseUrl.replace(/\/+$/, '')}/messages`;
@@ -90,10 +96,14 @@ export class AnthropicProvider implements Provider {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
   }
 
   async *stream(request: ChatRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
     signal?.throwIfAborted();
+    const streamAbort = new AbortController();
+    const requestSignal =
+      signal === undefined ? streamAbort.signal : AbortSignal.any([signal, streamAbort.signal]);
 
     const response = await fetchWithRetry(
       this.endpoint,
@@ -109,10 +119,10 @@ export class AnthropicProvider implements Provider {
       },
       {
         fetchImpl: this.fetchImpl,
+        signal: requestSignal,
         timeoutMs: this.timeoutMs,
         maxRetries: this.maxRetries,
         retryBaseDelayMs: this.retryBaseDelayMs,
-        ...(signal !== undefined ? { signal } : {}),
       },
     );
     signal?.throwIfAborted();
@@ -137,7 +147,10 @@ export class AnthropicProvider implements Provider {
     let cacheCreationInputTokens: number | undefined;
     let emittedToolCalls = 0;
 
-    for await (const data of parseSse(response.body)) {
+    for await (const data of withIdleTimeout(parseSse(response.body), {
+      idleTimeoutMs: this.streamIdleTimeoutMs,
+      onTimeout: () => streamAbort.abort(),
+    })) {
       signal?.throwIfAborted();
       if (data.trim() === '' || data === '[DONE]') {
         continue;
@@ -258,26 +271,34 @@ function buildUsage(
 }
 
 function buildRequestBody(model: string, request: ChatRequest): Record<string, unknown> {
+  let breakpointsUsed = 0;
   const body: Record<string, unknown> = {
     model,
     max_tokens: request.maxTokens ?? DEFAULT_MAX_TOKENS,
     stream: true,
-    messages: toAnthropicMessages(request.messages),
   };
   if (request.system !== undefined && request.system !== '') {
     // Anthropic 只有显式 cache_control 才会做提示缓存；Agent 每步重发稳定前缀，收益最大。
     body.system = [
       { type: 'text', text: request.system, cache_control: { type: 'ephemeral' } },
     ];
+    breakpointsUsed += 1;
   }
   if (request.tools !== undefined && request.tools.length > 0) {
     const tools = request.tools.map(toAnthropicTool);
     const lastTool = tools.at(-1);
     if (lastTool !== undefined) {
       tools[tools.length - 1] = { ...lastTool, cache_control: { type: 'ephemeral' } };
+      breakpointsUsed += 1;
     }
     body.tools = tools;
   }
+  // 前缀顺序为 tools → system → messages；把剩余断点打到最后几条 user 消息，
+  // 让每步增长的消息历史也能复用上一步的缓存前缀。
+  body.messages = toAnthropicMessages(
+    request.messages,
+    Math.max(0, MAX_CACHE_BREAKPOINTS - breakpointsUsed),
+  );
   if (request.temperature !== undefined) {
     body.temperature = request.temperature;
   }
@@ -292,11 +313,29 @@ function toAnthropicTool(tool: ToolSpec): Record<string, unknown> {
   };
 }
 
-function toAnthropicMessages(messages: Message[]): Array<{ role: 'user' | 'assistant'; content: unknown[] }> {
-  return messages.map((message) => ({
+function toAnthropicMessages(
+  messages: Message[],
+  cacheBreakpoints: number,
+): Array<{ role: 'user' | 'assistant'; content: Record<string, unknown>[] }> {
+  const result = messages.map((message) => ({
     role: message.role,
     content: message.content.map(toAnthropicContentBlock),
   }));
+  let remaining = cacheBreakpoints;
+  for (let index = result.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    const message = result[index];
+    if (message === undefined || message.role !== 'user' || message.content.length === 0) {
+      continue;
+    }
+    const lastIndex = message.content.length - 1;
+    const lastBlock = message.content[lastIndex];
+    if (lastBlock === undefined) {
+      continue;
+    }
+    message.content[lastIndex] = { ...lastBlock, cache_control: { type: 'ephemeral' } };
+    remaining -= 1;
+  }
+  return result;
 }
 
 function toAnthropicContentBlock(block: ContentBlock): Record<string, unknown> {

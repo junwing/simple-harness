@@ -7,6 +7,7 @@ import type {
   AgentEvent,
   ChatRequest,
   ContentBlock,
+  Message,
   Provider,
   ToolCall,
   ToolResult,
@@ -92,24 +93,28 @@ class AgentRuntime implements Agent {
       }
 
       const results: ToolResult[] = [];
-      for (const call of stepOutput.toolCalls) {
-        signal?.throwIfAborted();
-        yield { type: 'tool_start', call };
-        const result = await this.executeTool(call, signal);
-        signal?.throwIfAborted();
-        yield { type: 'tool_end', call, result };
-        results.push(result);
+      try {
+        for (const call of stepOutput.toolCalls) {
+          signal?.throwIfAborted();
+          yield { type: 'tool_start', call };
+          const result = await this.executeTool(call, signal);
+          signal?.throwIfAborted();
+          yield { type: 'tool_end', call, result };
+          results.push(result);
+        }
+      } catch (error) {
+        if (signal?.aborted !== true) {
+          throw error;
+        }
+        // 取消发生在工具执行期间：为尚未回填的工具补 isError 结果，避免会话留下悬空 tool_use。
+        for (const call of stepOutput.toolCalls.slice(results.length)) {
+          results.push({ callId: call.id, content: 'Tool call cancelled', isError: true });
+        }
+        this.session.append({ role: 'user', content: toToolResultBlocks(results) });
+        throw error;
       }
 
-      this.session.append({
-        role: 'user',
-        content: results.map((result) => ({
-          type: 'tool_result',
-          toolUseId: result.callId,
-          content: result.content,
-          isError: result.isError,
-        })),
-      });
+      this.session.append({ role: 'user', content: toToolResultBlocks(results) });
 
       yield { type: 'step_end', step };
     }
@@ -140,7 +145,8 @@ class AgentRuntime implements Agent {
   }
 
   private buildRequest(): ChatRequest {
-    const request: ChatRequest = { messages: [...this.session.messages] };
+    // 修复历史中未配对的 tool_use（例如进程被强杀后回放的会话），避免下一次请求被模型端 400 拒绝。
+    const request: ChatRequest = { messages: repairToolUsePairs(this.session.messages) };
     if (this.system !== undefined) {
       request.system = this.system;
     }
@@ -160,6 +166,7 @@ class AgentRuntime implements Agent {
   }
 
   private async executeTool(call: ToolCall, signal: AbortSignal | undefined): Promise<ToolResult> {
+    signal?.throwIfAborted();
     const tool = this.tools?.get(call.name);
     if (tool === undefined) {
       return { callId: call.id, content: `Tool "${call.name}" is not registered`, isError: true };
@@ -207,6 +214,66 @@ function buildAssistantContent(text: string, toolCalls: ToolCall[]): ContentBloc
     content.push({ type: 'tool_use', id: call.id, name: call.name, input: call.input });
   }
   return content;
+}
+
+function toToolResultBlocks(results: ToolResult[]): ContentBlock[] {
+  return results.map((result) => ({
+    type: 'tool_result',
+    toolUseId: result.callId,
+    content: result.content,
+    isError: result.isError,
+  }));
+}
+
+/**
+ * 为历史中每个 tool_use 找到紧邻的 tool_result；缺失时为该消息补一条 isError 结果，
+ * 仅用于构造请求，不修改会话历史。
+ */
+function repairToolUsePairs(messages: readonly Message[]): Message[] {
+  const repaired: Message[] = [];
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message === undefined) {
+      continue;
+    }
+    repaired.push(message);
+    if (message.role !== 'assistant') {
+      continue;
+    }
+    const toolUseIds = message.content
+      .filter((block) => block.type === 'tool_use')
+      .map((block) => block.id);
+    if (toolUseIds.length === 0) {
+      continue;
+    }
+    const next = messages[index + 1];
+    const answered = new Set<string>();
+    if (next?.role === 'user') {
+      for (const block of next.content) {
+        if (block.type === 'tool_result') {
+          answered.add(block.toolUseId);
+        }
+      }
+    }
+    const missing = toolUseIds.filter((id) => !answered.has(id));
+    if (missing.length === 0) {
+      continue;
+    }
+    const synthetic: ContentBlock[] = missing.map((id) => ({
+      type: 'tool_result',
+      toolUseId: id,
+      content: 'Tool call has no recorded result (interrupted)',
+      isError: true,
+    }));
+    if (next?.role === 'user') {
+      // tool_result 需排在同条 user 消息最前，兼容 Anthropic 对块顺序的要求。
+      repaired.push({ role: 'user', content: [...synthetic, ...next.content] });
+      index += 1;
+    } else {
+      repaired.push({ role: 'user', content: synthetic });
+    }
+  }
+  return repaired;
 }
 
 function stringifyToolOutput(output: unknown): string {

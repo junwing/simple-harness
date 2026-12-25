@@ -60,23 +60,27 @@ export class ProviderRegistry {
 /** 创建内置 Provider 注册表：`openai-compatible` 与 `anthropic`。 */
 export function createDefaultProviderRegistry(): ProviderRegistry {
   const registry = new ProviderRegistry();
+  const commonOptions = (model: ResolvedModelConfig, deps?: ProviderFactoryDeps) => ({
+    baseUrl: model.baseUrl,
+    apiKey: model.apiKey,
+    model: model.model,
+    ...(deps?.fetch !== undefined ? { fetch: deps.fetch } : {}),
+    ...(model.timeoutMs !== undefined ? { timeoutMs: model.timeoutMs } : {}),
+    ...(model.maxRetries !== undefined ? { maxRetries: model.maxRetries } : {}),
+    ...(model.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: model.retryBaseDelayMs } : {}),
+    ...(model.streamIdleTimeoutMs !== undefined
+      ? { streamIdleTimeoutMs: model.streamIdleTimeoutMs }
+      : {}),
+  });
   registry.register('openai-compatible', {
     create: (model, deps) =>
       new OpenAICompatibleProvider({
-        baseUrl: model.baseUrl,
-        apiKey: model.apiKey,
-        model: model.model,
-        ...(deps?.fetch !== undefined ? { fetch: deps.fetch } : {}),
+        ...commonOptions(model, deps),
+        ...(model.maxTokensField !== undefined ? { maxTokensField: model.maxTokensField } : {}),
       }),
   });
   registry.register('anthropic', {
-    create: (model, deps) =>
-      new AnthropicProvider({
-        baseUrl: model.baseUrl,
-        apiKey: model.apiKey,
-        model: model.model,
-        ...(deps?.fetch !== undefined ? { fetch: deps.fetch } : {}),
-      }),
+    create: (model, deps) => new AnthropicProvider(commonOptions(model, deps)),
   });
   return registry;
 }

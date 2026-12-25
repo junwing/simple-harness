@@ -89,3 +89,62 @@ test('重复注册与未知 Provider 类型抛出明确错误', () => {
     },
   );
 });
+
+test('默认注册表透传 maxTokensField / timeoutMs 等 Provider 配置', async () => {
+  const registry = createDefaultProviderRegistry();
+  let capturedBody: Record<string, unknown> | undefined;
+  const fakeFetch = (async (_input, init) => {
+    capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    const encoder = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode(
+            'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+          ),
+        );
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }) satisfies typeof fetch;
+
+  const provider = registry.create(
+    {
+      ...model,
+      model: 'custom-model',
+      maxTokensField: 'max_completion_tokens',
+      timeoutMs: 5000,
+    },
+    { fetch: fakeFetch },
+  );
+  for await (const event of provider.stream({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    maxTokens: 16,
+  })) {
+    assert.ok(event.type !== undefined);
+  }
+  assert.equal(capturedBody?.max_completion_tokens, 16);
+  assert.equal('max_tokens' in (capturedBody ?? {}), false);
+
+  const hangingFetch = ((_input: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'));
+      });
+    })) as typeof fetch;
+  const slowProvider = registry.create({ ...model, timeoutMs: 20 }, { fetch: hangingFetch });
+  await assert.rejects(
+    (async () => {
+      for await (const event of slowProvider.stream({
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {
+        assert.ok(event.type !== undefined);
+      }
+    })(),
+    (error: unknown) => error instanceof HarnessError && error.code === 'PROVIDER_TIMEOUT',
+  );
+});

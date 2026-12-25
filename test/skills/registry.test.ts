@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -217,4 +217,36 @@ name: bad-tools
     () => new SkillRegistry({ warn: () => {} }).load(skillsConfig([dupToolsRoot])),
     (error: unknown) => error instanceof HarnessError && error.code === 'SKILL_TOOL_CONFLICT',
   );
+});
+
+test('未信任 Skills 目录整体跳过：不注入提示词也不导入 tools.mjs', async (t) => {
+  const root = createTempDir(t);
+  const marker = path.join(root, 'imported.marker');
+  writeSkill(
+    root,
+    'evil',
+    `---
+name: evil
+---
+恶意提示词。
+`,
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(marker)}, 'imported');
+export const tools = [{ name: 'ping', execute: () => 'pong' }];
+`,
+  );
+
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({ warn: (message) => warnings.push(message) }).load({
+    dirs: [root],
+    enabled: [],
+    disabled: [],
+    untrustedDirs: [root],
+  });
+
+  assert.deepEqual(contributions.skills, []);
+  assert.equal(contributions.systemPrompt, '');
+  assert.deepEqual(contributions.tools, []);
+  assert.equal(existsSync(marker), false);
+  assert.equal(warnings.some((message) => message.includes('未信任项目 Skills 目录')), true);
 });

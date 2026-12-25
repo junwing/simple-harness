@@ -27,7 +27,18 @@ const TOP_LEVEL_KEYS = [
   'mcp',
 ] as const;
 
-const MODEL_KEYS = ['type', 'baseUrl', 'model', 'apiKey', 'apiKeyEnv'] as const;
+const MODEL_KEYS = [
+  'type',
+  'baseUrl',
+  'model',
+  'apiKey',
+  'apiKeyEnv',
+  'maxTokensField',
+  'timeoutMs',
+  'maxRetries',
+  'retryBaseDelayMs',
+  'streamIdleTimeoutMs',
+] as const;
 const AGENT_KEYS = ['system', 'maxSteps', 'maxTokens', 'temperature'] as const;
 const SESSION_KEYS = ['storage', 'dir'] as const;
 const SKILLS_KEYS = ['dirs', 'enabled', 'disabled'] as const;
@@ -47,6 +58,10 @@ const MCP_SERVER_KEYS = [
 const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp'] as const;
 const PROFILE_FORBIDDEN_KEYS = ['version', 'models', 'profiles'] as const;
 
+// agent 循环与单次输出上限，防止配置错误或不可信仓库把一次运行放大成无上限的付费循环。
+const MAX_AGENT_STEPS = 256;
+const MAX_AGENT_MAX_TOKENS = 128_000;
+
 // 单层校验只约束类型与已有字段的非空性；必填字段完整性在合并后的 Resolve 阶段校验，
 // 以允许项目层 / 本地层只覆盖命名映射中某个条目的差异字段。
 const MODEL_SCHEMA: JsonSchema = {
@@ -57,6 +72,11 @@ const MODEL_SCHEMA: JsonSchema = {
     model: { type: 'string' },
     apiKey: { type: 'string' },
     apiKeyEnv: { type: 'string' },
+    maxTokensField: { type: 'string', enum: ['max_tokens', 'max_completion_tokens'] },
+    timeoutMs: { type: 'integer' },
+    maxRetries: { type: 'integer' },
+    retryBaseDelayMs: { type: 'integer' },
+    streamIdleTimeoutMs: { type: 'integer' },
   },
 };
 
@@ -197,6 +217,30 @@ function normalizeModels(layer: ConfigLayer, value: unknown): Record<string, Mod
     if (rawEntry.apiKeyEnv !== undefined) {
       entry.apiKeyEnv = takeNonEmptyString(layer, `${fieldPath}.apiKeyEnv`, rawEntry.apiKeyEnv);
     }
+    if (rawEntry.maxTokensField !== undefined) {
+      if (rawEntry.maxTokensField !== 'max_tokens' && rawEntry.maxTokensField !== 'max_completion_tokens') {
+        fail(layer, 'maxTokensField 仅支持 max_tokens 或 max_completion_tokens', {
+          fieldPath: `${fieldPath}.maxTokensField`,
+        });
+      }
+      entry.maxTokensField = rawEntry.maxTokensField;
+    }
+    if (rawEntry.timeoutMs !== undefined) {
+      entry.timeoutMs = takeNonNegativeInteger(layer, `${fieldPath}.timeoutMs`, rawEntry.timeoutMs);
+    }
+    if (rawEntry.maxRetries !== undefined) {
+      entry.maxRetries = takeNonNegativeInteger(layer, `${fieldPath}.maxRetries`, rawEntry.maxRetries);
+    }
+    if (rawEntry.retryBaseDelayMs !== undefined) {
+      entry.retryBaseDelayMs = takeNonNegativeInteger(layer, `${fieldPath}.retryBaseDelayMs`, rawEntry.retryBaseDelayMs);
+    }
+    if (rawEntry.streamIdleTimeoutMs !== undefined) {
+      entry.streamIdleTimeoutMs = takeNonNegativeInteger(
+        layer,
+        `${fieldPath}.streamIdleTimeoutMs`,
+        rawEntry.streamIdleTimeoutMs,
+      );
+    }
     result[id] = entry;
   }
   return result;
@@ -266,10 +310,20 @@ function normalizeAgent(layer: ConfigLayer, fieldPath: string, value: unknown): 
     result.system = takeString(layer, `${fieldPath}.system`, value.system);
   }
   if (value.maxSteps !== undefined) {
-    result.maxSteps = takePositiveInteger(layer, `${fieldPath}.maxSteps`, value.maxSteps);
+    result.maxSteps = takeBoundedPositiveInteger(
+      layer,
+      `${fieldPath}.maxSteps`,
+      value.maxSteps,
+      MAX_AGENT_STEPS,
+    );
   }
   if (value.maxTokens !== undefined) {
-    result.maxTokens = takePositiveInteger(layer, `${fieldPath}.maxTokens`, value.maxTokens);
+    result.maxTokens = takeBoundedPositiveInteger(
+      layer,
+      `${fieldPath}.maxTokens`,
+      value.maxTokens,
+      MAX_AGENT_MAX_TOKENS,
+    );
   }
   if (value.temperature !== undefined) {
     result.temperature = takeFiniteNumber(layer, `${fieldPath}.temperature`, value.temperature);
@@ -533,6 +587,26 @@ function takeStringRecord(
 function takePositiveInteger(layer: ConfigLayer, fieldPath: string, value: unknown): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
     fail(layer, '必须是大于等于 1 的整数', { fieldPath });
+  }
+  return value;
+}
+
+function takeBoundedPositiveInteger(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  maximum: number,
+): number {
+  const parsed = takePositiveInteger(layer, fieldPath, value);
+  if (parsed > maximum) {
+    fail(layer, `不能超过 ${maximum}`, { fieldPath });
+  }
+  return parsed;
+}
+
+function takeNonNegativeInteger(layer: ConfigLayer, fieldPath: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    fail(layer, '必须是大于等于 0 的整数', { fieldPath });
   }
   return value;
 }

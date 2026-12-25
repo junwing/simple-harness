@@ -29,6 +29,20 @@ export type JsonSchema = {
   anyOf?: JsonSchema[];
   /** 值必须与给定字面量深度相等。 */
   const?: unknown;
+  /** 本地引用（如 `#/$defs/Filter`），从根 schema 的 $defs / definitions 解析。 */
+  $ref?: string;
+  $defs?: Record<string, JsonSchema>;
+  definitions?: Record<string, JsonSchema>;
+  /** 额外属性策略：false 拒绝未声明属性，或按给定 schema 校验。 */
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  not?: JsonSchema;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
 };
 
 /** 提供给模型和注册表的工具描述。 */

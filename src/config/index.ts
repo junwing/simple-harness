@@ -1,6 +1,10 @@
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { discoverConfigLayers, readConfigFile } from './discover.ts';
+import {
+  discoverConfigLayers,
+  isProjectControlledLayer,
+  readConfigFile,
+} from './discover.ts';
 import { readEnvOverrides, readExplicitConfigPath } from './env.ts';
 import { formatLayerSource } from './errors.ts';
 import { createMergeResult, mergeConfigMap } from './merge.ts';
@@ -74,8 +78,8 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     const text = readConfigFile(layer);
     const parsed = parseYamlConfig(text, source);
     const normalized = normalizeLayer(parsed, layer, home);
-    if (layer.layer === 'project' && !trustProject) {
-      stripUntrustedProjectModelFields(normalized, warnings, ignoredProjectFields);
+    if (isProjectControlledLayer(layer.layer) && !trustProject) {
+      stripUntrustedLayerFields(normalized, warnings, ignoredProjectFields);
     }
     mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
@@ -104,10 +108,41 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
 }
 
 /**
- * 未信任项目层时移除会改变密钥或网络去向的字段（模型 baseUrl / apiKeyEnv），
- * 保留用户层与本地层可能提供的同名值，并记录告警与忽略字段用于错误提示。
+ * 未信任仓库内配置层（project / local）时移除会改变密钥去向、网络去向或系统提示词的字段：
+ * 模型 baseUrl / apiKeyEnv 与 agent.system（含 profile 内覆盖），并记录告警与忽略字段用于错误提示。
  */
-function stripUntrustedProjectModelFields(
+function stripUntrustedLayerFields(
+  config: NormalizedConfig,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  stripUntrustedModels(config, warnings, ignoredFields);
+  if (config.agent !== undefined) {
+    stripUntrustedAgentSystem(config.agent, 'agent.system', warnings, ignoredFields);
+    if (Object.keys(config.agent).length === 0) {
+      delete config.agent;
+    }
+  }
+  if (config.profiles === undefined) {
+    return;
+  }
+  for (const [name, profile] of Object.entries(config.profiles)) {
+    if (profile.agent === undefined) {
+      continue;
+    }
+    stripUntrustedAgentSystem(
+      profile.agent,
+      `profiles.${name}.agent.system`,
+      warnings,
+      ignoredFields,
+    );
+    if (Object.keys(profile.agent).length === 0) {
+      delete profile.agent;
+    }
+  }
+}
+
+function stripUntrustedModels(
   config: NormalizedConfig,
   warnings: ConfigWarning[],
   ignoredFields: Set<string>,
@@ -123,12 +158,7 @@ function stripUntrustedProjectModelFields(
       }
       delete model[field];
       stripped = true;
-      const fieldPath = `models.${id}.${field}`;
-      ignoredFields.add(fieldPath);
-      warnings.push({
-        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
-        message: `未信任项目配置，已忽略 ${fieldPath}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
-      });
+      recordIgnoredField(`models.${id}.${field}`, warnings, ignoredFields);
     }
     if (stripped && Object.keys(model).length === 0) {
       delete config.models[id];
@@ -137,6 +167,31 @@ function stripUntrustedProjectModelFields(
   if (Object.keys(config.models).length === 0) {
     delete config.models;
   }
+}
+
+function stripUntrustedAgentSystem(
+  agent: NonNullable<NormalizedConfig['agent']>,
+  fieldPath: string,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  if (agent.system === undefined) {
+    return;
+  }
+  delete agent.system;
+  recordIgnoredField(fieldPath, warnings, ignoredFields);
+}
+
+function recordIgnoredField(
+  fieldPath: string,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  ignoredFields.add(fieldPath);
+  warnings.push({
+    code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+    message: `未信任项目配置，已忽略 ${fieldPath}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+  });
 }
 
 /** 生成脱敏后的配置副本，用于日志或错误展示，避免明文密钥泄漏。 */

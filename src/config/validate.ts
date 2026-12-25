@@ -1,6 +1,8 @@
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { ConfigError } from './errors.ts';
 import type { ConfigErrorCode } from './errors.ts';
+import { isProjectControlledLayer } from './discover.ts';
 import { readEnvValue } from './env.ts';
 import type { EnvOverrides } from './env.ts';
 import { lookupOrigin, lookupOriginLayer } from './merge.ts';
@@ -66,12 +68,12 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
   if (
     sessionData.dir !== undefined &&
     !context.trustProject &&
-    lookupOriginLayer(context.originLayers, 'session.dir') === 'project' &&
+    isProjectControlledLayer(lookupOriginLayer(context.originLayers, 'session.dir')) &&
     !isPathWithin(context.projectRoot, sessionData.dir)
   ) {
     context.warnings.push({
       code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
-      message: `未信任项目配置，session.dir 超出项目目录，已回退默认目录 ${defaultSessionDir}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      message: `未信任项目配置，session.dir 超出项目目录或通过符号链接指向目录之外，已回退默认目录 ${defaultSessionDir}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
     });
     sessionDir = defaultSessionDir;
   }
@@ -158,6 +160,13 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
     baseUrl,
     model: modelName,
     apiKey: resolveModelApiKey(selectedId, selected, context),
+    ...(selected.maxTokensField !== undefined ? { maxTokensField: selected.maxTokensField } : {}),
+    ...(selected.timeoutMs !== undefined ? { timeoutMs: selected.timeoutMs } : {}),
+    ...(selected.maxRetries !== undefined ? { maxRetries: selected.maxRetries } : {}),
+    ...(selected.retryBaseDelayMs !== undefined ? { retryBaseDelayMs: selected.retryBaseDelayMs } : {}),
+    ...(selected.streamIdleTimeoutMs !== undefined
+      ? { streamIdleTimeoutMs: selected.streamIdleTimeoutMs }
+      : {}),
   };
 }
 
@@ -285,7 +294,7 @@ function resolveUntrustedSkillDirs(
 ): string[] {
   const fromProjectLayer =
     explicitlyConfigured &&
-    lookupOriginLayer(context.originLayers, 'skills.dirs') === 'project';
+    isProjectControlledLayer(lookupOriginLayer(context.originLayers, 'skills.dirs'));
   // 项目层指定的目录数组整体不可信；默认场景下仅项目内默认 Skills 目录不可信（用户目录除外）。
   return dirs.filter((dir) => {
     if (dir === userSkillsDir) {
@@ -322,7 +331,8 @@ function resolveMcpServer(
   };
 
   const { transport, command, url } = server;
-  // 项目层只要参与过该服务任一子字段或 enabled 的定义，即使部分字段后被本地层覆盖，也视为项目来源。
+  // 仓库内配置层（project / local）只要参与过该服务任一子字段或 enabled 的定义，
+  // 即使部分字段后被另一层覆盖，也视为项目来源。
   const fromProject = hasProjectOrigin(context.originLayers, fieldBase);
   const projectOrigin = fromProject ? { fromProject: true } : {};
   if (transport === undefined) {
@@ -382,15 +392,41 @@ function resolveMcpServer(
 
 function hasProjectOrigin(originLayers: Map<string, ConfigLayerName>, fieldBase: string): boolean {
   for (const [key, layer] of originLayers) {
-    if ((key === fieldBase || key.startsWith(`${fieldBase}.`)) && layer === 'project') {
+    if (
+      (key === fieldBase || key.startsWith(`${fieldBase}.`)) &&
+      isProjectControlledLayer(layer)
+    ) {
       return true;
     }
   }
   return false;
 }
 
+/**
+ * 解析路径的真实位置：目标目录尚不存在时对最近的已存在祖先做 realpath，
+ * 再拼回剩余片段，避免仓库内的符号链接把会话目录导向项目之外。
+ */
+function resolveRealPath(target: string): string {
+  const resolved = path.resolve(target);
+  let current = resolved;
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length === 0 ? real : path.join(real, ...tail.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      tail.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 function isPathWithin(root: string, target: string): boolean {
-  const relative = path.relative(root, target);
+  const relative = path.relative(resolveRealPath(root), resolveRealPath(target));
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 

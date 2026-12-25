@@ -41,7 +41,7 @@ export const CLI_USAGE = `用法：harness [选项]
   --config <path>   指定配置文件（跳过自动发现）
   --profile <name>  选择运行时 profile
   --model <id>      指定模型定义 id
-  --session <id>    续接已有文件会话（不传则新建）
+  --session <id>    续接已有文件会话（需 session.storage: file；不传则新建）
   --trust-project   信任项目配置中的 Skill 工具、MCP 服务与模型连接设置
   -h, --help        显示帮助信息
 
@@ -241,6 +241,11 @@ async function main(): Promise<void> {
       ...(args.model !== undefined ? { model: args.model } : {}),
       ...(args.trustProject !== undefined ? { trustProject: args.trustProject } : {}),
     });
+    if (args.session !== undefined && config.session.storage !== 'file') {
+      throw new HarnessError('--session 仅支持续接持久化会话：请将 session.storage 设为 file', {
+        code: 'CLI_ARGS_INVALID',
+      });
+    }
     for (const warning of config.warnings) {
       writers.stderr.write(`[config] ${warning.message}\n`);
     }
@@ -256,8 +261,12 @@ async function main(): Promise<void> {
   }
 
   const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
+  const sessionHint =
+    args.session !== undefined
+      ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
+      : `会话：${runtime.session.id}`;
   writers.stderr.write(
-    `模型：${config.model.model}${profileHint}，会话：${runtime.session.id}（输入 /exit 退出，/clear 清空会话）\n`,
+    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话）\n`,
   );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。

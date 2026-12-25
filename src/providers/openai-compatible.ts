@@ -10,7 +10,7 @@ import type {
   Usage,
 } from '../types.ts';
 import { parseSse } from '../sse.ts';
-import { fetchWithRetry } from './retry.ts';
+import { fetchWithRetry, withIdleTimeout } from './retry.ts';
 
 /** OpenAI 系推理模型不接受 `max_tokens`，需改用 `max_completion_tokens`。 */
 export type MaxTokensField = 'max_tokens' | 'max_completion_tokens';
@@ -18,6 +18,7 @@ export type MaxTokensField = 'max_tokens' | 'max_completion_tokens';
 const DEFAULT_TIMEOUT_MS = 60_000;
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_RETRY_BASE_DELAY_MS = 300;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 /** 构造 OpenAI 兼容 Provider 的配置。 */
 export interface OpenAICompatibleProviderOptions {
@@ -33,6 +34,8 @@ export interface OpenAICompatibleProviderOptions {
   maxRetries?: number;
   /** 指数退避的基础间隔（毫秒），默认 300。 */
   retryBaseDelayMs?: number;
+  /** 流式响应相邻事件的空闲超时（毫秒），默认 60000；<= 0 禁用。 */
+  streamIdleTimeoutMs?: number;
   /** 手动指定最大 token 字段名；默认按模型名推断。 */
   maxTokensField?: MaxTokensField;
 }
@@ -87,6 +90,7 @@ export class OpenAICompatibleProvider implements Provider {
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
   private readonly retryBaseDelayMs: number;
+  private readonly streamIdleTimeoutMs: number;
   private readonly maxTokensField: MaxTokensField;
 
   constructor(options: OpenAICompatibleProviderOptions) {
@@ -97,11 +101,15 @@ export class OpenAICompatibleProvider implements Provider {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
     this.maxTokensField = options.maxTokensField ?? inferMaxTokensField(options.model);
   }
 
   async *stream(request: ChatRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
     signal?.throwIfAborted();
+    const streamAbort = new AbortController();
+    const requestSignal =
+      signal === undefined ? streamAbort.signal : AbortSignal.any([signal, streamAbort.signal]);
 
     const response = await fetchWithRetry(
       this.endpoint,
@@ -116,10 +124,10 @@ export class OpenAICompatibleProvider implements Provider {
       },
       {
         fetchImpl: this.fetchImpl,
+        signal: requestSignal,
         timeoutMs: this.timeoutMs,
         maxRetries: this.maxRetries,
         retryBaseDelayMs: this.retryBaseDelayMs,
-        ...(signal !== undefined ? { signal } : {}),
       },
     );
     signal?.throwIfAborted();
@@ -139,7 +147,10 @@ export class OpenAICompatibleProvider implements Provider {
     let finishReason: string | null = null;
     let usage: Usage | undefined;
 
-    for await (const data of parseSse(response.body)) {
+    for await (const data of withIdleTimeout(parseSse(response.body), {
+      idleTimeoutMs: this.streamIdleTimeoutMs,
+      onTimeout: () => streamAbort.abort(),
+    })) {
       signal?.throwIfAborted();
       if (data === '[DONE]') {
         break;

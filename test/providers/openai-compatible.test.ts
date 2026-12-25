@@ -414,3 +414,62 @@ test('流式读取中途中断时抛出 AbortError', async () => {
   );
   assert.deepEqual(seen, [{ type: 'text_delta', text: 'hi' }]);
 });
+
+test('流式响应空闲超时抛出 PROVIDER_TIMEOUT，409 不重试', async () => {
+  const encoder = new TextEncoder();
+  let idleSignal: AbortSignal | undefined;
+  const stallingFetch = (async (_input, init) => {
+    idleSignal = init?.signal ?? undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+        );
+        init?.signal?.addEventListener('abort', () => streamController.error(init.signal?.reason));
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }) satisfies typeof fetch;
+
+  await assert.rejects(
+    collect(
+      createProvider(stallingFetch, { streamIdleTimeoutMs: 20, timeoutMs: 5000 }).stream(request),
+    ),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_TIMEOUT',
+  );
+  assert.equal(idleSignal?.aborted, true);
+
+  let conflictAttempts = 0;
+  const conflictFetch = (async () => {
+    conflictAttempts += 1;
+    return new Response('conflict', { status: 409 });
+  }) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(conflictFetch, { maxRetries: 2, retryBaseDelayMs: 1 }).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.status === 409,
+  );
+  assert.equal(conflictAttempts, 1);
+});
+
+test('maxTokensField 可显式覆盖模型名推断', async () => {
+  let captured: Record<string, unknown> | undefined;
+  const fakeFetch = (async (_input, init) => {
+    captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  await collect(
+    createProvider(fakeFetch, { model: 'my-custom-reasoner', maxTokensField: 'max_completion_tokens' }).stream({
+      ...request,
+      maxTokens: 32,
+    }),
+  );
+  assert.equal(captured?.max_completion_tokens, 32);
+  assert.equal('max_tokens' in (captured ?? {}), false);
+});

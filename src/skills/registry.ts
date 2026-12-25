@@ -49,9 +49,12 @@ export class SkillRegistry {
     const skills: SkillDefinition[] = [];
     const seenNames = new Map<string, string>();
     const untrustedDirs = new Set(config.untrustedDirs ?? []);
-    const toolTrustedDirs = new Set<string>();
 
     for (const rootDir of config.dirs ?? []) {
+      if (untrustedDirs.has(rootDir)) {
+        warn(`未信任项目 Skills 目录，跳过加载（可通过 --trust-project 或 trustProject 信任）：${rootDir}`);
+        continue;
+      }
       for (const entryName of listSkillDirectories(rootDir, warn)) {
         const skillDir = path.join(rootDir, entryName);
         const skillFile = path.join(skillDir, 'SKILL.md');
@@ -79,9 +82,6 @@ export class SkillRegistry {
           );
         }
         seenNames.set(parsed.name, skillFile);
-        if (!untrustedDirs.has(rootDir)) {
-          toolTrustedDirs.add(skillDir);
-        }
         skills.push({
           name: parsed.name,
           ...(parsed.description !== undefined ? { description: parsed.description } : {}),
@@ -93,7 +93,7 @@ export class SkillRegistry {
 
     const tools: ToolDefinition[] = [];
     for (const skill of skills) {
-      tools.push(...(await loadSkillTools(skill, toolTrustedDirs.has(skill.dir), warn)));
+      tools.push(...(await loadSkillTools(skill, warn)));
     }
     return {
       skills,
@@ -184,15 +184,10 @@ function splitFrontmatter(text: string): { frontmatter?: string; body: string } 
 
 async function loadSkillTools(
   skill: SkillDefinition,
-  allowTools: boolean,
   warn: (message: string) => void,
 ): Promise<ToolDefinition[]> {
   const toolsPath = path.join(skill.dir, 'tools.mjs');
   if (!existsSync(toolsPath)) {
-    return [];
-  }
-  if (!allowTools) {
-    warn(`未信任项目 Skills 目录，跳过导入工具模块（可通过 --trust-project 或 trustProject 信任）：${toolsPath}`);
     return [];
   }
   let module: Record<string, unknown>;
