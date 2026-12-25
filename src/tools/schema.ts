@@ -133,6 +133,97 @@ function checkSchemaNode(
   }
 }
 
+/**
+ * 校验前把模型以字符串形式传入的标量参数按 schema 归一化（如 `{"offset": "201"}`、`{"overwrite": "true"}`）。
+ * 仅在 schema 本身不接受字符串时生效，不修改入参对象；`validateValue` 仍保持严格类型校验。
+ */
+export function coerceToolArguments(
+  schema: JsonSchema,
+  input: Record<string, unknown>,
+): Record<string, unknown> {
+  const coerced = coerceValueBySchema(schema, schema, input);
+  return isRecord(coerced) ? coerced : input;
+}
+
+function coerceValueBySchema(
+  rawSchema: JsonSchema | boolean,
+  root: JsonSchema,
+  value: unknown,
+): unknown {
+  if (typeof rawSchema === 'boolean') {
+    return value;
+  }
+  const resolved = resolveSchemaRef(rawSchema, root, new Set());
+  if ('error' in resolved || typeof resolved.schema === 'boolean') {
+    return value;
+  }
+  const schema = resolved.schema;
+
+  if (typeof value === 'string') {
+    const parsed = parseScalarString(value, schema.type);
+    return parsed === undefined ? value : parsed;
+  }
+
+  if (isRecord(value) && schema.properties !== undefined) {
+    let copy: Record<string, unknown> | undefined;
+    for (const [key, childSchema] of Object.entries(schema.properties)) {
+      if (!Object.hasOwn(value, key)) {
+        continue;
+      }
+      const next = coerceValueBySchema(childSchema, root, value[key]);
+      if (next !== value[key]) {
+        copy ??= { ...value };
+        copy[key] = next;
+      }
+    }
+    return copy ?? value;
+  }
+
+  if (Array.isArray(value) && schema.items !== undefined && !Array.isArray(schema.items)) {
+    let copy: unknown[] | undefined;
+    for (const [index, item] of value.entries()) {
+      const next = coerceValueBySchema(schema.items, root, item);
+      if (next !== item) {
+        copy ??= [...value];
+        copy[index] = next;
+      }
+    }
+    return copy ?? value;
+  }
+
+  return value;
+}
+
+const INTEGER_STRING_PATTERN = /^-?\d+$/;
+const NUMBER_STRING_PATTERN = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseScalarString(
+  value: string,
+  type: SchemaType | SchemaType[] | undefined,
+): number | boolean | undefined {
+  if (type === undefined) {
+    return undefined;
+  }
+  const types = Array.isArray(type) ? type : [type];
+  // schema 本身接受字符串时按字符串处理，避免把合法文本误转成数字或布尔值。
+  if (types.includes('string')) {
+    return undefined;
+  }
+  if (types.includes('boolean')) {
+    if (value === 'true') return true;
+    if (value === 'false') return false;
+  }
+  if (types.includes('integer') && INTEGER_STRING_PATTERN.test(value)) {
+    const parsed = Number(value);
+    return Number.isSafeInteger(parsed) ? parsed : undefined;
+  }
+  if (types.includes('number') && NUMBER_STRING_PATTERN.test(value)) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+}
+
 function validateNode(
   rawSchema: JsonSchema | boolean,
   value: unknown,

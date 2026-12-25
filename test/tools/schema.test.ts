@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { validateSchema, validateValue } from '../../src/tools/schema.ts';
+import { coerceToolArguments, validateSchema, validateValue } from '../../src/tools/schema.ts';
 import type { JsonSchema, SchemaType } from '../../src/types.ts';
 
 test('校验基础类型并报告实际类型', () => {
@@ -24,6 +24,61 @@ test('校验基础类型并报告实际类型', () => {
     valid: false,
     errors: ['$: expected null, got undefined'],
   });
+});
+
+test('coerceToolArguments：按 schema 把数字与布尔字符串转为对应类型且不改动原对象', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: {
+      offset: { type: 'integer', minimum: 1 },
+      scale: { type: 'number' },
+      name: { type: 'string' },
+      flexible: { type: ['string', 'integer'] },
+      overwrite: { type: 'boolean' },
+      replaceAll: { type: 'boolean' },
+      nested: {
+        type: 'object',
+        properties: { limit: { type: 'integer' } },
+      },
+      items: { type: 'array', items: { type: 'integer' } },
+    },
+  };
+  const input = {
+    offset: '201',
+    scale: '1.5',
+    name: '201',
+    flexible: '7',
+    overwrite: 'true',
+    replaceAll: 'false',
+    nested: { limit: '50' },
+    items: ['1', '2'],
+  };
+
+  const output = coerceToolArguments(schema, input);
+  assert.deepEqual(output, {
+    offset: 201,
+    scale: 1.5,
+    name: '201',
+    flexible: '7',
+    overwrite: true,
+    replaceAll: false,
+    nested: { limit: 50 },
+    items: [1, 2],
+  });
+  // 不修改原始入参，避免影响会话历史中记录的模型原始调用。
+  assert.equal(input.offset, '201');
+  assert.equal(input.overwrite, 'true');
+  assert.deepEqual(validateValue(schema, output).errors, []);
+
+  // 无法安全转换的字符串保持原样，仍由严格校验报错。
+  const invalid = coerceToolArguments(schema, {
+    offset: '2.5',
+    scale: 'NaN',
+    overwrite: 'yes',
+    items: ['bad'],
+  });
+  assert.deepEqual(invalid, { offset: '2.5', scale: 'NaN', overwrite: 'yes', items: ['bad'] });
+  assert.equal(validateValue(schema, invalid).valid, false);
 });
 
 test('校验对象的 required 与嵌套 properties', () => {

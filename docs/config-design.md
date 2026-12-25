@@ -428,7 +428,8 @@ export interface ProviderFactory {
 
 ### 7.4 其他预留位
 
-- **内置工具 / 其他能力**：`ToolRegistry` 已是现成扩展点，bootstrap 统一注册，配置层无需为每个工具新增顶层字段；后续如需要可按 `tools:` 段扩展。
+- **内置工具**：`tools.builtin` 段已落地（`enabled`、`workspaceRoot`、`maxReadBytes`、`readDefaultLimit`、`maxOutputBytes`、`shell.enabled` / `timeoutMs` / `inheritEnv`），默认启用四个文件工具、`run_shell` 默认关闭；未信任项目 / 本地层的 `tools` 整段忽略并告警。字段默认值、上限与工具契约以 [builtin-tools-design.md](./builtin-tools-design.md) 为准。
+- **其他能力**：`ToolRegistry` 仍是现成扩展点，bootstrap 统一注册自定义工具、内置工具、Skills 与 MCP；新增其他工具无需修改 Agent 循环。
 - **配置版本演进**：`version` 字段作为 Schema 闸门；新增字段随版本升级，旧版本文件明确报错而非猜测迁移。保留未来增加 `extends`（配置文件继承）与 `skills.config`（按 skill 透传参数）的扩展空间，当前不实现。
 
 ## 8. 测试与验收策略

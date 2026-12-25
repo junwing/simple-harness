@@ -6,6 +6,12 @@ import { isProjectControlledLayer } from './discover.ts';
 import { readEnvValue } from './env.ts';
 import type { EnvOverrides } from './env.ts';
 import { lookupOrigin, lookupOriginLayer } from './merge.ts';
+import {
+  DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_READ_LIMIT,
+  DEFAULT_SHELL_TIMEOUT_MS,
+} from '../tools/builtin/types.ts';
 import type {
   ConfigLayerName,
   ConfigSourceInfo,
@@ -14,12 +20,14 @@ import type {
   ModelConfig,
   NormalizedConfig,
   ResolvedAgentConfig,
+  ResolvedBuiltinToolsConfig,
   ResolvedConfig,
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
   ResolvedModelConfig,
   ResolvedSessionConfig,
   ResolvedSkillsConfig,
+  ResolvedToolsConfig,
 } from './types.ts';
 
 const DEFAULT_MAX_STEPS = 16;
@@ -86,6 +94,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
 
   const skills = resolveSkills(data, context);
   const mcp = resolveMcp(data, context);
+  const tools = resolveTools(data);
 
   const resolved: ResolvedConfig = {
     version: 1,
@@ -95,6 +104,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
     session,
     skills,
     mcp,
+    tools,
     trustProject: context.trustProject,
     sources: context.sources.map((source) => ({ ...source })),
     warnings: context.warnings.map((warning) => ({ ...warning })),
@@ -461,6 +471,24 @@ function resolveMcpServer(
     ...(server.timeoutMs !== undefined ? { timeoutMs: server.timeoutMs } : {}),
     ...projectOrigin,
   };
+}
+
+function resolveTools(data: NormalizedConfig): ResolvedToolsConfig {
+  const builtinData = data.tools?.builtin ?? {};
+  const shellData = builtinData.shell ?? {};
+  const builtin: ResolvedBuiltinToolsConfig = {
+    enabled: builtinData.enabled ?? true,
+    ...(builtinData.workspaceRoot !== undefined ? { workspaceRoot: builtinData.workspaceRoot } : {}),
+    maxReadBytes: builtinData.maxReadBytes ?? DEFAULT_MAX_READ_BYTES,
+    readDefaultLimit: builtinData.readDefaultLimit ?? DEFAULT_READ_LIMIT,
+    maxOutputBytes: builtinData.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+    shell: {
+      enabled: shellData.enabled ?? false,
+      timeoutMs: shellData.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS,
+      inheritEnv: shellData.inheritEnv ?? false,
+    },
+  };
+  return { builtin };
 }
 
 function hasProjectOrigin(originLayers: Map<string, ConfigLayerName>, fieldBase: string): boolean {

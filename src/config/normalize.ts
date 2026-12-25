@@ -5,6 +5,7 @@ import { ConfigError, formatLayerSource } from './errors.ts';
 import type { ConfigErrorCode } from './errors.ts';
 import type {
   AgentConfig,
+  BuiltinToolsConfig,
   ConfigLayer,
   McpConfig,
   McpServerConfig,
@@ -12,7 +13,9 @@ import type {
   NormalizedConfig,
   ProfileConfig,
   SessionConfig,
+  ShellToolsConfig,
   SkillsConfig,
+  ToolsConfig,
 } from './types.ts';
 
 const TOP_LEVEL_KEYS = [
@@ -25,6 +28,7 @@ const TOP_LEVEL_KEYS = [
   'session',
   'skills',
   'mcp',
+  'tools',
 ] as const;
 
 const MODEL_KEYS = [
@@ -55,6 +59,16 @@ const MCP_SERVER_KEYS = [
   'required',
   'timeoutMs',
 ] as const;
+const TOOLS_KEYS = ['builtin'] as const;
+const BUILTIN_TOOLS_KEYS = [
+  'enabled',
+  'workspaceRoot',
+  'maxReadBytes',
+  'readDefaultLimit',
+  'maxOutputBytes',
+  'shell',
+] as const;
+const SHELL_TOOLS_KEYS = ['enabled', 'timeoutMs', 'inheritEnv'] as const;
 const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp'] as const;
 const PROFILE_FORBIDDEN_KEYS = ['version', 'models', 'profiles'] as const;
 
@@ -126,6 +140,34 @@ const MCP_SERVER_SCHEMA: JsonSchema = {
   },
 };
 
+const TOOLS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    builtin: { type: 'object' },
+  },
+};
+
+const BUILTIN_TOOLS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    workspaceRoot: { type: 'string' },
+    maxReadBytes: { type: 'integer' },
+    readDefaultLimit: { type: 'integer' },
+    maxOutputBytes: { type: 'integer' },
+    shell: { type: 'object' },
+  },
+};
+
+const SHELL_TOOLS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    timeoutMs: { type: 'integer' },
+    inheritEnv: { type: 'boolean' },
+  },
+};
+
 export interface NormalizeLayerOptions {
   /** 未信任的项目 / 本地层：结构上允许字面量 apiKey 通过，交由信任闸门剥离并告警。 */
   untrusted?: boolean;
@@ -181,6 +223,9 @@ export function normalizeLayer(
   }
   if (cleaned.mcp !== undefined) {
     result.mcp = normalizeMcp(layer, 'mcp', cleaned.mcp);
+  }
+  if (cleaned.tools !== undefined) {
+    result.tools = normalizeTools(layer, 'tools', cleaned.tools, home);
   }
   return result;
 }
@@ -459,6 +504,96 @@ function normalizeMcpServer(
   }
   if (value.timeoutMs !== undefined) {
     result.timeoutMs = takePositiveInteger(layer, `${fieldPath}.timeoutMs`, value.timeoutMs);
+  }
+  return result;
+}
+
+function normalizeTools(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): ToolsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'tools 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, TOOLS_KEYS);
+  assertSchema(layer, fieldPath, TOOLS_SCHEMA, value);
+
+  const result: ToolsConfig = {};
+  if (value.builtin !== undefined) {
+    result.builtin = normalizeBuiltinTools(layer, `${fieldPath}.builtin`, value.builtin, home);
+  }
+  return result;
+}
+
+function normalizeBuiltinTools(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): BuiltinToolsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'tools.builtin 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, BUILTIN_TOOLS_KEYS);
+  assertSchema(layer, fieldPath, BUILTIN_TOOLS_SCHEMA, value);
+
+  const result: BuiltinToolsConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.workspaceRoot !== undefined) {
+    const workspaceRoot = takeNonEmptyString(
+      layer,
+      `${fieldPath}.workspaceRoot`,
+      value.workspaceRoot,
+    );
+    result.workspaceRoot = resolveConfigPath(workspaceRoot, layer.root, home);
+  }
+  if (value.maxReadBytes !== undefined) {
+    result.maxReadBytes = takePositiveInteger(layer, `${fieldPath}.maxReadBytes`, value.maxReadBytes);
+  }
+  if (value.readDefaultLimit !== undefined) {
+    result.readDefaultLimit = takePositiveInteger(
+      layer,
+      `${fieldPath}.readDefaultLimit`,
+      value.readDefaultLimit,
+    );
+  }
+  if (value.maxOutputBytes !== undefined) {
+    result.maxOutputBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.maxOutputBytes`,
+      value.maxOutputBytes,
+    );
+  }
+  if (value.shell !== undefined) {
+    result.shell = normalizeShellTools(layer, `${fieldPath}.shell`, value.shell);
+  }
+  return result;
+}
+
+function normalizeShellTools(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): ShellToolsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'tools.builtin.shell 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, SHELL_TOOLS_KEYS);
+  assertSchema(layer, fieldPath, SHELL_TOOLS_SCHEMA, value);
+
+  const result: ShellToolsConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.timeoutMs !== undefined) {
+    result.timeoutMs = takePositiveInteger(layer, `${fieldPath}.timeoutMs`, value.timeoutMs);
+  }
+  if (value.inheritEnv !== undefined) {
+    result.inheritEnv = takeBoolean(layer, `${fieldPath}.inheritEnv`, value.inheritEnv);
   }
   return result;
 }

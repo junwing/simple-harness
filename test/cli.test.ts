@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Agent } from '../src/agent.ts';
-import { loadConfig, parseCliArgs, runRepl, streamTurn } from '../src/cli.ts';
+import { composeMessages, loadConfig, parseCliArgs, runRepl, streamTurn } from '../src/cli.ts';
 import type { CliWriters } from '../src/cli.ts';
 import { HarnessError } from '../src/errors.ts';
 import { InMemorySession } from '../src/session/index.ts';
@@ -98,6 +98,20 @@ test('streamTurn 把文本写到 stdout，把工具与状态写到 stderr', asyn
   assert.equal(err.join(''), '[tool] add 开始\n[tool] add 完成\n[agent] 已达到最大步数，提前停止\n');
 });
 
+test('streamTurn 在 read_file 启动日志后附加文件路径', async () => {
+  const call = { id: 'c1', name: 'read_file', input: { path: 'README.md' } };
+  const agent = createEventAgent([
+    { type: 'tool_start', call },
+    { type: 'tool_end', call, result: { callId: 'c1', content: 'ok', isError: false } },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters();
+
+  await streamTurn(agent, '读文件', writers);
+
+  assert.equal(err.join(''), '[tool] read_file 开始 README.md\n[tool] read_file 完成\n');
+});
+
 test('streamTurn 捕获运行错误：输出到 stderr 且为已输出文本补换行', async () => {
   const agent: Agent = {
     session: new InMemorySession('test'),
@@ -172,6 +186,44 @@ test('runRepl 在单轮失败后继续读取下一条输入', async () => {
   assert.deepEqual(calls, ['boom', 'next']);
   assert.match(err.join(''), /\[error\] 失败一次/);
   assert.equal(out.join(''), 'ok:next\n');
+});
+
+test('composeMessages 把行尾反斜杠的连续行合并为一条多行消息', async () => {
+  const messages: string[] = [];
+  for await (const message of composeMessages(
+    lines('第一行\\', '  第二行\\', '第三行\\  ', '  第四行', '/exit'),
+  )) {
+    messages.push(message);
+  }
+
+  assert.deepEqual(messages, ['第一行\n  第二行\n第三行\n  第四行', '/exit']);
+});
+
+test('composeMessages 在输入流结束时提交未完成的续行内容', async () => {
+  const messages: string[] = [];
+  for await (const message of composeMessages(lines('只有续行\\', '没有结尾'))) {
+    messages.push(message);
+  }
+
+  assert.deepEqual(messages, ['只有续行\n没有结尾']);
+});
+
+test('runRepl 支持续行输入并把多行内容作为单条消息发送', async () => {
+  const calls: string[] = [];
+  const agent: Agent = {
+    session: new InMemorySession('s'),
+    async *run(input) {
+      calls.push(input);
+      yield { type: 'text_delta', text: `收到:${input}` };
+      yield { type: 'run_end', reason: 'completed' };
+    },
+  };
+  const { writers, out } = createWriters();
+
+  await runRepl(agent, writers, lines('第一行\\', '第二行', '/exit'));
+
+  assert.deepEqual(calls, ['第一行\n第二行']);
+  assert.equal(out.join(''), '收到:第一行\n第二行\n');
 });
 
 test('parseCliArgs 解析 --config / --profile / --model / --session 与 help', () => {

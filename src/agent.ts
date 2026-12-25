@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { InMemorySession } from './session/index.ts';
 import type { Session } from './session/index.ts';
 import type { ToolRegistry } from './tools/registry.ts';
-import { validateValue } from './tools/schema.ts';
+import { coerceToolArguments, validateValue } from './tools/schema.ts';
 import type { ValidationResult } from './tools/schema.ts';
 import type {
   AgentEvent,
@@ -173,9 +173,11 @@ class AgentRuntime implements Agent {
       return { callId: call.id, content: `Tool "${call.name}" is not registered`, isError: true };
     }
 
+    // 部分模型会把数字 / 布尔参数序列化为字符串（如 {"offset": "201"}、{"overwrite": "true"}），校验前先按 schema 归一化。
+    const input = coerceToolArguments(tool.inputSchema, call.input);
     let validation: ValidationResult;
     try {
-      validation = validateValue(tool.inputSchema, call.input);
+      validation = validateValue(tool.inputSchema, input);
     } catch (error) {
       // 外部 schema 形态异常不应中断整轮 run，按工具错误回填让模型可继续。
       return {
@@ -193,7 +195,7 @@ class AgentRuntime implements Agent {
     }
 
     try {
-      const output = await tool.execute(call.input, {
+      const output = await tool.execute(input, {
         sessionId: this.session.id,
         callId: call.id,
         signal,

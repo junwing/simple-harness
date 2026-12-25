@@ -82,6 +82,27 @@ export interface McpConfig {
   servers?: Record<string, McpServerConfig>;
 }
 
+export interface ShellToolsConfig {
+  enabled?: boolean;
+  timeoutMs?: number;
+  inheritEnv?: boolean;
+}
+
+export interface BuiltinToolsConfig {
+  enabled?: boolean;
+  /** 已按所在层基准目录解析为绝对路径。 */
+  workspaceRoot?: string;
+  maxReadBytes?: number;
+  /** read_file 未传 limit 时的默认读取行数；默认 1000，上限 2000。 */
+  readDefaultLimit?: number;
+  maxOutputBytes?: number;
+  shell?: ShellToolsConfig;
+}
+
+export interface ToolsConfig {
+  builtin?: BuiltinToolsConfig;
+}
+
 /** 运行时预设：选择模型并可覆盖其他配置段。 */
 export interface ProfileConfig {
   model?: string;
@@ -102,6 +123,7 @@ export interface NormalizedConfig {
   session?: SessionConfig;
   skills?: SkillsConfig;
   mcp?: McpConfig;
+  tools?: ToolsConfig;
 }
 
 export interface ResolvedModelConfig {
@@ -157,6 +179,26 @@ export interface ResolvedMcpConfig {
   servers: Record<string, ResolvedMcpServerConfig>;
 }
 
+export interface ResolvedShellToolsConfig {
+  enabled: boolean;
+  timeoutMs: number;
+  inheritEnv: boolean;
+}
+
+export interface ResolvedBuiltinToolsConfig {
+  enabled: boolean;
+  /** 已解析的绝对路径；未配置时由运行时决定默认工作区。 */
+  workspaceRoot?: string;
+  maxReadBytes: number;
+  readDefaultLimit: number;
+  maxOutputBytes: number;
+  shell: ResolvedShellToolsConfig;
+}
+
+export interface ResolvedToolsConfig {
+  builtin: ResolvedBuiltinToolsConfig;
+}
+
 /** 合并、校验、解析后的只读配置；运行时装配的唯一输入。 */
 export interface ResolvedConfig {
   version: 1;
@@ -166,6 +208,7 @@ export interface ResolvedConfig {
   session: ResolvedSessionConfig;
   skills: ResolvedSkillsConfig;
   mcp: ResolvedMcpConfig;
+  tools: ResolvedToolsConfig;
   /** 是否显式信任仓库内配置（project / local 层）中的模型连接、Skills 提示词与可执行扩展。 */
   trustProject: boolean;
   sources: ConfigSourceInfo[];

@@ -223,6 +223,50 @@ test('多个工具调用按顺序逐个执行并汇总为一条 tool_result 消�
   });
 });
 
+test('模型把 integer / boolean 参数传入为字符串时按 schema 转换后执行', async () => {
+  const received: unknown[] = [];
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'read_slice',
+    description: '读取片段',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        offset: { type: 'integer', minimum: 1 },
+        limit: { type: 'integer', minimum: 1, maximum: 2000 },
+        replaceAll: { type: 'boolean' },
+      },
+      required: ['offset'],
+    },
+    execute: (input) => {
+      received.push(input);
+      return 'ok';
+    },
+  });
+  const provider = new FakeProvider([
+    [
+      {
+        type: 'tool_call',
+        call: {
+          id: 'c1',
+          name: 'read_slice',
+          input: { offset: '201', limit: '50', replaceAll: 'true' },
+        },
+      },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+
+  await collect(agent.run('继续读'));
+
+  assert.deepEqual(received, [{ offset: 201, limit: 50, replaceAll: true }]);
+});
+
 test('工具错误（未知工具、参数非法、执行抛错）回填为 isError 结果', async () => {
   let typedExecuted = false;
   const registry = new ToolRegistry();

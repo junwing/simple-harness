@@ -160,7 +160,9 @@ export async function streamTurn(
         writers.stdout.write(event.text);
         wroteText = true;
       } else if (event.type === 'tool_start') {
-        writers.stderr.write(`[tool] ${event.call.name} 开始\n`);
+        const filePath = event.call.name === 'read_file' ? event.call.input.path : undefined;
+        const target = typeof filePath === 'string' && filePath !== '' ? ` ${filePath}` : '';
+        writers.stderr.write(`[tool] ${event.call.name} 开始${target}\n`);
       } else if (event.type === 'tool_end') {
         writers.stderr.write(`[tool] ${event.call.name} ${event.result.isError ? '失败' : '完成'}\n`);
       } else if (event.type === 'run_end' && event.reason === 'max_steps') {
@@ -180,23 +182,48 @@ export async function streamTurn(
   }
 }
 
+/** 行尾（忽略尾随空白）为反斜杠时视为续行标记。 */
+function isContinuationLine(raw: string): boolean {
+  return raw.trimEnd().endsWith('\\');
+}
+
+/**
+ * 把逐行输入合并为完整消息：行尾反斜杠表示续行，去掉续行符后用换行拼接后续行，
+ * 保留各行缩进；遇到不以反斜杠结尾的行即构成一条消息。输入流结束仍有未完成的续行时一并提交。
+ */
+export async function* composeMessages(lines: AsyncIterable<string>): AsyncGenerator<string> {
+  let pending: string[] = [];
+  for await (const raw of lines) {
+    if (isContinuationLine(raw)) {
+      pending.push(raw.trimEnd().slice(0, -1));
+      continue;
+    }
+    pending.push(raw);
+    const message = pending.join('\n').trim();
+    pending = [];
+    if (message !== '') {
+      yield message;
+    }
+  }
+  const rest = pending.join('\n').trim();
+  if (rest !== '') {
+    yield rest;
+  }
+}
+
 export interface RunReplOptions {
   /** 当前轮次的 AbortController 变化时回调；回合结束时回调 undefined。 */
   onTurnController?: (controller: AbortController | undefined) => void;
 }
 
-/** 交互式 REPL 循环：逐行读取输入，处理 `/exit` 与 `/clear`。 */
+/** 交互式 REPL 循环：读取输入（行尾 `\` 可续行为多行消息），处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
   lines: AsyncIterable<string>,
   options: RunReplOptions = {},
 ): Promise<void> {
-  for await (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line === '') {
-      continue;
-    }
+  for await (const line of composeMessages(lines)) {
     if (line === '/exit') {
       return;
     }
@@ -266,7 +293,7 @@ async function main(): Promise<void> {
       ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
       : `会话：${runtime.session.id}`;
   writers.stderr.write(
-    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话）\n`,
+    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话，行尾加 \\ 可续行）\n`,
   );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
@@ -306,6 +333,8 @@ async function main(): Promise<void> {
           yield line;
           // 管道输入时 stdin 可能在上一轮处理期间已关闭，此时再 prompt 会抛 ERR_USE_AFTER_CLOSE。
           if (!rlClosed) {
+            // 续行状态与上一行是否以反斜杠结尾一致，用不同提示符提示输入尚未提交。
+            rl.setPrompt(isContinuationLine(line) ? '... ' : '> ');
             rl.prompt();
           }
         }

@@ -1,6 +1,7 @@
 import { createAgent } from '../agent.ts';
 import type { Agent } from '../agent.ts';
 import type { ResolvedConfig } from '../config/types.ts';
+import { HarnessError } from '../errors.ts';
 import { McpManager } from '../mcp/index.ts';
 import { createDefaultProviderRegistry } from '../providers/registry.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
@@ -8,6 +9,7 @@ import { createSessionFactory } from '../session/index.ts';
 import type { Session } from '../session/index.ts';
 import { SkillRegistry } from '../skills/index.ts';
 import type { SkillContributions } from '../skills/index.ts';
+import { createBuiltinTools } from '../tools/builtin/index.ts';
 import { ToolRegistry } from '../tools/registry.ts';
 import type { Provider } from '../types.ts';
 
@@ -48,6 +50,30 @@ export async function createHarnessFromConfig(
   const provider = registry.create(config.model, deps.fetch !== undefined ? { fetch: deps.fetch } : {});
   const session = createSession(config, deps);
   const tools = deps.tools ?? new ToolRegistry();
+  const builtinTools = config.tools.builtin;
+  if (builtinTools.enabled) {
+    const workspaceRoot = builtinTools.workspaceRoot ?? deps.cwd ?? process.cwd();
+    const created = await createBuiltinTools({
+      workspaceRoot,
+      maxReadBytes: builtinTools.maxReadBytes,
+      readDefaultLimit: builtinTools.readDefaultLimit,
+      maxOutputBytes: builtinTools.maxOutputBytes,
+      shell: {
+        enabled: builtinTools.shell.enabled,
+        timeoutMs: builtinTools.shell.timeoutMs,
+        inheritEnv: builtinTools.shell.inheritEnv,
+      },
+    });
+    for (const tool of created) {
+      if (tools.get(tool.name) !== undefined) {
+        throw new HarnessError(
+          `内置工具 "${tool.name}" 与已注册工具同名，可通过 tools.builtin.enabled: false 禁用内置工具`,
+          { code: 'TOOL_ALREADY_REGISTERED' },
+        );
+      }
+      tools.register(tool);
+    }
+  }
   const warnOption = deps.warn !== undefined ? { warn: deps.warn } : {};
 
   const mcpManager = new McpManager({

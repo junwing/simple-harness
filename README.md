@@ -80,7 +80,7 @@ pnpm start
 
 其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）、`HARNESS_TRUST_PROJECT=true`（等价 `--trust-project`）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
 
-项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未信任层塞入的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动（残缺模型不参与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；与已有 MCP 服务冲突的未信任条目整条忽略，保留用户服务）；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
+项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`tools` 整段忽略并告警（仓库配置不能开启 Shell 或修改工作区）；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未信任层塞入的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动（残缺模型不参与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；与已有 MCP 服务冲突的未信任条目整条忽略，保留用户服务）；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
 
 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000，模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被钳成 1 ms）。可信层超限时截断并告警；未信任项目 / 本地层超限时忽略并告警，均不阻断启动。
 
@@ -194,7 +194,36 @@ pnpm start -- --profile code
 - 单轮请求失败只打印 `[error] ...`，REPL 会继续接受下一条输入。
 - 一轮对话进行中按 Ctrl-C 会取消当前轮次（打印 `[error] 操作已取消`）并取消在途工具/请求；空闲时按 Ctrl-C 或收到 SIGTERM 会关闭运行时后退出。
 - 启动时会回显当前会话 id；`pnpm start -- --session <id>` 可续接已有文件会话。
-- CLI 自身不内置任何业务工具；工具来自配置启用的 Skills 与 MCP 服务。核心库也不内置文件 / Shell 等有副作用的工具。
+- CLI 自身不直接实现业务工具；默认内置工具（文件读写改删与默认关闭的 Shell）由 bootstrap 装配，其余工具来自配置启用的 Skills 与 MCP 服务。
+
+### 默认内置工具
+
+运行时内置五个默认工具，无需安装额外依赖即可使用：
+
+| 工具 | 说明 |
+| --- | --- |
+| `read_file` | 按行号读取工作区内 UTF-8 文本，默认 1000 行，支持 `offset` / `limit` 与输出截断提示 |
+| `write_file` | 新建或覆盖文本文件（覆盖需 `overwrite: true`），自动创建父目录 |
+| `edit_file` | 精确字面量替换；匹配多次时拒绝替换，除非 `replaceAll: true` |
+| `delete_file` | 删除工作区内的普通文件（不递归目录、不可恢复） |
+| `run_shell` | 在工作区目录执行命令，默认关闭 |
+
+```yaml
+tools:
+  builtin:
+    enabled: true            # 设为 false 可关闭全部内置工具
+    workspaceRoot: .         # 可选；缺省取启动目录
+    # readDefaultLimit: 1000 # 可选；read_file 未传 limit 时的默认行数，最大 2000
+    shell:
+      enabled: false         # 显式改为 true 才注册 run_shell
+      timeoutMs: 120000
+      inheritEnv: false      # 默认仅透传基础环境变量
+```
+
+- 文件工具只能访问工作区内路径，拒绝 `../`、符号链接逃逸与越界绝对路径；写入 / 编辑 / 删除拒绝符号链接目标。
+- `run_shell` 拥有当前用户权限，工作区路径围栏不能限制命令；默认只透传基础环境变量，超时或 Ctrl-C 取消会终止整个进程组。
+- 未信任的项目 / 本地配置层里的 `tools` 段会被整段忽略并告警，仓库配置无法自行开启 Shell 或扩大工作区；需要时使用 `--trust-project`。
+- 库调用方可通过公共入口 `createBuiltinTools` 直接注册到 `ToolRegistry`。
 
 ## 作为库使用
 
