@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline/promises';
+import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { createAgent } from './agent.ts';
 import type { Agent } from './agent.ts';
+import { loadHarnessConfig } from './config/index.ts';
+import type { ResolvedConfig } from './config/index.ts';
 import { HarnessError } from './errors.ts';
-import { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
+import { createHarnessFromConfig } from './runtime/bootstrap.ts';
+import type { HarnessRuntime } from './runtime/bootstrap.ts';
 
 export interface CliConfig {
   baseUrl: string;
@@ -19,6 +22,90 @@ export interface TextWriter {
 export interface CliWriters {
   stdout: TextWriter;
   stderr: TextWriter;
+}
+
+/** 解析后的 CLI 选项。 */
+export interface CliArgs {
+  config?: string;
+  profile?: string;
+  model?: string;
+  session?: string;
+  trustProject?: boolean;
+  help: boolean;
+}
+
+/** 手写用法说明，输出到 stdout 或错误路径的 stderr。 */
+export const CLI_USAGE = `用法：harness [选项]
+
+选项：
+  --config <path>   指定配置文件（跳过自动发现）
+  --profile <name>  选择运行时 profile
+  --model <id>      指定模型定义 id
+  --session <id>    续接已有文件会话（需 session.storage: file；不传则新建）
+  --trust-project   信任项目配置中的 Skill 工具、MCP 服务与模型连接设置
+  -h, --help        显示帮助信息
+
+环境变量：
+  HARNESS_CONFIG、HARNESS_PROFILE、HARNESS_BASE_URL、HARNESS_MODEL、HARNESS_API_KEY、HARNESS_TRUST_PROJECT
+`;
+
+/** 解析命令行参数；解析失败或选项值为空时抛出 `HarnessError`。 */
+export function parseCliArgs(argv: string[]): CliArgs {
+  let config: string | undefined;
+  let profile: string | undefined;
+  let model: string | undefined;
+  let session: string | undefined;
+  let trustProject = false;
+  let help: boolean;
+  try {
+    const { values } = parseArgs({
+      args: argv,
+      options: {
+        config: { type: 'string' },
+        profile: { type: 'string' },
+        model: { type: 'string' },
+        session: { type: 'string' },
+        'trust-project': { type: 'boolean' },
+        help: { type: 'boolean', short: 'h' },
+      },
+      allowPositionals: false,
+      strict: true,
+    });
+    config = requireNonEmptyOption(values.config, '--config');
+    profile = requireNonEmptyOption(values.profile, '--profile');
+    model = requireNonEmptyOption(values.model, '--model');
+    session = requireNonEmptyOption(values.session, '--session');
+    trustProject = values['trust-project'] === true;
+    help = values.help === true;
+  } catch (cause) {
+    if (cause instanceof HarnessError) {
+      throw cause;
+    }
+    const detail = cause instanceof Error ? cause.message : String(cause);
+    throw new HarnessError(`命令行参数解析失败：${detail}`, {
+      code: 'CLI_ARGS_INVALID',
+      cause,
+    });
+  }
+  return {
+    help,
+    ...(config !== undefined ? { config } : {}),
+    ...(profile !== undefined ? { profile } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(session !== undefined ? { session } : {}),
+    ...(trustProject ? { trustProject } : {}),
+  };
+}
+
+function requireNonEmptyOption(value: string | undefined, flag: string): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (trimmed === '') {
+    throw new HarnessError(`选项 ${flag} 需要非空值`, { code: 'CLI_ARGS_INVALID' });
+  }
+  return trimmed;
 }
 
 /** 从环境变量读取 CLI 配置；缺少必要变量时抛出 `HarnessError`。 */
@@ -43,7 +130,16 @@ export function loadConfig(env: NodeJS.ProcessEnv): CliConfig {
     });
   }
 
-  return { baseUrl, apiKey, model };
+  return resolvedToCliConfig(loadHarnessConfig({ env, discover: false }));
+}
+
+/** 把统一配置解析结果映射为 CLI 兼容形态。 */
+function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliConfig {
+  return {
+    baseUrl: config.model.baseUrl,
+    apiKey: config.model.apiKey,
+    model: config.model.model,
+  };
 }
 
 /**
@@ -51,10 +147,15 @@ export function loadConfig(env: NodeJS.ProcessEnv): CliConfig {
  * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
  * 运行错误在这里转成 stderr 输出，便于 REPL 继续处理后续输入。
  */
-export async function streamTurn(agent: Agent, input: string, writers: CliWriters): Promise<void> {
+export async function streamTurn(
+  agent: Agent,
+  input: string,
+  writers: CliWriters,
+  signal?: AbortSignal,
+): Promise<void> {
   let wroteText = false;
   try {
-    for await (const event of agent.run(input)) {
+    for await (const event of agent.run(input, signal !== undefined ? { signal } : undefined)) {
       if (event.type === 'text_delta') {
         writers.stdout.write(event.text);
         wroteText = true;
@@ -67,7 +168,11 @@ export async function streamTurn(agent: Agent, input: string, writers: CliWriter
       }
     }
   } catch (error) {
-    writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
+    if (error instanceof Error && error.name === 'AbortError') {
+      writers.stderr.write('[error] 操作已取消\n');
+    } else {
+      writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
+    }
   } finally {
     if (wroteText) {
       writers.stdout.write('\n');
@@ -75,11 +180,17 @@ export async function streamTurn(agent: Agent, input: string, writers: CliWriter
   }
 }
 
+export interface RunReplOptions {
+  /** 当前轮次的 AbortController 变化时回调；回合结束时回调 undefined。 */
+  onTurnController?: (controller: AbortController | undefined) => void;
+}
+
 /** 交互式 REPL 循环：逐行读取输入，处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
   lines: AsyncIterable<string>,
+  options: RunReplOptions = {},
 ): Promise<void> {
   for await (const rawLine of lines) {
     const line = rawLine.trim();
@@ -94,26 +205,69 @@ export async function runRepl(
       writers.stderr.write('会话已清空\n');
       continue;
     }
-    await streamTurn(agent, line, writers);
+    const controller = new AbortController();
+    options.onTurnController?.(controller);
+    try {
+      await streamTurn(agent, line, writers, controller.signal);
+    } finally {
+      options.onTurnController?.(undefined);
+    }
   }
 }
 
 async function main(): Promise<void> {
   const writers: CliWriters = { stdout: process.stdout, stderr: process.stderr };
 
-  let config: CliConfig;
+  let args: CliArgs;
   try {
-    config = loadConfig(process.env);
+    args = parseCliArgs(process.argv.slice(2));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    writers.stderr.write(`${message}\n${CLI_USAGE}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (args.help) {
+    writers.stdout.write(CLI_USAGE);
+    return;
+  }
+
+  let config: ResolvedConfig;
+  let runtime: HarnessRuntime;
+  try {
+    config = loadHarnessConfig({
+      ...(args.config !== undefined ? { configPath: args.config } : {}),
+      ...(args.profile !== undefined ? { profile: args.profile } : {}),
+      ...(args.model !== undefined ? { model: args.model } : {}),
+      ...(args.trustProject !== undefined ? { trustProject: args.trustProject } : {}),
+    });
+    if (args.session !== undefined && config.session.storage !== 'file') {
+      throw new HarnessError('--session 仅支持续接持久化会话：请将 session.storage 设为 file', {
+        code: 'CLI_ARGS_INVALID',
+      });
+    }
+    for (const warning of config.warnings) {
+      writers.stderr.write(`[config] ${warning.message}\n`);
+    }
+    runtime = await createHarnessFromConfig(
+      config,
+      args.session !== undefined ? { sessionId: args.session } : {},
+    );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     writers.stderr.write(`${message}\n`);
-    writers.stderr.write('请设置 HARNESS_BASE_URL、HARNESS_API_KEY、HARNESS_MODEL 后重试。\n');
     process.exitCode = 1;
     return;
   }
 
-  const agent = createAgent({ provider: new OpenAICompatibleProvider(config) });
-  writers.stderr.write(`模型：${config.model}（输入 /exit 退出，/clear 清空会话）\n`);
+  const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
+  const sessionHint =
+    args.session !== undefined
+      ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
+      : `会话：${runtime.session.id}`;
+  writers.stderr.write(
+    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话）\n`,
+  );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
   const rl = createInterface({
@@ -125,11 +279,27 @@ async function main(): Promise<void> {
   rl.on('close', () => {
     rlClosed = true;
   });
+
+  let turnController: AbortController | undefined;
+  const handleInterrupt = (): void => {
+    if (turnController !== undefined) {
+      turnController.abort();
+      return;
+    }
+    rl.close();
+  };
+  const handleTerminate = (): void => {
+    turnController?.abort();
+    rl.close();
+  };
+  rl.on('SIGINT', handleInterrupt);
+  process.on('SIGINT', handleInterrupt);
+  process.once('SIGTERM', handleTerminate);
   try {
     rl.setPrompt('> ');
     rl.prompt();
     await runRepl(
-      agent,
+      runtime.agent,
       writers,
       (async function* () {
         for await (const line of rl) {
@@ -140,9 +310,18 @@ async function main(): Promise<void> {
           }
         }
       })(),
+      {
+        onTurnController: (controller) => {
+          turnController = controller;
+        },
+      },
     );
   } finally {
+    process.off('SIGINT', handleInterrupt);
+    process.off('SIGTERM', handleTerminate);
+    rl.removeListener('SIGINT', handleInterrupt);
     rl.close();
+    await runtime.close();
   }
 }
 

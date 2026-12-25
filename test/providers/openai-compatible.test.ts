@@ -2,6 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { ProviderError } from '../../src/errors.ts';
 import { OpenAICompatibleProvider } from '../../src/providers/openai-compatible.ts';
+import type { OpenAICompatibleProviderOptions } from '../../src/providers/openai-compatible.ts';
 import type { ChatRequest, ProviderEvent } from '../../src/types.ts';
 
 const request: ChatRequest = {
@@ -36,12 +37,17 @@ async function collect(events: AsyncIterable<ProviderEvent>): Promise<ProviderEv
   return result;
 }
 
-function createProvider(fetchImpl: typeof fetch): OpenAICompatibleProvider {
+function createProvider(
+  fetchImpl: typeof fetch,
+  options: Partial<OpenAICompatibleProviderOptions> = {},
+): OpenAICompatibleProvider {
   return new OpenAICompatibleProvider({
     baseUrl: 'https://example.test/v1',
     apiKey: 'test-key',
     model: 'test-model',
     fetch: fetchImpl,
+    maxRetries: 0,
+    ...options,
   });
 }
 
@@ -295,6 +301,90 @@ test('已中断的 signal 不会发起请求', async () => {
   assert.equal(called, false);
 });
 
+test('推理模型使用 max_completion_tokens，兼容端点仍使用 max_tokens', async () => {
+  const captured: Record<string, unknown>[] = [];
+  const fakeFetch = (async (_input, init) => {
+    captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  const reasoning = createProvider(fakeFetch, { model: 'o3-mini' });
+  await collect(reasoning.stream({ ...request, maxTokens: 64 }));
+  assert.equal(captured[0]?.max_completion_tokens, 64);
+  assert.equal('max_tokens' in (captured[0] ?? {}), false);
+
+  const compatible = createProvider(fakeFetch, { model: 'qwen-plus' });
+  await collect(compatible.stream({ ...request, maxTokens: 64 }));
+  assert.equal(captured[1]?.max_tokens, 64);
+  assert.equal('max_completion_tokens' in (captured[1] ?? {}), false);
+});
+
+test('对 429 响应按退避重试后成功，重试耗尽时抛出 ProviderError', async () => {
+  let attempts = 0;
+  const retryingFetch = (async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      return new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': '0' },
+      });
+    }
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  const provider = createProvider(retryingFetch, {
+    maxRetries: 2,
+    retryBaseDelayMs: 1,
+  });
+  const events = await collect(provider.stream(request));
+  assert.equal(attempts, 2);
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: 'ok' },
+    { type: 'finish', reason: 'stop' },
+  ]);
+
+  let failingAttempts = 0;
+  const failingFetch = (async () => {
+    failingAttempts += 1;
+    return new Response('bad gateway', { status: 502 });
+  }) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(failingFetch, { maxRetries: 1, retryBaseDelayMs: 1 }).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.status === 502,
+  );
+  assert.equal(failingAttempts, 2);
+});
+
+test('等待响应头超时抛出 PROVIDER_TIMEOUT，外部取消抛出 AbortError', async () => {
+  const hangingFetch = ((_input, init) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => {
+        reject(new DOMException('The operation was aborted', 'AbortError'));
+      });
+    });
+  }) as typeof fetch;
+
+  await assert.rejects(
+    collect(createProvider(hangingFetch, { timeoutMs: 20 }).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_TIMEOUT',
+  );
+
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 20);
+  await assert.rejects(
+    collect(
+      createProvider(hangingFetch, { timeoutMs: 5000 }).stream(request, controller.signal),
+    ),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+});
+
 test('流式读取中途中断时抛出 AbortError', async () => {
   const controller = new AbortController();
   const encoder = new TextEncoder();
@@ -323,4 +413,63 @@ test('流式读取中途中断时抛出 AbortError', async () => {
     (error: unknown) => error instanceof Error && error.name === 'AbortError',
   );
   assert.deepEqual(seen, [{ type: 'text_delta', text: 'hi' }]);
+});
+
+test('流式响应空闲超时抛出 PROVIDER_TIMEOUT，409 不重试', async () => {
+  const encoder = new TextEncoder();
+  let idleSignal: AbortSignal | undefined;
+  const stallingFetch = (async (_input, init) => {
+    idleSignal = init?.signal ?? undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(streamController) {
+        streamController.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'),
+        );
+        init?.signal?.addEventListener('abort', () => streamController.error(init.signal?.reason));
+      },
+    });
+    return new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+  }) satisfies typeof fetch;
+
+  await assert.rejects(
+    collect(
+      createProvider(stallingFetch, { streamIdleTimeoutMs: 20, timeoutMs: 5000 }).stream(request),
+    ),
+    (error: unknown) => error instanceof ProviderError && error.code === 'PROVIDER_TIMEOUT',
+  );
+  assert.equal(idleSignal?.aborted, true);
+
+  let conflictAttempts = 0;
+  const conflictFetch = (async () => {
+    conflictAttempts += 1;
+    return new Response('conflict', { status: 409 });
+  }) satisfies typeof fetch;
+  await assert.rejects(
+    collect(createProvider(conflictFetch, { maxRetries: 2, retryBaseDelayMs: 1 }).stream(request)),
+    (error: unknown) => error instanceof ProviderError && error.status === 409,
+  );
+  assert.equal(conflictAttempts, 1);
+});
+
+test('maxTokensField 可显式覆盖模型名推断', async () => {
+  let captured: Record<string, unknown> | undefined;
+  const fakeFetch = (async (_input, init) => {
+    captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  await collect(
+    createProvider(fakeFetch, { model: 'my-custom-reasoner', maxTokensField: 'max_completion_tokens' }).stream({
+      ...request,
+      maxTokens: 32,
+    }),
+  );
+  assert.equal(captured?.max_completion_tokens, 32);
+  assert.equal('max_tokens' in (captured ?? {}), false);
 });

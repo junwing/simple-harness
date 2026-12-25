@@ -2,7 +2,7 @@ import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { createAgent } from '../src/agent.ts';
 import { ProviderError } from '../src/errors.ts';
-import { InMemorySession } from '../src/session.ts';
+import { InMemorySession } from '../src/session/index.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import type {
   AgentEvent,
@@ -287,6 +287,46 @@ test('工具错误（未知工具、参数非法、执行抛错）回填为 isEr
   });
 });
 
+test('工具 schema 校验抛错时按 isError 回填而不中断整轮 run', async () => {
+  const brokenTool: ToolDefinition = {
+    name: 'broken',
+    description: '形态异常的 schema',
+    inputSchema: { type: 'object', required: 5 as unknown as string[] },
+    execute: () => 'never',
+  };
+  const fakeRegistry = {
+    get: (name: string) => (name === 'broken' ? brokenTool : undefined),
+    list: () => [
+      {
+        name: brokenTool.name,
+        description: brokenTool.description,
+        inputSchema: brokenTool.inputSchema,
+      },
+    ],
+  } as unknown as ToolRegistry;
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'c1', name: 'broken', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '已恢复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: fakeRegistry });
+
+  const events = await collect(agent.run('调用'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'completed' });
+  assert.equal(provider.requests.length, 2);
+  const toolResultMessage = agent.session.messages[2];
+  assert.equal(toolResultMessage?.role, 'user');
+  const block = (toolResultMessage?.content as Array<Record<string, unknown>>)[0];
+  assert.equal(block?.type, 'tool_result');
+  assert.equal(block?.isError, true);
+  assert.match(String(block?.content), /Invalid schema for tool "broken"/);
+});
+
 test('达到 maxSteps 时执行完最后一步工具并停止，保持 tool_use/tool_result 配对', async () => {
   const registry = new ToolRegistry();
   registry.register({
@@ -457,5 +497,102 @@ test('Provider 致命错误直接抛出，不写入 assistant 消息', async () 
   );
   assert.deepEqual(agent.session.messages, [
     { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+});
+
+test('工具执行期间取消：补齐 isError tool_result，后续 run 不再出现悬空 tool_use', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'slow',
+    description: '等待取消',
+    inputSchema: { type: 'object' },
+    execute: (_input, context) =>
+      new Promise((_resolve, reject) => {
+        context.signal?.addEventListener('abort', () => {
+          reject(new DOMException('The operation was aborted', 'AbortError'));
+        });
+      }),
+  });
+  const call = { id: 'call_cancel', name: 'slow', input: {} };
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '恢复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+  const controller = new AbortController();
+
+  await assert.rejects(
+    (async () => {
+      for await (const event of agent.run('慢工具', { signal: controller.signal })) {
+        if (event.type === 'tool_start') {
+          controller.abort();
+        }
+      }
+    })(),
+    (error: unknown) => error instanceof Error && error.name === 'AbortError',
+  );
+
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: '慢工具' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'call_cancel', name: 'slow', input: {} }] },
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 'call_cancel',
+          content: 'Tool call cancelled',
+          isError: true,
+        },
+      ],
+    },
+  ]);
+
+  const events = await collect(agent.run('继续'));
+  assert.equal(events.at(-1)?.type, 'run_end');
+  assert.deepEqual(provider.requests[1]?.messages.slice(0, 3), agent.session.messages.slice(0, 3));
+});
+
+test('回放存在悬空 tool_use 的会话时，请求自动补 isError tool_result', async () => {
+  const session = new InMemorySession('dangling');
+  session.append({ role: 'user', content: [{ type: 'text', text: '旧问题' }] });
+  session.append({
+    role: 'assistant',
+    content: [{ type: 'tool_use', id: 'old_call', name: 'old', input: {} }],
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '好的' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, session });
+
+  await collect(agent.run('继续'));
+
+  assert.deepEqual(provider.requests[0]?.messages, [
+    { role: 'user', content: [{ type: 'text', text: '旧问题' }] },
+    {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'old_call', name: 'old', input: {} }],
+    },
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'tool_result',
+          toolUseId: 'old_call',
+          content: 'Tool call has no recorded result (interrupted)',
+          isError: true,
+        },
+        { type: 'text', text: '继续' },
+      ],
+    },
   ]);
 });

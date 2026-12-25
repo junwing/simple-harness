@@ -3,3 +3,7 @@ dist/
 .idea/
 *.log
 .DS_Store
+
+# 本地配置覆盖与运行时数据（JSONL 会话文件）
+.harness/config.local.yaml
+.harness/sessions/

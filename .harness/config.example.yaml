@@ -1,0 +1,73 @@
+# Harness 配置示例。
+# 个人使用建议复制为 ~/.harness/config.yaml 或项目 .harness/config.local.yaml（已 gitignore）。
+# 若放在项目级 .harness/config.yaml，models 的 baseUrl / apiKeyEnv 需 `--trust-project` 才生效，项目级禁止明文密钥。
+version: 1
+
+# 运行时预设：选择模型，并可覆盖 agent / session / skills / mcp
+defaultProfile: code
+
+profiles:
+  code:
+    model: claude-compatible
+    agent:
+      maxSteps: 24
+  cheap:
+    model: gpt-mini
+    agent:
+      maxSteps: 8
+      temperature: 0.3
+
+# 模型连接定义：只描述连哪里、用哪个模型、怎么鉴权
+# type 可为 openai-compatible（Chat Completions）或 anthropic（Messages API）
+models:
+  claude-compatible:
+    type: anthropic
+    baseUrl: https://api.anthropic.com/v1
+    model: claude-sonnet-4-5
+    apiKeyEnv: ANTHROPIC_API_KEY
+  gpt-mini:
+    type: openai-compatible
+    baseUrl: https://api.openai.com/v1
+    model: gpt-4o-mini
+    apiKeyEnv: OPENAI_API_KEY
+
+# 生成与循环参数
+agent:
+  system: 你是一个简洁的编码助手
+  maxSteps: 16
+  maxTokens: 4096
+  temperature: 0.7
+
+# 会话存储：memory（默认）或 file（每个会话一个 JSONL 文件）
+session:
+  storage: memory
+  dir: .harness/sessions
+
+# Skills 能力：扫描 dirs 下的 <skill>/SKILL.md 与可选 tools.mjs
+# enabled 为空表示不限制；disabled 优先于 enabled
+skills:
+  dirs:
+    - ~/.harness/skills
+    - .harness/skills
+  enabled: []
+  disabled: []
+
+# MCP 服务：enabled 为 true 时在装配阶段连接
+# required 为 true 时连接失败会终止启动；headersEnv 将请求头映射到环境变量
+mcp:
+  servers:
+    filesystem:
+      transport: stdio
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+      env: {}
+      enabled: false
+      required: false
+    remote-docs:
+      transport: http
+      url: https://mcp.example.com/rpc
+      headersEnv:
+        Authorization: MCP_TOKEN
+      enabled: false
+      required: false
+      timeoutMs: 30000

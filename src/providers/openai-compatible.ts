@@ -9,6 +9,16 @@ import type {
   ToolSpec,
   Usage,
 } from '../types.ts';
+import { parseSse } from '../sse.ts';
+import { fetchWithRetry, withIdleTimeout } from './retry.ts';
+
+/** OpenAI 系推理模型不接受 `max_tokens`，需改用 `max_completion_tokens`。 */
+export type MaxTokensField = 'max_tokens' | 'max_completion_tokens';
+
+const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_MAX_RETRIES = 2;
+const DEFAULT_RETRY_BASE_DELAY_MS = 300;
+const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 /** 构造 OpenAI 兼容 Provider 的配置。 */
 export interface OpenAICompatibleProviderOptions {
@@ -18,6 +28,16 @@ export interface OpenAICompatibleProviderOptions {
   model: string;
   /** 可注入自定义 fetch，便于测试；默认使用全局 `fetch`。 */
   fetch?: typeof fetch;
+  /** 等待响应头超时（毫秒），默认 60000；<= 0 禁用。 */
+  timeoutMs?: number;
+  /** 429 / 5xx 与网络错误的最大重试次数，默认 2。 */
+  maxRetries?: number;
+  /** 指数退避的基础间隔（毫秒），默认 300。 */
+  retryBaseDelayMs?: number;
+  /** 流式响应相邻事件的空闲超时（毫秒），默认 60000；<= 0 禁用。 */
+  streamIdleTimeoutMs?: number;
+  /** 手动指定最大 token 字段名；默认按模型名推断。 */
+  maxTokensField?: MaxTokensField;
 }
 
 interface OpenAIToolCall {
@@ -67,27 +87,49 @@ export class OpenAICompatibleProvider implements Provider {
   private readonly apiKey: string;
   private readonly model: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxRetries: number;
+  private readonly retryBaseDelayMs: number;
+  private readonly streamIdleTimeoutMs: number;
+  private readonly maxTokensField: MaxTokensField;
 
   constructor(options: OpenAICompatibleProviderOptions) {
     this.endpoint = `${options.baseUrl.replace(/\/+$/, '')}/chat/completions`;
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.fetchImpl = options.fetch ?? fetch;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
+    this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
+    this.maxTokensField = options.maxTokensField ?? inferMaxTokensField(options.model);
   }
 
   async *stream(request: ChatRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
     signal?.throwIfAborted();
+    const streamAbort = new AbortController();
+    const requestSignal =
+      signal === undefined ? streamAbort.signal : AbortSignal.any([signal, streamAbort.signal]);
 
-    const response = await this.fetchImpl(this.endpoint, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        accept: 'text/event-stream',
-        authorization: `Bearer ${this.apiKey}`,
+    const response = await fetchWithRetry(
+      this.endpoint,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          authorization: `Bearer ${this.apiKey}`,
+        },
+        body: JSON.stringify(buildRequestBody(this.model, request, this.maxTokensField)),
       },
-      body: JSON.stringify(buildRequestBody(this.model, request)),
-      signal,
-    });
+      {
+        fetchImpl: this.fetchImpl,
+        signal: requestSignal,
+        timeoutMs: this.timeoutMs,
+        maxRetries: this.maxRetries,
+        retryBaseDelayMs: this.retryBaseDelayMs,
+      },
+    );
     signal?.throwIfAborted();
 
     if (!response.ok) {
@@ -105,7 +147,10 @@ export class OpenAICompatibleProvider implements Provider {
     let finishReason: string | null = null;
     let usage: Usage | undefined;
 
-    for await (const data of parseSse(response.body)) {
+    for await (const data of withIdleTimeout(parseSse(response.body), {
+      idleTimeoutMs: this.streamIdleTimeoutMs,
+      onTimeout: () => streamAbort.abort(),
+    })) {
       signal?.throwIfAborted();
       if (data === '[DONE]') {
         break;
@@ -153,7 +198,15 @@ export class OpenAICompatibleProvider implements Provider {
   }
 }
 
-function buildRequestBody(model: string, request: ChatRequest): Record<string, unknown> {
+function inferMaxTokensField(model: string): MaxTokensField {
+  return /^(o\d|gpt-5)/i.test(model) ? 'max_completion_tokens' : 'max_tokens';
+}
+
+function buildRequestBody(
+  model: string,
+  request: ChatRequest,
+  maxTokensField: MaxTokensField,
+): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model,
     messages: toOpenAIMessages(request.system, request.messages),
@@ -164,7 +217,7 @@ function buildRequestBody(model: string, request: ChatRequest): Record<string, u
     body.tools = request.tools.map(toOpenAITool);
   }
   if (request.maxTokens !== undefined) {
-    body.max_tokens = request.maxTokens;
+    body[maxTokensField] = request.maxTokens;
   }
   if (request.temperature !== undefined) {
     body.temperature = request.temperature;
@@ -336,59 +389,4 @@ async function readErrorBody(response: Response): Promise<string> {
   } catch {
     return '';
   }
-}
-
-/** 解析 SSE 响应体，按事件产出 `data:` 负载；处理跨分片行、CRLF 与多行 data。 */
-async function* parseSse(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let dataLines: string[] = [];
-
-  function* dispatch(): Generator<string> {
-    if (dataLines.length === 0) {
-      return;
-    }
-    const payload = dataLines.join('\n');
-    dataLines = [];
-    yield payload;
-  }
-
-  for await (const chunk of body) {
-    buffer += decoder.decode(chunk, { stream: true });
-    let newlineIndex = buffer.indexOf('\n');
-    while (newlineIndex !== -1) {
-      let line = buffer.slice(0, newlineIndex);
-      buffer = buffer.slice(newlineIndex + 1);
-      if (line.endsWith('\r')) {
-        line = line.slice(0, -1);
-      }
-
-      if (line === '') {
-        yield* dispatch();
-      } else if (line.startsWith('data:')) {
-        let value = line.slice(5);
-        if (value.startsWith(' ')) {
-          value = value.slice(1);
-        }
-        dataLines.push(value);
-      }
-      newlineIndex = buffer.indexOf('\n');
-    }
-  }
-
-  buffer += decoder.decode();
-  if (buffer !== '') {
-    let line = buffer;
-    if (line.endsWith('\r')) {
-      line = line.slice(0, -1);
-    }
-    if (line.startsWith('data:')) {
-      let value = line.slice(5);
-      if (value.startsWith(' ')) {
-        value = value.slice(1);
-      }
-      dataLines.push(value);
-    }
-  }
-  yield* dispatch();
 }

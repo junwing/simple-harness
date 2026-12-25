@@ -9,7 +9,7 @@
 
 - **定位**：可复用的库，提供 agent loop、工具系统、模型 Provider 抽象、会话管理与事件流。
 - **实现方式**：纯 TypeScript，**不使用任何现成的 agent harness / agent SDK 框架**。
-- **依赖策略**：**零运行时依赖**；运行时只用 Node 内置能力（`fetch`、`node:readline` 等）。
+- **依赖策略**：**零框架依赖**；运行时仅允许通用基础解析依赖 `yaml` 与 Node 内置能力（`fetch`、`node:readline`、`node:util` 等）。
 - **当前进度**：以第 8 节路线图与仓库实际代码为准；不要提前实现后续阶段。
 
 ## 2. 硬约束
@@ -17,7 +17,7 @@
 以下约束不可擅自放宽，确需调整时先征得用户同意并更新本文。
 
 1. **禁止使用现成 harness / agent 框架**：如 LangChain、LangGraph、Vercel AI SDK、OpenAI Agents SDK、Mastra、Claude Agent SDK、AutoGen、CrewAI 等。模型接口直接用 `fetch` 调用。
-2. **零运行时依赖**：`package.json` 的 `dependencies` 必须保持为空。`devDependencies` 仅允许 `typescript` 和 `@types/node`，新增任何依赖前必须先询问用户。
+2. **零框架依赖与最小运行时依赖**：运行时仅允许通用基础解析依赖 `yaml`；禁止引入任何业务相关或 Agent / Harness 框架类依赖，新增其他运行时依赖前必须先询问用户。`devDependencies` 仅允许 `typescript` 和 `@types/node`。
 3. **纯 ESM + 原生 TS 执行**：`"type": "module"`；依赖 Node 原生类型剥离能力运行 `.ts` 源码，因此：
    - 仅使用**可擦除**的 TS 语法：禁止 `enum`、`namespace`、构造函数参数属性、旧式装饰器；
    - 相对导入必须写 `.ts` 扩展名（由 `tsconfig` 在构建时改写为 `.js`）；
@@ -45,24 +45,30 @@
 
 ```
 types / errors
-   ↑        ↑
-tools   providers     session
-   ↑        ↑            ↑
-        agent
+   ↑        ↑          ↑
+ tools    session    config（errors + tools/schema）
+   ↑        ↑          ↑
+ agent   providers/registry   skills / mcp
+      ↑        ↑                   ↑
+   runtime/bootstrap
           ↑
          cli            (examples 仅依赖 src/index.ts)
 ```
 
 - `types.ts`：核心数据类型（消息、内容块、工具、Provider、事件）。
 - `errors.ts`：错误类型。
-- `session.ts`：会话与消息历史（内存实现）。
+- `session/`：`Session` 接口、`InMemorySession`、JSONL `FileSession` 与 `SessionFactory`（按 `storage` 创建或回放会话）。
 - `tools/`：工具注册表与轻量 JSON Schema 校验。
-- `providers/`：Provider 接口与 OpenAI 兼容实现（SSE 流式解析、工具调用聚合）。
+- `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile 与密钥解析；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
+- `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible` 与 `anthropic`）。
+- `skills/`：`SkillRegistry` 扫描 `<skill>/SKILL.md` 与可选 `tools.mjs`，产出提示词片段和 `skill__<name>__<tool>` 工具。
+- `mcp/`：`McpManager`、最小 JSON-RPC 2.0 客户端与 stdio / HTTP 传输，产出 `mcp__<serverId>__<tool>` 工具。
 - `agent.ts`：核心 agent loop。
-- `cli.ts`：交互式 CLI，只依赖 `src/index.ts`。
+- `runtime/bootstrap.ts`：异步 Composition Root，按 `ResolvedConfig` 装配 Provider、Session、Skills / MCP 工具与 Agent，并通过 `runtime.close()` 关闭 MCP 连接。
+- `cli.ts`：交互式 CLI，使用 `node:util.parseArgs` 解析参数，只做参数解析、配置加载、运行时启动/关闭与事件渲染。
 - 核心库不包含任何具体业务工具（文件、命令、网络等）。
 
-目标目录结构（M0–M4 逐步补齐）：
+目标目录结构：
 
 ```
 .
@@ -70,18 +76,45 @@ tools   providers     session
 ├── package.json
 ├── tsconfig.json
 ├── tsconfig.build.json
+├── .harness/
+│   └── config.example.yaml      # 项目级配置示例
+├── docs/
+│   └── config-design.md         # 配置方案设计
 ├── src/
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型
 │   ├── errors.ts                # 错误定义
-│   ├── session.ts               # Session / InMemorySession
+│   ├── sse.ts                   # 共享 SSE 解析（Provider 与 MCP HTTP 复用）
+│   ├── session/
+│   │   ├── types.ts             # Session / SessionFactory
+│   │   ├── memory.ts            # InMemorySession
+│   │   ├── file.ts              # FileSession（JSONL）
+│   │   └── factory.ts           # createSessionFactory
 │   ├── agent.ts                 # createAgent / Agent loop
 │   ├── cli.ts                   # CLI 入口
+│   ├── config/                  # 分层配置加载与解析
+│   ├── skills/
+│   │   ├── types.ts             # Skill 类型
+│   │   ├── registry.ts          # SkillRegistry
+│   │   └── index.ts
+│   ├── mcp/
+│   │   ├── types.ts             # MCP 传输抽象
+│   │   ├── protocol.ts          # JSON-RPC 辅助
+│   │   ├── client.ts            # McpClient
+│   │   ├── stdio.ts             # stdio 传输
+│   │   ├── http.ts              # HTTP 传输
+│   │   ├── manager.ts           # McpManager
+│   │   └── index.ts
+│   ├── runtime/
+│   │   └── bootstrap.ts         # createHarnessFromConfig（异步）
 │   ├── tools/
 │   │   ├── registry.ts          # ToolRegistry
 │   │   └── schema.ts            # JSON Schema 轻量校验
 │   └── providers/
-│       └── openai-compatible.ts # OpenAI 兼容流式 Provider
+│       ├── registry.ts          # ProviderRegistry
+│       ├── retry.ts             # 请求超时与重试退避
+│       ├── openai-compatible.ts # OpenAI 兼容流式 Provider
+│       └── anthropic.ts         # Anthropic Messages 流式 Provider
 ├── test/                        # 与 src 镜像的单元/集成测试
 └── examples/                    # 可运行示例
 ```
@@ -110,12 +143,26 @@ export interface Message {
 
 ```ts
 export type JsonSchema = {
-  type?: 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null';
+  type?: SchemaType | SchemaType[]; // 允许 ['string', 'null'] 这样的联合类型
   description?: string;
   properties?: Record<string, JsonSchema>;
   required?: string[];
   items?: JsonSchema;
   enum?: unknown[];
+  anyOf?: JsonSchema[];
+  const?: unknown;
+  $ref?: string;               // 本地引用，如 #/$defs/Filter
+  $defs?: Record<string, JsonSchema>;
+  definitions?: Record<string, JsonSchema>;
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  not?: JsonSchema;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
 };
 
 export interface ToolSpec {
@@ -141,17 +188,22 @@ export class ToolRegistry {
 }
 ```
 
-- 校验器只实现上述 schema 子集（`type`、`properties`、`required`、`items`、`enum`）；未列出的关键字忽略，不做断言。
+- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`，并支持布尔子 schema（`true` 不约束、`false` 恒拒绝）；`format` 等未列出的注解关键字忽略。无法解析或成环的 `$ref`、元组 `items`、非法 `pattern`、非法 `type` 按校验失败报错，不静默放行。
+- 注册期静态检查（`validateSchema`）：检查元组 `items`、无法解析 / 成环的 `$ref`、非法 `pattern`、非法 `type`（须为已知 `SchemaType` 或其非空数组）、`not` 恒失败形态（`not: {}` / `not: true`），以及 `required`（非空字符串数组）、`enum`（数组）、`properties`（对象）、`additionalProperties`（布尔或对象）、`anyOf` / `oneOf` / `allOf`（数组）等形态；合法布尔子 schema 正常放行。`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID`，Skills / MCP 适配层告警跳过该工具，避免注册成功后每次调用必然失败。
+- 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
-- 工具失败不是致命错误：未知工具、参数校验失败、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
+- 工具失败不是致命错误：未知工具、参数校验失败、`validateValue` 自身异常（schema 形态异常）、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
+- 取消发生在工具执行期间时，为所有未回填的 `tool_use` 补 `isError: true` 的 `tool_result`（content 为 `Tool call cancelled`），保证会话历史始终成对；`buildRequest` 还会为回放/异常中断产生的悬空 `tool_use` 临时补合成结果（不修改会话历史）。
 
 ### 4.3 Provider 抽象
 
 ```ts
 export interface Usage {
-  inputTokens: number;
+  inputTokens: number; // 总输入 token（含缓存读写）
   outputTokens: number;
+  cacheReadInputTokens?: number;
+  cacheCreationInputTokens?: number;
 }
 
 export interface ToolCall {
@@ -182,7 +234,10 @@ export interface Provider {
 
 - Provider 自身持有端点、模型名、密钥等配置；不在 `ChatRequest` 中传模型配置。
 - 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
-- 首个实现：`OpenAICompatibleProvider`，配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
+- 内置实现：`OpenAICompatibleProvider`（Chat Completions）与 `AnthropicProvider`（Messages API），配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试；SSE 解析共享根目录 `sse.ts`。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
+- 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；单次退避封顶 30s，409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）；配置层 `maxRetries` 上限 10、`retryBaseDelayMs` 上限 30000。
+- OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。注意静态前缀低于最小可缓存长度（Sonnet / Opus 1024 token、Haiku 2048 token）时 `cache_control` 为 no-op；验证缓存命中应检查 `usage.cacheReadInputTokens > 0`。
+- `ProviderRegistry` 按模型 `type` 创建实例，并透传模型定义中的 `maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 
 ### 4.4 Session
 
@@ -195,10 +250,19 @@ export interface Session {
 }
 
 export class InMemorySession implements Session {}
+
+export class FileSession implements Session {}
+
+export interface SessionFactory {
+  open(options?: { id?: string }): Session;
+}
 ```
 
 - 保存完整消息历史（含 system 之外的所有 user/assistant 消息）。
 - 不做自动上下文压缩或裁剪；这是明确的非目标，不要顺手实现。
+- `session.storage` 支持 `memory`（默认）与 `file`；`bootstrap` 通过 `createSessionFactory` 按配置选择实现，传入 `sessionId` 可续接已有会话。
+- `FileSession` 文件布局：`<session.dir>/<sessionId>.jsonl`，首行为 `meta` 记录（version、id、createdAt、model、profile、cwd），其后追加 `message` / `clear` 记录；`clear()` 追加标记而不截断文件。
+- 回放容错：末尾无换行但已是完整 JSON 的记录正常回放（追加时自动补换行），仅忽略无法解析的半截 JSON 与未知类型的记录并告警；会话 id 需为安全文件名（禁止路径分隔符）。
 
 ### 4.5 Agent 与事件
 
@@ -249,16 +313,21 @@ Agent loop 约定：
 
 - `HarnessError extends Error`：基类，带 `code`。
 - `ProviderError extends HarnessError`：HTTP / 流解析等 Provider 层错误，附 `status` 等上下文。
+- `ConfigError extends HarnessError`：配置读取、解析、校验与引用解析错误，带稳定错误码与来源定位。
+- Skills / MCP 错误同样使用 `HarnessError` 稳定错误码：`SKILL_NAME_CONFLICT`、`SKILL_TOOL_CONFLICT`、`MCP_SERVER_REQUIRED_FAILED`、`MCP_RPC_ERROR`、`MCP_TIMEOUT`、`MCP_TRANSPORT_CLOSED`、`MCP_TOOL_ERROR` 等。
 
 错误信息应包含足够定位上下文，但绝不泄露密钥或完整凭据。
 
 ### 4.7 CLI
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
+- 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
+- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）与 `agent.system`（含 profile 内覆盖）忽略并告警；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
+- 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
+- 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
-- 配置从环境变量读取：`HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；缺必要配置时给出清晰错误并退出。
-- 支持 `/exit`、`/clear`；其余交互保持最小。
-- CLI 默认不内置任何文件/命令等有副作用的工具。
+- 支持 `/exit`、`/clear`；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
+- CLI 自身不内置任何文件/命令等有副作用的工具；启用的 Skills / MCP 工具由 bootstrap 注册。
 
 ## 5. 开发命令
 
@@ -287,8 +356,10 @@ Agent loop 约定：
 
 ## 7. 扩展点
 
-- **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射，导出具体类；只向 `src/index.ts` 增加导出，不修改 `agent.ts`。
+- **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
 - **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
+- **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；Skill 名收敛为 ASCII，工具命名空间 `skill__<name>__<tool>` 且最终名必须满足 `^[a-zA-Z0-9_-]{1,64}$`，`inputSchema` 需通过注册期形态自检，不合法则告警跳过该工具，由 `SkillRegistry` 加载并注入 system 提示词；未信任的仓库内 Skills 目录整体跳过加载。
+- **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 并发连接（`tools/list` 跟随 `nextCursor` 分页拉取，工具按配置顺序注册，`inputSchema` 形态自检不通过则告警跳过该工具；来自仓库内配置层的 stdio / HTTP 服务均需 `trustProject` 才连接）；`ToolContext.signal` 透传到 `tools/call`（stdio 拒绝 pending 请求、HTTP abort fetch）；stdio 子进程默认只透传基础环境变量，可用 `inheritEnv: true` 继承完整 `process.env`，stdout 非 JSON 日志行只告警忽略；HTTP 传输兼容 JSON 与 SSE 响应并在关闭时发送 DELETE 终止会话；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。已知边界：当前为纯 request/response，协议版本固定 `2024-11-05`，尚未实现 `Last-Event-ID`、GET 订阅与协议版本协商。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
 
 ## 8. 路线图与验收标准
@@ -296,11 +367,14 @@ Agent loop 约定：
 | 阶段 | 内容 | 验收 |
 | --- | --- | --- |
 | M0 工程基线 | `package.json`、`tsconfig.json`、`tsconfig.build.json`、`.gitignore`、一个冒烟测试 | `pnpm typecheck` 与 `pnpm test` 通过 |
-| M1 核心与工具系统 | `types.ts`、`errors.ts`、`session.ts`、`tools/registry.ts`、`tools/schema.ts` 及测试 | 校验器、注册表、会话行为均有单测 |
+| M1 核心与工具系统 | `types.ts`、`errors.ts`、`session/`、`tools/registry.ts`、`tools/schema.ts` 及测试 | 校验器、注册表、会话行为均有单测 |
 | M2 Provider | Provider 接口（`types.ts`）与 `OpenAICompatibleProvider`：SSE 流解析、工具调用分片聚合、错误映射 | 注入 fake `fetch` 的测试覆盖文本流、工具调用、非 2xx、中断 |
 | M3 Agent loop | `agent.ts`、`createAgent`、事件流、`maxSteps`、工具错误回填、取消 | 注入 fake `Provider` 的测试覆盖：纯文本、单/多工具调用、工具报错、`maxSteps`、会话多轮保持、abort |
 | M4 CLI | 交互式 REPL、环境变量配置、流式渲染、`/exit` `/clear` | 类型检查与单测通过；人工验证可对接 OpenAI 兼容端点 |
 | M5 示例 | `examples/` 下的自定义工具示例 | 示例可直接用 `node` 运行（不访问真实网络的示例可自动测试） |
+| M6 配置与装配 | 分层 YAML 配置、profile、`ProviderRegistry`、bootstrap、CLI 选项与信任闸门 | 配置合并/校验/信任路径与装配流程均有单测 |
+| M7 会话持久化 | `FileSession`、`SessionFactory`、`--session` 续接 | 文件会话回放与 CLI 续接场景有测试覆盖 |
+| M8 扩展能力 | Skills（提示词 + 本地工具）、MCP（stdio / HTTP 客户端）、Anthropic Provider | Skills / MCP / Anthropic 的加载、工具调用、错误与取消行为有离线测试 |
 
 每个阶段结束都应该是一个可运行、可测试的完整状态，不要跨阶段留半成品。
 
@@ -310,10 +384,9 @@ Agent loop 约定：
 
 - Web / 桌面 UI
 - 多 Agent 编排、subagent、任务分解
-- MCP 协议
-- 会话持久化（数据库/文件）
+- 数据库形式的会话存储（当前仅支持 JSONL 文件会话）
 - 权限审批系统
 - 上下文压缩、摘要、历史裁剪
 - 工具并行执行
 - 内置文件 / Shell / 网络等具体工具
-- 多模态输入、多运行模式、插件系统
+- 多模态输入、多运行模式

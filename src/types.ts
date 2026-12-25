@@ -16,14 +16,33 @@ export interface Message {
 /** 校验器支持的 JSON Schema 类型。 */
 export type SchemaType = 'object' | 'string' | 'number' | 'integer' | 'boolean' | 'array' | 'null';
 
-/** 工具参数使用的 JSON Schema 子集。 */
+/** 工具参数使用的 JSON Schema 子集；子 schema 允许布尔值（true 不约束、false 恒拒绝）。 */
 export type JsonSchema = {
-  type?: SchemaType;
+  /** 单个类型或类型数组（如 `['string', 'null']`）。 */
+  type?: SchemaType | SchemaType[];
   description?: string;
-  properties?: Record<string, JsonSchema>;
+  properties?: Record<string, JsonSchema | boolean>;
   required?: string[];
-  items?: JsonSchema;
+  items?: JsonSchema | boolean;
   enum?: unknown[];
+  /** 值匹配任一子 schema 即可。 */
+  anyOf?: (JsonSchema | boolean)[];
+  /** 值必须与给定字面量深度相等。 */
+  const?: unknown;
+  /** 本地引用（如 `#/$defs/Filter`），从根 schema 的 $defs / definitions 解析。 */
+  $ref?: string;
+  $defs?: Record<string, JsonSchema | boolean>;
+  definitions?: Record<string, JsonSchema | boolean>;
+  /** 额外属性策略：false 拒绝未声明属性，或按给定 schema 校验。 */
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: (JsonSchema | boolean)[];
+  oneOf?: (JsonSchema | boolean)[];
+  not?: JsonSchema | boolean;
+  minimum?: number;
+  maximum?: number;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
 };
 
 /** 提供给模型和注册表的工具描述。 */
@@ -60,8 +79,13 @@ export interface ToolResult {
 }
 
 export interface Usage {
+  /** 总输入 token（含缓存读取与缓存写入）。 */
   inputTokens: number;
   outputTokens: number;
+  /** 命中提示缓存的输入 token（Anthropic cache_read_input_tokens 等）。 */
+  cacheReadInputTokens?: number;
+  /** 写入提示缓存的输入 token（Anthropic cache_creation_input_tokens 等）。 */
+  cacheCreationInputTokens?: number;
 }
 
 /** 传给 Provider 的一次模型请求。 */

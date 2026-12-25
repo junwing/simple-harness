@@ -6,19 +6,199 @@ export interface ValidationResult {
 }
 
 /**
- * 按 JSON Schema 子集（type、properties、required、items、enum）校验值。
- * 未列出的关键字会被忽略；错误路径以 `$` 表示根值。
+ * 按 JSON Schema 子集校验值：type、properties、required、items、enum、anyOf、oneOf、allOf、not、const、
+ * $ref（本地 $defs / definitions 指针）、additionalProperties，以及常用数值 / 字符串约束。
+ * 错误路径以 `$` 表示根值；未列出的关键字（如 format）按规范作为注解忽略。
+ * 无法解析 / 成环的 `$ref`、元组 `items` 与非法 `pattern` 按校验失败处理，不静默放行。
  */
 export function validateValue(schema: JsonSchema, value: unknown): ValidationResult {
   const errors: string[] = [];
-  validateNode(schema, value, '$', errors);
+  validateNode(schema, value, '$', errors, schema, new Set());
   return { valid: errors.length === 0, errors };
 }
 
-function validateNode(schema: JsonSchema, value: unknown, path: string, errors: string[]): void {
-  if (schema.type !== undefined && !matchesType(value, schema.type)) {
-    errors.push(`${path}: expected ${schema.type}, got ${describeType(value)}`);
+/**
+ * 注册期静态检查 schema 形态：提前暴露会让任何入参都校验失败的缺陷
+ * （元组 items、无法解析或成环的 $ref、非法 pattern 等），避免工具注册成功后每次调用必然失败。
+ */
+export function validateSchema(schema: JsonSchema): string[] {
+  const errors: string[] = [];
+  checkSchemaNode(schema, schema, '$', errors, new Set());
+  return errors;
+}
+
+function checkSchemaNode(
+  rawSchema: unknown,
+  root: JsonSchema,
+  path: string,
+  errors: string[],
+  visited: Set<object>,
+): void {
+  // JSON Schema 允许布尔子 schema：true 不约束、false 恒拒绝，均属合法写法。
+  if (typeof rawSchema === 'boolean') {
     return;
+  }
+  if (!isRecord(rawSchema)) {
+    errors.push(`${path}: invalid schema`);
+    return;
+  }
+  if (visited.has(rawSchema)) {
+    return;
+  }
+  visited.add(rawSchema);
+
+  const resolved = resolveSchemaRef(rawSchema as JsonSchema, root, new Set());
+  if ('error' in resolved) {
+    errors.push(`${path}: ${resolved.error}`);
+    return;
+  }
+  const schema = resolved.schema;
+  if (typeof schema === 'boolean') {
+    return;
+  }
+  if (schema !== rawSchema) {
+    if (visited.has(schema)) {
+      return;
+    }
+    visited.add(schema);
+  }
+
+  if (schema.type !== undefined && !isValidTypeSpec(schema.type)) {
+    errors.push(`${path}.type: invalid schema type ${JSON.stringify(schema.type)}`);
+  }
+
+  if (Array.isArray(schema.items)) {
+    errors.push(`${path}: tuple items schema is not supported`);
+  } else if (schema.items !== undefined) {
+    checkSchemaNode(schema.items, root, `${path}.items`, errors, visited);
+  }
+
+  if (schema.pattern !== undefined && matchesPattern('', schema.pattern) === undefined) {
+    errors.push(`${path}: invalid schema pattern ${JSON.stringify(schema.pattern)}`);
+  }
+
+  if (schema.required !== undefined) {
+    const required: unknown = schema.required;
+    if (
+      !Array.isArray(required) ||
+      required.some((key) => typeof key !== 'string' || key === '')
+    ) {
+      errors.push(`${path}.required: must be an array of non-empty strings`);
+    }
+  }
+
+  if (schema.enum !== undefined && !Array.isArray(schema.enum)) {
+    errors.push(`${path}.enum: must be an array`);
+  }
+
+  if (schema.properties !== undefined) {
+    if (!isRecord(schema.properties)) {
+      errors.push(`${path}.properties: must be an object`);
+    } else {
+      for (const [key, childSchema] of Object.entries(schema.properties)) {
+        checkSchemaNode(childSchema, root, `${path}.properties.${key}`, errors, visited);
+      }
+    }
+  }
+
+  if (schema.additionalProperties !== undefined) {
+    const additional: unknown = schema.additionalProperties;
+    if (typeof additional !== 'boolean' && !isRecord(additional)) {
+      errors.push(`${path}.additionalProperties: must be a boolean or object`);
+    } else if (isRecord(additional)) {
+      checkSchemaNode(additional, root, `${path}.additionalProperties`, errors, visited);
+    }
+  }
+
+  for (const keyword of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = schema[keyword];
+    if (branches === undefined) {
+      continue;
+    }
+    if (!Array.isArray(branches)) {
+      errors.push(`${path}.${keyword}: must be an array`);
+      continue;
+    }
+    for (const [index, branch] of branches.entries()) {
+      checkSchemaNode(branch, root, `${path}.${keyword}[${index}]`, errors, visited);
+    }
+  }
+  if (schema.not !== undefined) {
+    const notSchema: unknown = schema.not;
+    if (notSchema === true || (isRecord(notSchema) && isUnconstrainedSchema(notSchema))) {
+      errors.push(`${path}.not: schema matches every value, so not always fails`);
+    } else {
+      checkSchemaNode(notSchema, root, `${path}.not`, errors, visited);
+    }
+  }
+}
+
+function validateNode(
+  rawSchema: JsonSchema | boolean,
+  value: unknown,
+  path: string,
+  errors: string[],
+  root: JsonSchema,
+  activeRefs: Set<string>,
+): void {
+  if (rawSchema === true) {
+    return;
+  }
+  if (rawSchema === false) {
+    errors.push(`${path}: schema is false`);
+    return;
+  }
+  if (!isRecord(rawSchema)) {
+    errors.push(`${path}: invalid schema`);
+    return;
+  }
+  const resolved = resolveSchemaRef(rawSchema, root, activeRefs);
+  if ('error' in resolved) {
+    errors.push(`${path}: ${resolved.error}`);
+    return;
+  }
+  const schema = resolved.schema;
+  if (typeof schema === 'boolean') {
+    if (!schema) {
+      errors.push(`${path}: schema is false`);
+    }
+    return;
+  }
+
+  if (schema.type !== undefined) {
+    if (!isValidTypeSpec(schema.type)) {
+      errors.push(`${path}: invalid schema type ${JSON.stringify(schema.type)}`);
+      return;
+    }
+    if (!matchesSchemaType(value, schema.type)) {
+      errors.push(`${path}: expected ${formatTypes(schema.type)}, got ${describeType(value)}`);
+      return;
+    }
+  }
+
+  if (schema.const !== undefined && !deepEqual(schema.const, value)) {
+    errors.push(`${path}: value does not match const`);
+  }
+
+  const matchesSubSchema = (subSchema: JsonSchema | boolean): boolean => {
+    const subErrors: string[] = [];
+    validateNode(subSchema, value, path, subErrors, root, new Set());
+    return subErrors.length === 0;
+  };
+
+  if (schema.anyOf !== undefined && !schema.anyOf.some(matchesSubSchema)) {
+    errors.push(`${path}: value does not match any schema in anyOf`);
+  }
+  if (schema.oneOf !== undefined && schema.oneOf.filter(matchesSubSchema).length !== 1) {
+    errors.push(`${path}: value must match exactly one schema in oneOf`);
+  }
+  if (schema.allOf !== undefined) {
+    for (const subSchema of schema.allOf) {
+      validateNode(subSchema, value, path, errors, root, new Set());
+    }
+  }
+  if (schema.not !== undefined && matchesSubSchema(schema.not)) {
+    errors.push(`${path}: value must not match schema in not`);
   }
 
   const allowed = schema.enum;
@@ -40,18 +220,178 @@ function validateNode(schema: JsonSchema, value: unknown, path: string, errors: 
     if (properties !== undefined) {
       for (const [key, childSchema] of Object.entries(properties)) {
         if (Object.hasOwn(value, key)) {
-          validateNode(childSchema, value[key], `${path}.${key}`, errors);
+          validateNode(childSchema, value[key], `${path}.${key}`, errors, root, new Set());
+        }
+      }
+    }
+
+    const additional = schema.additionalProperties;
+    if (additional !== undefined) {
+      for (const [key, child] of Object.entries(value)) {
+        if (properties !== undefined && Object.hasOwn(properties, key)) {
+          continue;
+        }
+        if (additional === false) {
+          errors.push(`${path}.${key}: additional property is not allowed`);
+        } else if (isRecord(additional)) {
+          validateNode(additional as JsonSchema, child, `${path}.${key}`, errors, root, new Set());
         }
       }
     }
   }
 
-  const items = schema.items;
-  if (Array.isArray(value) && items !== undefined) {
+  const items: unknown = schema.items;
+  if (Array.isArray(items)) {
+    errors.push(`${path}: tuple items schema is not supported`);
+  } else if (Array.isArray(value) && items !== undefined) {
     for (const [index, item] of value.entries()) {
-      validateNode(items, item, `${path}[${index}]`, errors);
+      validateNode(items as JsonSchema | boolean, item, `${path}[${index}]`, errors, root, new Set());
     }
   }
+
+  if (typeof value === 'number') {
+    if (schema.minimum !== undefined && value < schema.minimum) {
+      errors.push(`${path}: number is less than minimum ${schema.minimum}`);
+    }
+    if (schema.maximum !== undefined && value > schema.maximum) {
+      errors.push(`${path}: number is greater than maximum ${schema.maximum}`);
+    }
+  }
+
+  if (typeof value === 'string') {
+    const length = [...value].length;
+    if (schema.minLength !== undefined && length < schema.minLength) {
+      errors.push(`${path}: string is shorter than minLength ${schema.minLength}`);
+    }
+    if (schema.maxLength !== undefined && length > schema.maxLength) {
+      errors.push(`${path}: string is longer than maxLength ${schema.maxLength}`);
+    }
+    if (schema.pattern !== undefined) {
+      const matched = matchesPattern(value, schema.pattern);
+      if (matched === undefined) {
+        errors.push(`${path}: invalid schema pattern ${JSON.stringify(schema.pattern)}`);
+      } else if (!matched) {
+        errors.push(`${path}: string does not match pattern`);
+      }
+    }
+  }
+}
+
+type SchemaRefResolution = { schema: JsonSchema | boolean } | { error: string };
+
+/**
+ * 解析本地 `$ref`（`#/$defs/...` 或 `#/definitions/...`）。
+ * 无法解析或同一节点上的引用链成环时返回错误；跨节点递归 schema 仍可正常校验。
+ */
+function resolveSchemaRef(
+  schema: JsonSchema,
+  root: JsonSchema,
+  activeRefs: Set<string>,
+): SchemaRefResolution {
+  let current: JsonSchema | boolean = schema;
+  while (typeof current !== 'boolean' && current.$ref !== undefined) {
+    const ref = current.$ref;
+    if (typeof ref !== 'string') {
+      return { error: 'schema $ref must be a string' };
+    }
+    if (activeRefs.has(ref)) {
+      return { error: `circular $ref "${ref}"` };
+    }
+    const target = resolveLocalRef(root, ref);
+    if (target === undefined) {
+      return { error: `unresolvable $ref "${ref}"` };
+    }
+    activeRefs.add(ref);
+    current = target;
+  }
+  return { schema: current };
+}
+
+function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | boolean | undefined {
+  if (ref === '#') {
+    return root;
+  }
+  if (!ref.startsWith('#/')) {
+    return undefined;
+  }
+  let current: unknown = root;
+  for (const rawSegment of ref.slice(2).split('/')) {
+    const segment = rawSegment.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (!isRecord(current) || !Object.hasOwn(current, segment)) {
+      return undefined;
+    }
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return isRecord(current) || typeof current === 'boolean'
+    ? (current as JsonSchema | boolean)
+    : undefined;
+}
+
+function matchesPattern(value: string, pattern: unknown): boolean | undefined {
+  if (typeof pattern !== 'string') {
+    return undefined;
+  }
+  try {
+    return new RegExp(pattern).test(value);
+  } catch {
+    return undefined;
+  }
+}
+
+const SCHEMA_TYPES = new Set<string>([
+  'object',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'array',
+  'null',
+]);
+
+const SCHEMA_KEYWORDS = new Set<string>([
+  'type',
+  'properties',
+  'required',
+  'items',
+  'enum',
+  'anyOf',
+  'oneOf',
+  'allOf',
+  'not',
+  'const',
+  '$ref',
+  'additionalProperties',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+  'pattern',
+]);
+
+function isValidTypeSpec(type: unknown): boolean {
+  if (typeof type === 'string') {
+    return SCHEMA_TYPES.has(type);
+  }
+  if (Array.isArray(type)) {
+    return type.length > 0 && type.every((item) => typeof item === 'string' && SCHEMA_TYPES.has(item));
+  }
+  return false;
+}
+
+/** 不含任何约束关键字（仅注解 / $defs 等）的 schema 会匹配任意值。 */
+function isUnconstrainedSchema(schema: Record<string, unknown>): boolean {
+  return !Object.keys(schema).some((key) => SCHEMA_KEYWORDS.has(key));
+}
+
+function matchesSchemaType(value: unknown, type: SchemaType | SchemaType[]): boolean {
+  if (Array.isArray(type)) {
+    return type.some((candidate) => matchesType(value, candidate));
+  }
+  return matchesType(value, type);
+}
+
+function formatTypes(type: SchemaType | SchemaType[]): string {
+  return Array.isArray(type) ? type.join('|') : type;
 }
 
 function matchesType(value: unknown, type: SchemaType): boolean {

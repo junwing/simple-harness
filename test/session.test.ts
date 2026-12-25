@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { InMemorySession } from '../src/session.ts';
+import { InMemorySession } from '../src/session/index.ts';
 
 test('InMemorySession 默认生成 id 并可追加消息', () => {
   const session = new InMemorySession();

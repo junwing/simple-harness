@@ -1,11 +1,20 @@
 import { strict as assert } from 'node:assert';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import type { Agent } from '../src/agent.ts';
-import { loadConfig, runRepl, streamTurn } from '../src/cli.ts';
+import { loadConfig, parseCliArgs, runRepl, streamTurn } from '../src/cli.ts';
 import type { CliWriters } from '../src/cli.ts';
 import { HarnessError } from '../src/errors.ts';
-import { InMemorySession } from '../src/session.ts';
+import { InMemorySession } from '../src/session/index.ts';
 import type { AgentEvent } from '../src/types.ts';
+
+const workspace = fileURLToPath(new URL('..', import.meta.url));
+const cliPath = fileURLToPath(new URL('../src/cli.ts', import.meta.url));
 
 function createWriters(): { writers: CliWriters; out: string[]; err: string[] } {
   const out: string[] = [];
@@ -163,4 +172,226 @@ test('runRepl 在单轮失败后继续读取下一条输入', async () => {
   assert.deepEqual(calls, ['boom', 'next']);
   assert.match(err.join(''), /\[error\] 失败一次/);
   assert.equal(out.join(''), 'ok:next\n');
+});
+
+test('parseCliArgs 解析 --config / --profile / --model / --session 与 help', () => {
+  assert.deepEqual(parseCliArgs([]), { help: false });
+  assert.deepEqual(parseCliArgs(['--config', 'a.yaml', '--profile', 'code', '--model', 'm2', '--session', 's1']), {
+    help: false,
+    config: 'a.yaml',
+    profile: 'code',
+    model: 'm2',
+    session: 's1',
+  });
+  assert.deepEqual(parseCliArgs(['--profile=code']), { help: false, profile: 'code' });
+  assert.deepEqual(parseCliArgs(['-h']), { help: true });
+  assert.deepEqual(parseCliArgs(['--help']), { help: true });
+  assert.deepEqual(parseCliArgs(['--trust-project']), { help: false, trustProject: true });
+});
+
+test('parseCliArgs 拒绝未知参数、位置参数与空值', () => {
+  for (const argv of [['--unknown'], ['prompt'], ['--profile', '  '], ['--model='], ['--session', ' ']]) {
+    assert.throws(
+      () => parseCliArgs(argv),
+      (error: unknown) => error instanceof HarnessError && error.code === 'CLI_ARGS_INVALID',
+    );
+  }
+});
+
+function cleanEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('HARNESS_')) {
+      delete env[key];
+    }
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) {
+      delete env[key];
+    } else {
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
+function runCli(
+  args: string[],
+  options: { input?: string; env?: NodeJS.ProcessEnv; cwd?: string } = {},
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [cliPath, ...args], {
+      cwd: options.cwd ?? workspace,
+      env: cleanEnv(options.env),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += String(chunk);
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += String(chunk);
+    });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+    child.stdin.end(options.input ?? '');
+  });
+}
+
+function createCliWorkspace(t: TestContext): { project: string; home: string } {
+  const root = mkdtempSync(path.join(tmpdir(), 'harness-cli-test-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  const home = path.join(root, 'home');
+  mkdirSync(path.join(project, '.git'), { recursive: true });
+  mkdirSync(path.join(home, '.harness'), { recursive: true });
+  return { project, home };
+}
+
+test('CLI --help 输出用法并以 0 退出', async () => {
+  const result = await runCli(['--help']);
+
+  assert.equal(result.code, 0);
+  assert.match(result.stdout, /用法：harness/);
+  assert.match(result.stdout, /--profile/);
+  assert.equal(result.stderr, '');
+});
+
+test('CLI 参数错误时输出用法并以退出码 1 结束', async () => {
+  const result = await runCli(['--nope']);
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /命令行参数解析失败/);
+  assert.match(result.stderr, /用法：harness/);
+});
+
+test('CLI 通过 --config 与 --profile 加载配置并进入 REPL', async (t) => {
+  const ws = createCliWorkspace(t);
+  const configPath = path.join(ws.project, '.harness', 'config.yaml');
+  mkdirSync(path.dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    `defaultProfile: main
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: cheap-model
+    apiKeyEnv: TEST_API_KEY
+profiles:
+  main:
+    model: m1
+`,
+    'utf8',
+  );
+
+  const result = await runCli(['--config', configPath, '--profile', 'main'], {
+    cwd: ws.project,
+    input: '/exit\n',
+    env: { TEST_API_KEY: 'secret' },
+  });
+
+  assert.equal(result.code, 0);
+  assert.match(result.stderr, /模型：cheap-model，profile：main/);
+  assert.equal(result.stdout, '');
+});
+
+test('CLI 无配置文件时沿用 HARNESS_* 环境变量运行', async (t) => {
+  const ws = createCliWorkspace(t);
+  const result = await runCli([], {
+    cwd: ws.project,
+    input: '/exit\n',
+    env: {
+      HOME: ws.home,
+      HARNESS_BASE_URL: 'https://env.example.test/v1',
+      HARNESS_API_KEY: 'env-key',
+      HARNESS_MODEL: 'env-model',
+    },
+  });
+
+  assert.equal(result.code, 0);
+  assert.match(result.stderr, /模型：env-model/);
+});
+
+test('CLI --session 续接指定文件会话并回显会话 id', async (t) => {
+  const ws = createCliWorkspace(t);
+  const configPath = path.join(ws.project, '.harness', 'config.local.yaml');
+  mkdirSync(path.dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    `models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: resume-model
+    apiKeyEnv: TEST_API_KEY
+model: m1
+session:
+  storage: file
+  dir: .harness/sessions
+`,
+    'utf8',
+  );
+
+  const result = await runCli(['--config', configPath, '--session', 'resume-me'], {
+    cwd: ws.project,
+    input: '/exit\n',
+    env: { HOME: ws.home, TEST_API_KEY: 'test-key' },
+  });
+
+  assert.equal(result.code, 0);
+  assert.match(result.stderr, /会话：resume-me/);
+  assert.equal(existsSync(path.join(ws.project, '.harness', 'sessions', 'resume-me.jsonl')), true);
+});
+
+test('CLI --session 在 memory 存储下报错而非静默新建', async (t) => {
+  const ws = createCliWorkspace(t);
+  const configPath = path.join(ws.project, '.harness', 'config.yaml');
+  mkdirSync(path.dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    `model: m1
+models:
+  m1:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: memory-model
+    apiKeyEnv: TEST_API_KEY
+session:
+  storage: memory
+`,
+    'utf8',
+  );
+
+  const result = await runCli(['--config', configPath, '--session', 'memory-session'], {
+    cwd: ws.project,
+    input: '/exit\n',
+    env: { TEST_API_KEY: 'test-key' },
+  });
+
+  assert.equal(result.code, 1);
+  assert.match(result.stderr, /--session/);
+  assert.match(result.stderr, /session\.storage/);
+});
+
+test('streamTurn 将 AbortSignal 传给 agent 并把取消渲染为错误信息', async () => {
+  let receivedSignal: AbortSignal | undefined;
+  const agent: Agent = {
+    session: new InMemorySession('test'),
+    async *run(_input, options) {
+      receivedSignal = options?.signal;
+      yield { type: 'run_start', runId: 'r1' };
+      yield { type: 'text_delta', text: '部分' };
+      throw new DOMException('The operation was aborted', 'AbortError');
+    },
+  };
+  const { writers, out, err } = createWriters();
+  const controller = new AbortController();
+
+  await streamTurn(agent, 'hi', writers, controller.signal);
+
+  assert.equal(receivedSignal, controller.signal);
+  assert.equal(out.join(''), '部分\n');
+  assert.match(err.join(''), /\[error\] 操作已取消/);
 });

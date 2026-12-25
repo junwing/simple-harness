@@ -18,15 +18,64 @@ export type {
 export { HarnessError, ProviderError } from './errors.ts';
 export type { HarnessErrorOptions, ProviderErrorOptions } from './errors.ts';
 
-export { InMemorySession } from './session.ts';
-export type { Session } from './session.ts';
+export { ConfigError, loadHarnessConfig, redactConfig } from './config/index.ts';
+export type {
+  ConfigErrorCode,
+  ConfigErrorOptions,
+  ConfigLayerName,
+  ConfigSourceInfo,
+  ConfigWarning,
+  LoadHarnessConfigOptions,
+  ResolvedAgentConfig,
+  ResolvedConfig,
+  ResolvedMcpConfig,
+  ResolvedMcpServerConfig,
+  ResolvedModelConfig,
+  ResolvedSessionConfig,
+  ResolvedSkillsConfig,
+} from './config/index.ts';
+
+export { FileSession, InMemorySession, createSessionFactory } from './session/index.ts';
+export type {
+  FileSessionOptions,
+  Session,
+  SessionFactory,
+  SessionFactoryOptions,
+  SessionMeta,
+  SessionMetaContext,
+  SessionOpenOptions,
+} from './session/index.ts';
 
 export { ToolRegistry } from './tools/registry.ts';
-export { validateValue } from './tools/schema.ts';
+export { validateSchema, validateValue } from './tools/schema.ts';
 export type { ValidationResult } from './tools/schema.ts';
 
 export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
 export type { OpenAICompatibleProviderOptions } from './providers/openai-compatible.ts';
+export { AnthropicProvider } from './providers/anthropic.ts';
+export type { AnthropicProviderOptions } from './providers/anthropic.ts';
+export { ProviderRegistry, createDefaultProviderRegistry } from './providers/registry.ts';
+export type { ProviderFactory, ProviderFactoryDeps } from './providers/registry.ts';
+
+export { HttpTransport, McpClient, McpManager, StdioTransport } from './mcp/index.ts';
+export type {
+  HttpTransportOptions,
+  McpManagerOptions,
+  McpToolCallResult,
+  McpToolSpec,
+  McpTransport,
+  StdioTransportOptions,
+} from './mcp/index.ts';
+
+export { SkillRegistry } from './skills/index.ts';
+export type {
+  SkillContributions,
+  SkillDefinition,
+  SkillRegistryOptions,
+} from './skills/index.ts';
 
 export { createAgent } from './agent.ts';
 export type { Agent, AgentOptions } from './agent.ts';
+
+export { createHarnessFromConfig } from './runtime/bootstrap.ts';
+export type { CreateHarnessDeps, HarnessRuntime } from './runtime/bootstrap.ts';
