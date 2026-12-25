@@ -80,7 +80,7 @@ pnpm start
 
 其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）、`HARNESS_TRUST_PROJECT=true`（等价 `--trust-project`）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
 
-项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未选中的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
+项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未信任层塞入的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动（残缺模型不参与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；与已有 MCP 服务冲突的未信任条目整条忽略，保留用户服务）；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
 
 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000，模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被钳成 1 ms）。可信层超限时截断并告警；未信任项目 / 本地层超限时忽略并告警，均不阻断启动。
 
@@ -302,8 +302,8 @@ node examples/custom-tool.ts
 | `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible` 与 `anthropic`），可注册新类型 |
 | `SkillRegistry` | 扫描 Skills 目录，产出提示词片段与 `skill__<name>__<tool>` 工具 |
 | `McpManager` / `McpClient` / `StdioTransport` / `HttpTransport` | 连接 MCP 服务、注册 `mcp__<serverId>__<tool>` 工具并在退出时关闭连接 |
-| `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]`；无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` 按校验失败处理 |
-| `validateSchema` | 注册期 schema 形态静态检查（元组 `items`、`$ref`、`pattern`、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等），`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID` |
+| `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]`；无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` / `type` 按校验失败处理；支持布尔子 schema（`true` 不约束、`false` 恒拒绝） |
+| `validateSchema` | 注册期 schema 形态静态检查（元组 `items`、`$ref`、`pattern`、非法 `type`、`not` 恒失败、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等，合法布尔子 schema 放行），`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID` |
 | `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
 | `redactConfig` | 生成脱敏后的配置副本，用于日志与错误展示 |
 

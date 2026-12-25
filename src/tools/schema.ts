@@ -34,6 +34,10 @@ function checkSchemaNode(
   errors: string[],
   visited: Set<object>,
 ): void {
+  // JSON Schema 允许布尔子 schema：true 不约束、false 恒拒绝，均属合法写法。
+  if (typeof rawSchema === 'boolean') {
+    return;
+  }
   if (!isRecord(rawSchema)) {
     errors.push(`${path}: invalid schema`);
     return;
@@ -49,11 +53,18 @@ function checkSchemaNode(
     return;
   }
   const schema = resolved.schema;
+  if (typeof schema === 'boolean') {
+    return;
+  }
   if (schema !== rawSchema) {
     if (visited.has(schema)) {
       return;
     }
     visited.add(schema);
+  }
+
+  if (schema.type !== undefined && !isValidTypeSpec(schema.type)) {
+    errors.push(`${path}.type: invalid schema type ${JSON.stringify(schema.type)}`);
   }
 
   if (Array.isArray(schema.items)) {
@@ -113,18 +124,30 @@ function checkSchemaNode(
     }
   }
   if (schema.not !== undefined) {
-    checkSchemaNode(schema.not, root, `${path}.not`, errors, visited);
+    const notSchema: unknown = schema.not;
+    if (notSchema === true || (isRecord(notSchema) && isUnconstrainedSchema(notSchema))) {
+      errors.push(`${path}.not: schema matches every value, so not always fails`);
+    } else {
+      checkSchemaNode(notSchema, root, `${path}.not`, errors, visited);
+    }
   }
 }
 
 function validateNode(
-  rawSchema: JsonSchema,
+  rawSchema: JsonSchema | boolean,
   value: unknown,
   path: string,
   errors: string[],
   root: JsonSchema,
   activeRefs: Set<string>,
 ): void {
+  if (rawSchema === true) {
+    return;
+  }
+  if (rawSchema === false) {
+    errors.push(`${path}: schema is false`);
+    return;
+  }
   if (!isRecord(rawSchema)) {
     errors.push(`${path}: invalid schema`);
     return;
@@ -135,17 +158,29 @@ function validateNode(
     return;
   }
   const schema = resolved.schema;
-
-  if (schema.type !== undefined && !matchesSchemaType(value, schema.type)) {
-    errors.push(`${path}: expected ${formatTypes(schema.type)}, got ${describeType(value)}`);
+  if (typeof schema === 'boolean') {
+    if (!schema) {
+      errors.push(`${path}: schema is false`);
+    }
     return;
+  }
+
+  if (schema.type !== undefined) {
+    if (!isValidTypeSpec(schema.type)) {
+      errors.push(`${path}: invalid schema type ${JSON.stringify(schema.type)}`);
+      return;
+    }
+    if (!matchesSchemaType(value, schema.type)) {
+      errors.push(`${path}: expected ${formatTypes(schema.type)}, got ${describeType(value)}`);
+      return;
+    }
   }
 
   if (schema.const !== undefined && !deepEqual(schema.const, value)) {
     errors.push(`${path}: value does not match const`);
   }
 
-  const matchesSubSchema = (subSchema: JsonSchema): boolean => {
+  const matchesSubSchema = (subSchema: JsonSchema | boolean): boolean => {
     const subErrors: string[] = [];
     validateNode(subSchema, value, path, subErrors, root, new Set());
     return subErrors.length === 0;
@@ -210,7 +245,7 @@ function validateNode(
     errors.push(`${path}: tuple items schema is not supported`);
   } else if (Array.isArray(value) && items !== undefined) {
     for (const [index, item] of value.entries()) {
-      validateNode(items as JsonSchema, item, `${path}[${index}]`, errors, root, new Set());
+      validateNode(items as JsonSchema | boolean, item, `${path}[${index}]`, errors, root, new Set());
     }
   }
 
@@ -242,7 +277,7 @@ function validateNode(
   }
 }
 
-type SchemaRefResolution = { schema: JsonSchema } | { error: string };
+type SchemaRefResolution = { schema: JsonSchema | boolean } | { error: string };
 
 /**
  * 解析本地 `$ref`（`#/$defs/...` 或 `#/definitions/...`）。
@@ -253,8 +288,8 @@ function resolveSchemaRef(
   root: JsonSchema,
   activeRefs: Set<string>,
 ): SchemaRefResolution {
-  let current = schema;
-  while (current.$ref !== undefined) {
+  let current: JsonSchema | boolean = schema;
+  while (typeof current !== 'boolean' && current.$ref !== undefined) {
     const ref = current.$ref;
     if (typeof ref !== 'string') {
       return { error: 'schema $ref must be a string' };
@@ -272,7 +307,7 @@ function resolveSchemaRef(
   return { schema: current };
 }
 
-function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | undefined {
+function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | boolean | undefined {
   if (ref === '#') {
     return root;
   }
@@ -287,7 +322,9 @@ function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | undefined 
     }
     current = (current as Record<string, unknown>)[segment];
   }
-  return isRecord(current) ? (current as JsonSchema) : undefined;
+  return isRecord(current) || typeof current === 'boolean'
+    ? (current as JsonSchema | boolean)
+    : undefined;
 }
 
 function matchesPattern(value: string, pattern: unknown): boolean | undefined {
@@ -299,6 +336,51 @@ function matchesPattern(value: string, pattern: unknown): boolean | undefined {
   } catch {
     return undefined;
   }
+}
+
+const SCHEMA_TYPES = new Set<string>([
+  'object',
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'array',
+  'null',
+]);
+
+const SCHEMA_KEYWORDS = new Set<string>([
+  'type',
+  'properties',
+  'required',
+  'items',
+  'enum',
+  'anyOf',
+  'oneOf',
+  'allOf',
+  'not',
+  'const',
+  '$ref',
+  'additionalProperties',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+  'pattern',
+]);
+
+function isValidTypeSpec(type: unknown): boolean {
+  if (typeof type === 'string') {
+    return SCHEMA_TYPES.has(type);
+  }
+  if (Array.isArray(type)) {
+    return type.length > 0 && type.every((item) => typeof item === 'string' && SCHEMA_TYPES.has(item));
+  }
+  return false;
+}
+
+/** 不含任何约束关键字（仅注解 / $defs 等）的 schema 会匹配任意值。 */
+function isUnconstrainedSchema(schema: Record<string, unknown>): boolean {
+  return !Object.keys(schema).some((key) => SCHEMA_KEYWORDS.has(key));
 }
 
 function matchesSchemaType(value: unknown, type: SchemaType | SchemaType[]): boolean {

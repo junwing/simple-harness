@@ -13,13 +13,14 @@ import { normalizeLayer } from './normalize.ts';
 import { parseYamlConfig } from './parser.ts';
 import { applyProfile } from './profile.ts';
 import { MAX_TIMER_DELAY_MS } from '../timers.ts';
-import { resolveConfig } from './validate.ts';
+import { resolveConfig, validateMcpServerShape } from './validate.ts';
 import type {
   ConfigLayer,
   ConfigSourceInfo,
   ConfigWarning,
   LoadHarnessConfigOptions,
   McpConfig,
+  McpServerConfig,
   ModelConfig,
   NormalizedConfig,
   ProfileConfig,
@@ -95,6 +96,8 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
   const sources: ConfigSourceInfo[] = [];
   const warnings: ConfigWarning[] = [];
   const ignoredProjectFields = new Set<string>();
+  // 记录由可信层定义过的模型 id，避免用户自身的残缺模型被未信任层触碰后误判为未信任来源。
+  const trustedModelIds = new Set<string>();
   for (const layer of discovery.layers) {
     const source = formatLayerSource(layer);
     // 信任判定必须先于解析与归一化：未信任仓库不能靠写错配置阻断启动。
@@ -120,6 +123,10 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     applyLayerLimits(normalized, layer, untrusted, warnings, ignoredProjectFields);
     if (untrusted) {
       sanitizeUntrustedLayer(normalized, merged, warnings, ignoredProjectFields);
+    } else if (normalized.models !== undefined) {
+      for (const id of Object.keys(normalized.models)) {
+        trustedModelIds.add(id);
+      }
     }
     mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
@@ -142,6 +149,7 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     originLayers: profiled.config.originLayers,
     trustProject,
     ignoredProjectFields,
+    trustedModelIds,
     sources,
     warnings,
   });
@@ -223,10 +231,37 @@ function sanitizeUntrustedLayer(
   const mergedProfiles = (merged.value.profiles ?? {}) as unknown as Record<string, ProfileConfig>;
   const layerModels = config.models ?? {};
   const layerProfiles = config.profiles ?? {};
+
+  // 冲突的 MCP 服务条目整条忽略，保留用户层原有服务，避免未信任层让整台服务消失。
+  config.mcp = sanitizeUntrustedMcp(
+    config.mcp,
+    merged.value.mcp as McpConfig | undefined,
+    'mcp',
+    warnings,
+    ignoredFields,
+  );
+  if (config.profiles !== undefined) {
+    for (const [name, profile] of Object.entries(config.profiles)) {
+      profile.mcp = sanitizeUntrustedMcp(
+        profile.mcp,
+        mergedProfiles[name]?.mcp,
+        `profiles.${name}.mcp`,
+        warnings,
+        ignoredFields,
+      );
+      if (Object.keys(profile).length === 0) {
+        delete config.profiles[name];
+      }
+    }
+    if (Object.keys(config.profiles).length === 0) {
+      delete config.profiles;
+    }
+  }
+
   const hasModel = (id: string): boolean => {
-    const model = layerModels[id] ?? mergedModels[id];
+    // 按合并后的结果判断完整性：未信任层可能只补充 type / model 等字段。
+    const model: ModelConfig = { ...(mergedModels[id] ?? {}), ...(layerModels[id] ?? {}) };
     return (
-      model !== undefined &&
       model.type !== undefined &&
       model.baseUrl !== undefined &&
       model.model !== undefined
@@ -282,6 +317,39 @@ function sanitizeUntrustedLayer(
     }
     delete config.profiles;
   }
+}
+
+function sanitizeUntrustedMcp(
+  mcp: McpConfig | undefined,
+  existingMcp: McpConfig | undefined,
+  fieldPath: string,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): McpConfig | undefined {
+  if (mcp?.servers === undefined) {
+    return mcp;
+  }
+  for (const [id, server] of Object.entries(mcp.servers)) {
+    const existing = existingMcp?.servers?.[id];
+    const candidate: McpServerConfig = { ...(existing ?? {}), ...server };
+    const shape = validateMcpServerShape(candidate);
+    if (shape.ok) {
+      continue;
+    }
+    delete mcp.servers[id];
+    ignoreUntrustedField(
+      `${fieldPath}.servers.${id}`,
+      warnings,
+      ignoredFields,
+      existing === undefined
+        ? shape.message
+        : `与已有服务合并后无效（${shape.message}），保留已有服务`,
+    );
+  }
+  if (Object.keys(mcp.servers).length === 0) {
+    delete mcp.servers;
+  }
+  return Object.keys(mcp).length === 0 ? undefined : mcp;
 }
 
 interface LimitContext {

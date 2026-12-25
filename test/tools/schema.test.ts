@@ -1,7 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
 import { validateSchema, validateValue } from '../../src/tools/schema.ts';
-import type { JsonSchema } from '../../src/types.ts';
+import type { JsonSchema, SchemaType } from '../../src/types.ts';
 
 test('校验基础类型并报告实际类型', () => {
   assert.deepEqual(validateValue({ type: 'string' }, 'hi'), { valid: true, errors: [] });
@@ -239,6 +239,63 @@ test('validateSchema 在注册前静态发现会导致调用必然失败的 sche
     }).some((error) => error.includes('invalid schema pattern')),
     true,
   );
+});
+
+test('validateSchema 校验 type 取值与 not 恒失败形态，并接受布尔子 schema', () => {
+  assert.equal(
+    validateSchema({
+      type: 'object',
+      properties: { a: { type: 'strng' as unknown as SchemaType } },
+    }).some((error) => error.includes('invalid schema type')),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: ['object', 'strng'] as unknown as SchemaType[] }).some((error) =>
+      error.includes('invalid schema type'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: [] as unknown as SchemaType[] }).some((error) =>
+      error.includes('invalid schema type'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: 'object', not: {} }).some((error) => error.includes('.not')),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: 'object', not: true }).some((error) => error.includes('.not')),
+    true,
+  );
+  // 合法布尔子 schema 不应被判 invalid schema
+  assert.deepEqual(
+    validateSchema({
+      type: 'object',
+      properties: { a: true, b: false },
+      items: true,
+      not: false,
+    }),
+    [],
+  );
+});
+
+test('validateValue 支持布尔子 schema（true 不约束、false 恒拒绝）', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: { a: true, b: false },
+  };
+  assert.deepEqual(validateValue(schema, { a: 1 }), { valid: true, errors: [] });
+  const rejected = validateValue(schema, { b: 1 });
+  assert.equal(rejected.valid, false);
+  assert.match(rejected.errors.join(';'), /schema is false/);
+
+  const refToFalse: JsonSchema = {
+    $defs: { never: false },
+    $ref: '#/$defs/never',
+  };
+  assert.equal(validateValue(refToFalse, 'anything').valid, false);
 });
 
 test('validateSchema 检查 required / enum / properties / additionalProperties 形态', () => {

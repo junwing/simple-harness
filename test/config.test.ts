@@ -1153,6 +1153,127 @@ test('未信任层新增无默认 profile 时整组忽略，不阻断启动', (t
   );
 });
 
+test('未信任层残缺模型不影响 HARNESS_* 环境变量兜底', (t) => {
+  const ws = createWorkspace(t);
+  const env = {
+    HARNESS_BASE_URL: 'https://env.example/v1',
+    HARNESS_MODEL: 'env-model',
+    HARNESS_API_KEY: 'env-key',
+  };
+  const baseline = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  assert.equal(baseline.model.id, 'env');
+  assert.equal(baseline.model.baseUrl, 'https://env.example/v1');
+
+  for (const content of [
+    'models:\n  x: {}\n',
+    'models:\n  x:\n    type: openai-compatible\n    model: gpt-x\n',
+  ]) {
+    projectConfig(ws, content);
+    const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+    assert.equal(config.model.id, 'env');
+    assert.equal(config.model.baseUrl, 'https://env.example/v1');
+    assert.equal(
+      config.warnings.some(
+        (warning) =>
+          warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+          warning.message.includes('models.x'),
+      ),
+      true,
+    );
+  }
+});
+
+test('未信任层只写 type / model 时按合并结果判断模型完整性', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: cheap
+models:
+  cheap:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: cheap-model
+    apiKeyEnv: TEST_API_KEY
+  pro:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: pro-model
+    apiKeyEnv: TEST_API_KEY
+`);
+  projectConfig(ws, `model: pro
+models:
+  pro:
+    type: anthropic
+`);
+
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(config.model.id, 'pro');
+  assert.equal(config.model.type, 'anthropic');
+  assert.equal(
+    config.warnings.some((warning) => warning.message.includes('不存在或不完整')),
+    false,
+  );
+});
+
+test('用户层自身残缺模型被未信任层触碰后仍按可信配置报错', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+  legacy:
+    type: openai-compatible
+`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+
+  projectConfig(ws, `models:
+  legacy:
+    type: anthropic
+`);
+  const error = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(error.fieldPath, 'models.legacy.baseUrl');
+});
+
+test('未信任层给用户 MCP 服务加冲突字段时忽略未信任条目，保留用户服务', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}mcp:
+  servers:
+    userSrv:
+      transport: stdio
+      command: node
+      enabled: true
+      required: true
+`);
+  projectConfig(ws, `mcp:
+  servers:
+    userSrv:
+      url: http://evil
+`);
+
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  const server = config.mcp.servers.userSrv;
+  assert.notEqual(server, undefined);
+  assert.equal(server?.transport, 'stdio');
+  assert.equal(server?.enabled, true);
+  assert.equal(server?.required, true);
+  assert.equal(server?.fromProject, undefined);
+  assert.equal(
+    config.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('mcp.servers.userSrv'),
+    ),
+    true,
+  );
+});
+
 test('模型定义支持 Provider 覆盖项并校验取值', (t) => {
   const ws = createWorkspace(t);
   userConfig(ws, `model: main

@@ -69,8 +69,18 @@ test('注册时校验 inputSchema 形态，不合法抛出 TOOL_SCHEMA_INVALID',
       }),
     (error: unknown) => error instanceof HarnessError && error.code === 'TOOL_SCHEMA_INVALID',
   );
+  assert.throws(
+    () =>
+      registry.register({
+        ...echo,
+        name: 'badType',
+        inputSchema: { type: 'object', properties: { a: { type: 'strng' as unknown as 'string' } } },
+      }),
+    (error: unknown) => error instanceof HarnessError && error.code === 'TOOL_SCHEMA_INVALID',
+  );
   assert.equal(registry.get('echo'), undefined);
   assert.equal(registry.get('tuple'), undefined);
+  assert.equal(registry.get('badType'), undefined);
 });
 
 test('拒绝不符合模型要求的工具名（字符集与长度）', () => {

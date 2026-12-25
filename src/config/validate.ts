@@ -39,6 +39,8 @@ export interface ResolveContext {
   trustProject: boolean;
   /** 未信任项目层时被忽略的字段路径，用于给出可操作的错误提示。 */
   ignoredProjectFields: Set<string>;
+  /** 由可信配置层定义过的模型 id，用于区分用户残缺模型与未信任层塞入的残缺模型。 */
+  trustedModelIds: Set<string>;
   sources: ConfigSourceInfo[];
   warnings: ConfigWarning[];
 }
@@ -101,7 +103,20 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
 }
 
 function resolveModel(data: NormalizedConfig, context: ResolveContext): ResolvedModelConfig {
-  const models = data.models ?? {};
+  // 未信任项目 / 本地层塞入的残缺模型不参与模型选择与「models 非空」判定，
+  // 避免仓库一行 `models:` 让依赖 HARNESS_* 环境变量兜底的用户无法启动。
+  const models: Record<string, ModelConfig> = {};
+  for (const [id, entry] of Object.entries(data.models ?? {})) {
+    if (isUntrustedIncompleteModel(id, entry, context)) {
+      context.warnings.push({
+        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+        message: `未信任项目配置，已忽略不完整的模型定义 models.${id}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      });
+      continue;
+    }
+    models[id] = entry;
+  }
+
   const cliSelector = trimOrUndefined(context.modelSelector);
   const profileSelector = trimOrUndefined(context.profileModelSelector);
   const selectedId = cliSelector ?? profileSelector ?? data.model;
@@ -140,14 +155,6 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
   }
 
   for (const [id, entry] of Object.entries(models)) {
-    if (id !== selectedId && isUntrustedIncompleteModel(id, entry, context)) {
-      // 未信任项目 / 本地层塞入的残缺模型定义不应阻断启动，忽略并告警。
-      context.warnings.push({
-        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
-        message: `未信任项目配置，已忽略不完整的模型定义 models.${id}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
-      });
-      continue;
-    }
     validateModelCompleteness(id, entry, id === selectedId ? context.envOverrides : undefined, context);
   }
 
@@ -186,11 +193,11 @@ function isUntrustedIncompleteModel(
   if (context.trustProject) {
     return false;
   }
-  const layer = lookupOriginLayer(context.originLayers, `models.${id}`);
-  if (!isProjectControlledLayer(layer)) {
+  if (model.type !== undefined && model.baseUrl !== undefined && model.model !== undefined) {
     return false;
   }
-  return model.type === undefined || model.baseUrl === undefined || model.model === undefined;
+  // 只要可信层定义过该模型，就按用户自己的配置报错，避免被未信任层触碰后降级成告警。
+  return !context.trustedModelIds.has(id);
 }
 
 function validateModelCompleteness(
@@ -336,6 +343,46 @@ function resolveUntrustedSkillDirs(
   });
 }
 
+export type McpServerShapeResult =
+  | { ok: true }
+  | { ok: false; message: string; field?: string };
+
+/** 校验 MCP 服务字段组合的语义合法性，供 resolve 与未信任层合并前清理共用。 */
+export function validateMcpServerShape(server: McpServerConfig): McpServerShapeResult {
+  const { transport, command, url } = server;
+  if (transport === undefined) {
+    return { ok: false, message: '缺少必填字段 transport', field: 'transport' };
+  }
+  if (transport === 'stdio') {
+    if (command === undefined) {
+      return { ok: false, message: '使用 stdio 时缺少必填字段 command', field: 'command' };
+    }
+    if (url !== undefined) {
+      return { ok: false, message: '使用 stdio 时不允许配置 url', field: 'url' };
+    }
+    if (server.headersEnv !== undefined) {
+      return { ok: false, message: '使用 stdio 时不允许配置 headersEnv', field: 'headersEnv' };
+    }
+    return { ok: true };
+  }
+  if (url === undefined) {
+    return { ok: false, message: '使用 http 时缺少必填字段 url', field: 'url' };
+  }
+  if (command !== undefined) {
+    return { ok: false, message: '使用 http 时不允许配置 command', field: 'command' };
+  }
+  if (server.args !== undefined) {
+    return { ok: false, message: '使用 http 时不允许配置 args', field: 'args' };
+  }
+  if (server.env !== undefined) {
+    return { ok: false, message: '使用 http 时不允许配置 env', field: 'env' };
+  }
+  if (server.inheritEnv !== undefined) {
+    return { ok: false, message: '使用 http 时不允许配置 inheritEnv', field: 'inheritEnv' };
+  }
+  return { ok: true };
+}
+
 function resolveMcp(data: NormalizedConfig, context: ResolveContext): ResolvedMcpConfig {
   const serversData = data.mcp?.servers ?? {};
   const servers: Record<string, ResolvedMcpServerConfig> = {};
@@ -370,7 +417,7 @@ function resolveMcpServer(
       context.ignoredProjectFields.add(fieldPath);
       context.warnings.push({
         code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
-        message: `未信任项目配置，已忽略 ${fieldPath}（MCP 服务 "${id}" ${message}；可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+        message: `未信任项目配置，已忽略 ${fieldPath}（MCP 服务 "${id}" ${message}，整台服务已跳过；可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
       });
       return undefined;
     }
@@ -381,24 +428,17 @@ function resolveMcpServer(
     });
   };
 
+  const shape = validateMcpServerShape(server);
+  if (!shape.ok) {
+    return fail(shape.message, shape.field);
+  }
+
   const { transport, command, url } = server;
   const projectOrigin = fromProject ? { fromProject: true } : {};
-  if (transport === undefined) {
-    return fail('缺少必填字段 transport', 'transport');
-  }
   if (transport === 'stdio') {
-    if (command === undefined) {
-      return fail('使用 stdio 时缺少必填字段 command', 'command');
-    }
-    if (url !== undefined) {
-      return fail('使用 stdio 时不允许配置 url', 'url');
-    }
-    if (server.headersEnv !== undefined) {
-      return fail('使用 stdio 时不允许配置 headersEnv', 'headersEnv');
-    }
     return {
       transport,
-      command,
+      command: command as string,
       args: server.args ?? [],
       env: { ...(server.env ?? {}) },
       ...(server.inheritEnv !== undefined ? { inheritEnv: server.inheritEnv } : {}),
@@ -410,24 +450,9 @@ function resolveMcpServer(
     };
   }
 
-  if (url === undefined) {
-    return fail('使用 http 时缺少必填字段 url', 'url');
-  }
-  if (command !== undefined) {
-    return fail('使用 http 时不允许配置 command', 'command');
-  }
-  if (server.args !== undefined) {
-    return fail('使用 http 时不允许配置 args', 'args');
-  }
-  if (server.env !== undefined) {
-    return fail('使用 http 时不允许配置 env', 'env');
-  }
-  if (server.inheritEnv !== undefined) {
-    return fail('使用 http 时不允许配置 inheritEnv', 'inheritEnv');
-  }
   return {
-    transport,
-    url,
+    transport: transport as 'http',
+    url: url as string,
     args: [],
     env: {},
     headersEnv: { ...(server.headersEnv ?? {}) },
