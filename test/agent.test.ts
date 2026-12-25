@@ -287,6 +287,46 @@ test('工具错误（未知工具、参数非法、执行抛错）回填为 isEr
   });
 });
 
+test('工具 schema 校验抛错时按 isError 回填而不中断整轮 run', async () => {
+  const brokenTool: ToolDefinition = {
+    name: 'broken',
+    description: '形态异常的 schema',
+    inputSchema: { type: 'object', required: 5 as unknown as string[] },
+    execute: () => 'never',
+  };
+  const fakeRegistry = {
+    get: (name: string) => (name === 'broken' ? brokenTool : undefined),
+    list: () => [
+      {
+        name: brokenTool.name,
+        description: brokenTool.description,
+        inputSchema: brokenTool.inputSchema,
+      },
+    ],
+  } as unknown as ToolRegistry;
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'c1', name: 'broken', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '已恢复' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: fakeRegistry });
+
+  const events = await collect(agent.run('调用'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'completed' });
+  assert.equal(provider.requests.length, 2);
+  const toolResultMessage = agent.session.messages[2];
+  assert.equal(toolResultMessage?.role, 'user');
+  const block = (toolResultMessage?.content as Array<Record<string, unknown>>)[0];
+  assert.equal(block?.type, 'tool_result');
+  assert.equal(block?.isError, true);
+  assert.match(String(block?.content), /Invalid schema for tool "broken"/);
+});
+
 test('达到 maxSteps 时执行完最后一步工具并停止，保持 tool_use/tool_result 配对', async () => {
   const registry = new ToolRegistry();
   registry.register({

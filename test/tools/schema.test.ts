@@ -241,6 +241,59 @@ test('validateSchema 在注册前静态发现会导致调用必然失败的 sche
   );
 });
 
+test('validateSchema 检查 required / enum / properties / additionalProperties 形态', () => {
+  assert.equal(
+    validateSchema({ type: 'object', required: 5 as unknown as string[] }).some((error) =>
+      error.includes('required'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: 'object', required: { a: 1 } as unknown as string[] }).some((error) =>
+      error.includes('required'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: 'object', required: [''] }).some((error) => error.includes('required')),
+    true,
+  );
+  assert.equal(
+    validateSchema({ enum: 'x' as unknown as unknown[] }).some((error) => error.includes('enum')),
+    true,
+  );
+  assert.equal(
+    validateSchema({
+      type: 'object',
+      properties: 'ab' as unknown as Record<string, JsonSchema>,
+    }).some((error) => error.includes('properties')),
+    true,
+  );
+  assert.equal(
+    validateSchema({
+      type: 'object',
+      additionalProperties: 5 as unknown as boolean,
+    }).some((error) => error.includes('additionalProperties')),
+    true,
+  );
+  assert.equal(
+    validateSchema({ anyOf: {} as unknown as JsonSchema[] }).some((error) =>
+      error.includes('anyOf'),
+    ),
+    true,
+  );
+  assert.deepEqual(
+    validateSchema({
+      type: 'object',
+      required: ['a'],
+      enum: [1, 'x'],
+      properties: { a: { type: 'string' } },
+      additionalProperties: false,
+    }),
+    [],
+  );
+});
+
 test('additionalProperties、oneOf、not 与字符串约束参与校验', () => {
   const schema: JsonSchema = {
     type: 'object',

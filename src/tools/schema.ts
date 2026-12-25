@@ -66,17 +66,46 @@ function checkSchemaNode(
     errors.push(`${path}: invalid schema pattern ${JSON.stringify(schema.pattern)}`);
   }
 
-  if (isRecord(schema.properties)) {
-    for (const [key, childSchema] of Object.entries(schema.properties)) {
-      checkSchemaNode(childSchema, root, `${path}.properties.${key}`, errors, visited);
+  if (schema.required !== undefined) {
+    const required: unknown = schema.required;
+    if (
+      !Array.isArray(required) ||
+      required.some((key) => typeof key !== 'string' || key === '')
+    ) {
+      errors.push(`${path}.required: must be an array of non-empty strings`);
     }
   }
-  if (isRecord(schema.additionalProperties)) {
-    checkSchemaNode(schema.additionalProperties, root, `${path}.additionalProperties`, errors, visited);
+
+  if (schema.enum !== undefined && !Array.isArray(schema.enum)) {
+    errors.push(`${path}.enum: must be an array`);
   }
+
+  if (schema.properties !== undefined) {
+    if (!isRecord(schema.properties)) {
+      errors.push(`${path}.properties: must be an object`);
+    } else {
+      for (const [key, childSchema] of Object.entries(schema.properties)) {
+        checkSchemaNode(childSchema, root, `${path}.properties.${key}`, errors, visited);
+      }
+    }
+  }
+
+  if (schema.additionalProperties !== undefined) {
+    const additional: unknown = schema.additionalProperties;
+    if (typeof additional !== 'boolean' && !isRecord(additional)) {
+      errors.push(`${path}.additionalProperties: must be a boolean or object`);
+    } else if (isRecord(additional)) {
+      checkSchemaNode(additional, root, `${path}.additionalProperties`, errors, visited);
+    }
+  }
+
   for (const keyword of ['anyOf', 'oneOf', 'allOf'] as const) {
     const branches = schema[keyword];
+    if (branches === undefined) {
+      continue;
+    }
     if (!Array.isArray(branches)) {
+      errors.push(`${path}.${keyword}: must be an array`);
       continue;
     }
     for (const [index, branch] of branches.entries()) {

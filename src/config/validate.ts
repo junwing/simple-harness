@@ -110,7 +110,7 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
     if (Object.keys(models).length > 0) {
       const fieldPath = 'model';
       throw new ConfigError(
-        '未指定模型：请在配置中设置 profile 的 model 或顶层 model，或通过 --model 指定模型 id',
+        `未指定模型：请在配置中设置 profile 的 model 或顶层 model，或通过 --model 指定模型 id${untrustedModelHint(context)}`,
         {
           code: 'CONFIG_MODEL_MISSING',
           fieldPath,
@@ -140,6 +140,14 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
   }
 
   for (const [id, entry] of Object.entries(models)) {
+    if (id !== selectedId && isUntrustedIncompleteModel(id, entry, context)) {
+      // 未信任项目 / 本地层塞入的残缺模型定义不应阻断启动，忽略并告警。
+      context.warnings.push({
+        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+        message: `未信任项目配置，已忽略不完整的模型定义 models.${id}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      });
+      continue;
+    }
     validateModelCompleteness(id, entry, id === selectedId ? context.envOverrides : undefined, context);
   }
 
@@ -168,6 +176,21 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
       ? { streamIdleTimeoutMs: selected.streamIdleTimeoutMs }
       : {}),
   };
+}
+
+function isUntrustedIncompleteModel(
+  id: string,
+  model: ModelConfig,
+  context: ResolveContext,
+): boolean {
+  if (context.trustProject) {
+    return false;
+  }
+  const layer = lookupOriginLayer(context.originLayers, `models.${id}`);
+  if (!isProjectControlledLayer(layer)) {
+    return false;
+  }
+  return model.type === undefined || model.baseUrl === undefined || model.model === undefined;
 }
 
 function validateModelCompleteness(
@@ -261,9 +284,18 @@ function resolveLegacyEnvModel(context: ResolveContext): ResolvedModelConfig {
     missing.push('HARNESS_MODEL');
   }
   throw new ConfigError(
-    `未找到模型配置：请在配置文件中定义 models 与 profile，或设置环境变量 ${missing.join('、')}`,
+    `未找到模型配置：请在配置文件中定义 models 与 profile，或设置环境变量 ${missing.join('、')}${untrustedModelHint(context)}`,
     { code: 'CONFIG_MODEL_MISSING' },
   );
+}
+
+function untrustedModelHint(context: ResolveContext): string {
+  for (const field of context.ignoredProjectFields) {
+    if (field === 'model' || field.startsWith('models.')) {
+      return '（项目层模型配置因未信任已被忽略，可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）';
+    }
+  }
+  return '';
 }
 
 function resolveSkills(data: NormalizedConfig, context: ResolveContext): ResolvedSkillsConfig {
@@ -308,7 +340,10 @@ function resolveMcp(data: NormalizedConfig, context: ResolveContext): ResolvedMc
   const serversData = data.mcp?.servers ?? {};
   const servers: Record<string, ResolvedMcpServerConfig> = {};
   for (const [id, server] of Object.entries(serversData)) {
-    servers[id] = resolveMcpServer(id, server, context);
+    const resolved = resolveMcpServer(id, server, context);
+    if (resolved !== undefined) {
+      servers[id] = resolved;
+    }
   }
   return { servers };
 }
@@ -317,23 +352,36 @@ function resolveMcpServer(
   id: string,
   server: McpServerConfig,
   context: ResolveContext,
-): ResolvedMcpServerConfig {
+): ResolvedMcpServerConfig | undefined {
   const fieldBase = `mcp.servers.${id}`;
   const serverSource = lookupOrigin(context.origins, fieldBase);
   const sourceFor = (field: string): string | undefined =>
     lookupOrigin(context.origins, `${fieldBase}.${field}`) ?? serverSource;
-  const fail = (message: string, field?: string, code: ConfigErrorCode = 'CONFIG_VALIDATION_ERROR'): never => {
+  // 仓库内配置层（project / local）只要参与过该服务任一子字段或 enabled 的定义，
+  // 即使部分字段后被另一层覆盖，也视为项目来源。
+  const fromProject = hasProjectOrigin(context.originLayers, fieldBase);
+  const fail = (
+    message: string,
+    field?: string,
+    code: ConfigErrorCode = 'CONFIG_VALIDATION_ERROR',
+  ): undefined => {
+    const fieldPath = field === undefined ? fieldBase : `${fieldBase}.${field}`;
+    if (fromProject && !context.trustProject) {
+      context.ignoredProjectFields.add(fieldPath);
+      context.warnings.push({
+        code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+        message: `未信任项目配置，已忽略 ${fieldPath}（MCP 服务 "${id}" ${message}；可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      });
+      return undefined;
+    }
     throw new ConfigError(`MCP 服务 "${id}" ${message}`, {
       code,
-      fieldPath: field === undefined ? fieldBase : `${fieldBase}.${field}`,
+      fieldPath,
       source: field === undefined ? serverSource : sourceFor(field),
     });
   };
 
   const { transport, command, url } = server;
-  // 仓库内配置层（project / local）只要参与过该服务任一子字段或 enabled 的定义，
-  // 即使部分字段后被另一层覆盖，也视为项目来源。
-  const fromProject = hasProjectOrigin(context.originLayers, fieldBase);
   const projectOrigin = fromProject ? { fromProject: true } : {};
   if (transport === undefined) {
     return fail('缺少必填字段 transport', 'transport');
@@ -343,10 +391,10 @@ function resolveMcpServer(
       return fail('使用 stdio 时缺少必填字段 command', 'command');
     }
     if (url !== undefined) {
-      fail('使用 stdio 时不允许配置 url', 'url');
+      return fail('使用 stdio 时不允许配置 url', 'url');
     }
     if (server.headersEnv !== undefined) {
-      fail('使用 stdio 时不允许配置 headersEnv', 'headersEnv');
+      return fail('使用 stdio 时不允许配置 headersEnv', 'headersEnv');
     }
     return {
       transport,
@@ -366,16 +414,16 @@ function resolveMcpServer(
     return fail('使用 http 时缺少必填字段 url', 'url');
   }
   if (command !== undefined) {
-    fail('使用 http 时不允许配置 command', 'command');
+    return fail('使用 http 时不允许配置 command', 'command');
   }
   if (server.args !== undefined) {
-    fail('使用 http 时不允许配置 args', 'args');
+    return fail('使用 http 时不允许配置 args', 'args');
   }
   if (server.env !== undefined) {
-    fail('使用 http 时不允许配置 env', 'env');
+    return fail('使用 http 时不允许配置 env', 'env');
   }
   if (server.inheritEnv !== undefined) {
-    fail('使用 http 时不允许配置 inheritEnv', 'inheritEnv');
+    return fail('使用 http 时不允许配置 inheritEnv', 'inheritEnv');
   }
   return {
     transport,

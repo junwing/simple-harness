@@ -8,7 +8,7 @@ import {
 import { readEnvOverrides, readExplicitConfigPath } from './env.ts';
 import { formatLayerSource } from './errors.ts';
 import { createMergeResult, mergeConfigMap } from './merge.ts';
-import type { ConfigMap } from './merge.ts';
+import type { ConfigMap, MergeResult } from './merge.ts';
 import { normalizeLayer } from './normalize.ts';
 import { parseYamlConfig } from './parser.ts';
 import { applyProfile } from './profile.ts';
@@ -20,7 +20,9 @@ import type {
   ConfigWarning,
   LoadHarnessConfigOptions,
   McpConfig,
+  ModelConfig,
   NormalizedConfig,
+  ProfileConfig,
   ResolvedConfig,
 } from './types.ts';
 
@@ -116,6 +118,9 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
       stripUntrustedLayerFields(normalized, warnings, ignoredProjectFields);
     }
     applyLayerLimits(normalized, layer, untrusted, warnings, ignoredProjectFields);
+    if (untrusted) {
+      sanitizeUntrustedLayer(normalized, merged, warnings, ignoredProjectFields);
+    }
     mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
   }
@@ -201,6 +206,81 @@ function stripUntrustedModels(
   }
   if (Object.keys(config.models).length === 0) {
     delete config.models;
+  }
+}
+
+/**
+ * 合并前剔除未信任层里会在 profile / resolve 阶段阻断启动的悬空选择器与
+ * 没有可用默认 profile 的定义。合法的字段仍按既有信任策略参与合并。
+ */
+function sanitizeUntrustedLayer(
+  config: NormalizedConfig,
+  merged: MergeResult,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  const mergedModels = (merged.value.models ?? {}) as unknown as Record<string, ModelConfig>;
+  const mergedProfiles = (merged.value.profiles ?? {}) as unknown as Record<string, ProfileConfig>;
+  const layerModels = config.models ?? {};
+  const layerProfiles = config.profiles ?? {};
+  const hasModel = (id: string): boolean => {
+    const model = layerModels[id] ?? mergedModels[id];
+    return (
+      model !== undefined &&
+      model.type !== undefined &&
+      model.baseUrl !== undefined &&
+      model.model !== undefined
+    );
+  };
+  const hasProfile = (name: string): boolean =>
+    Object.hasOwn(layerProfiles, name) || Object.hasOwn(mergedProfiles, name);
+
+  if (config.model !== undefined && !hasModel(config.model)) {
+    ignoreUntrustedField(
+      'model',
+      warnings,
+      ignoredFields,
+      `选择器指向的模型 "${config.model}" 不存在或不完整`,
+    );
+    delete config.model;
+  }
+  if (config.defaultProfile !== undefined && !hasProfile(config.defaultProfile)) {
+    ignoreUntrustedField(
+      'defaultProfile',
+      warnings,
+      ignoredFields,
+      `指向的 profile "${config.defaultProfile}" 不存在`,
+    );
+    delete config.defaultProfile;
+  }
+  for (const [name, profile] of Object.entries(layerProfiles)) {
+    if (profile.model !== undefined && !hasModel(profile.model)) {
+      ignoreUntrustedField(
+        `profiles.${name}.model`,
+        warnings,
+        ignoredFields,
+        `指向的模型 "${profile.model}" 不存在或不完整`,
+      );
+      delete profile.model;
+    }
+  }
+
+  // 未信任层新增 profiles 且没有可用默认选择时，隐式选择 default 会因缺失而阻断启动，整组丢弃。
+  if (
+    config.profiles !== undefined &&
+    Object.keys(mergedProfiles).length === 0 &&
+    config.defaultProfile === undefined &&
+    !Object.hasOwn(config.profiles, 'default')
+  ) {
+    for (const name of Object.keys(config.profiles)) {
+      ignoreUntrustedField(
+        `profiles.${name}`,
+        warnings,
+        ignoredFields,
+        '未定义默认 profile，隐式选择 default 会失败',
+      );
+    }
+    delete config.profiles;
   }
 }
 
@@ -373,6 +453,19 @@ function recordIgnoredField(
   warnings.push({
     code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
     message: `未信任项目配置，已忽略 ${fieldPath}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+  });
+}
+
+function ignoreUntrustedField(
+  fieldPath: string,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+  reason: string,
+): void {
+  ignoredFields.add(fieldPath);
+  warnings.push({
+    code: 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
+    message: `未信任项目配置，已忽略 ${fieldPath}（${reason}；可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
   });
 }
 

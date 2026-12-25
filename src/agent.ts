@@ -3,6 +3,7 @@ import { InMemorySession } from './session/index.ts';
 import type { Session } from './session/index.ts';
 import type { ToolRegistry } from './tools/registry.ts';
 import { validateValue } from './tools/schema.ts';
+import type { ValidationResult } from './tools/schema.ts';
 import type {
   AgentEvent,
   ChatRequest,
@@ -172,7 +173,17 @@ class AgentRuntime implements Agent {
       return { callId: call.id, content: `Tool "${call.name}" is not registered`, isError: true };
     }
 
-    const validation = validateValue(tool.inputSchema, call.input);
+    let validation: ValidationResult;
+    try {
+      validation = validateValue(tool.inputSchema, call.input);
+    } catch (error) {
+      // 外部 schema 形态异常不应中断整轮 run，按工具错误回填让模型可继续。
+      return {
+        callId: call.id,
+        content: `Invalid schema for tool "${call.name}": ${error instanceof Error ? error.message : String(error)}`,
+        isError: true,
+      };
+    }
     if (!validation.valid) {
       return {
         callId: call.id,

@@ -47,7 +47,7 @@ export type {
 } from './session/index.ts';
 
 export { ToolRegistry } from './tools/registry.ts';
-export { validateValue } from './tools/schema.ts';
+export { validateSchema, validateValue } from './tools/schema.ts';
 export type { ValidationResult } from './tools/schema.ts';
 
 export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';

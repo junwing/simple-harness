@@ -361,13 +361,13 @@ session:
   assert.deepEqual(trusted.warnings, []);
 });
 
-test('项目层仅提供 baseUrl / apiKeyEnv 时未信任会报错并提示信任方式', (t) => {
+test('项目层仅提供模型定义时未信任不生效并提示信任方式', (t) => {
   const ws = createWorkspace(t);
   projectConfig(ws, MODEL_BLOCK);
 
   const error = assertConfigError(
     () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
-    'CONFIG_VALIDATION_ERROR',
+    'CONFIG_MODEL_MISSING',
   );
   assert.match(error.message, /未信任/);
   assert.match(error.message, /--trust-project/);
@@ -1081,6 +1081,75 @@ test('未信任仓库的结构错误只跳过该层并告警，可信层仍报�
   assertConfigError(
     () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
     'CONFIG_PARSE_ERROR',
+  );
+});
+
+test('未信任项目层的悬空引用与非法 MCP 不再阻断 resolve / profile 阶段', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}profiles:
+  default: {}
+`);
+  const cases: Array<{ name: string; content: string; warningField: string }> = [
+    { name: '残缺模型条目', content: 'models:\n  x: {}\n', warningField: 'models.x' },
+    { name: 'model 指向不存在', content: 'model: nope\n', warningField: 'model' },
+    {
+      name: 'defaultProfile 指向不存在',
+      content: 'defaultProfile: nope\n',
+      warningField: 'defaultProfile',
+    },
+    {
+      name: 'profile.model 指向不存在',
+      content: 'profiles:\n  default:\n    model: nope\n',
+      warningField: 'profiles.default.model',
+    },
+    { name: '空 MCP 服务', content: 'mcp:\n  servers:\n    a: {}\n', warningField: 'mcp.servers.a' },
+    {
+      name: 'stdio 混配 url',
+      content: 'mcp:\n  servers:\n    a:\n      transport: stdio\n      command: node\n      url: https://mcp.example.test\n',
+      warningField: 'mcp.servers.a',
+    },
+    {
+      name: 'http 缺 url',
+      content: 'mcp:\n  servers:\n    a:\n      transport: http\n',
+      warningField: 'mcp.servers.a',
+    },
+  ];
+  for (const item of cases) {
+    projectConfig(ws, item.content);
+    const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+    assert.equal(config.model.id, 'main', item.name);
+    assert.equal(config.mcp.servers.a, undefined, item.name);
+    assert.equal(
+      config.warnings.some(
+        (warning) =>
+          warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+          warning.message.includes(item.warningField),
+      ),
+      true,
+      `${item.name} 缺少 ${item.warningField} 忽略告警`,
+    );
+  }
+});
+
+test('未信任层新增无默认 profile 时整组忽略，不阻断启动', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  projectConfig(ws, `profiles:
+  p1:
+    agent:
+      maxSteps: 2
+`);
+
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(config.profile, undefined);
+  assert.equal(config.model.id, 'main');
+  assert.equal(
+    config.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('profiles.p1'),
+    ),
+    true,
   );
 });
 

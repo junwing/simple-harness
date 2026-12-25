@@ -1,4 +1,5 @@
 import { HarnessError } from '../errors.ts';
+import { validateSchema } from './schema.ts';
 import type { ToolDefinition, ToolSpec } from '../types.ts';
 
 /** 模型侧函数名约束：1-64 位 ASCII 字母、数字、下划线与连字符。 */
@@ -13,7 +14,7 @@ export function isValidToolName(name: string): boolean {
 export class ToolRegistry {
   private readonly tools = new Map<string, ToolDefinition>();
 
-  /** 注册工具；名称不合法或同名工具已存在时抛出 `HarnessError`。 */
+  /** 注册工具；名称、schema 不合法或同名工具已存在时抛出 `HarnessError`。 */
   register(tool: ToolDefinition): void {
     if (!isValidToolName(tool.name)) {
       throw new HarnessError(
@@ -25,6 +26,13 @@ export class ToolRegistry {
       throw new HarnessError(`Tool "${tool.name}" is already registered`, {
         code: 'TOOL_ALREADY_REGISTERED',
       });
+    }
+    const schemaErrors = validateSchema(tool.inputSchema);
+    if (schemaErrors.length > 0) {
+      throw new HarnessError(
+        `Tool "${tool.name}" has an invalid inputSchema: ${schemaErrors.join('; ')}`,
+        { code: 'TOOL_SCHEMA_INVALID' },
+      );
     }
     this.tools.set(tool.name, tool);
   }
