@@ -13,6 +13,7 @@ export interface FetchWithRetryOptions {
 
 const RETRYABLE_STATUS = new Set([408, 429]);
 const MAX_RETRY_AFTER_MS = 30_000;
+const MAX_BACKOFF_MS = 30_000;
 
 /**
  * 带响应头超时与指数退避重试的 fetch。
@@ -76,10 +77,17 @@ export async function fetchWithRetry(
   }
 }
 
-/** 指数退避并加入 ±25% 随机抖动，避免多个并发请求在 429 后同步重试。 */
-function backoffDelay(baseDelayMs: number, attempt: number): number {
+/**
+ * 指数退避并加入 ±25% 随机抖动，避免多个并发请求在 429 后同步重试。
+ * 对指数与结果封顶，避免超大 attempt / baseDelayMs 溢出成 Infinity / NaN 后被 setTimeout 钳成 1ms。
+ */
+export function backoffDelay(baseDelayMs: number, attempt: number): number {
+  if (!Number.isFinite(baseDelayMs) || baseDelayMs <= 0) {
+    return 0;
+  }
   const jitter = 0.75 + Math.random() * 0.5;
-  return Math.round(baseDelayMs * 2 ** attempt * jitter);
+  const exponential = baseDelayMs * 2 ** Math.min(attempt, 20);
+  return Math.round(Math.min(exponential, MAX_BACKOFF_MS) * jitter);
 }
 
 function isRetryableStatus(status: number): boolean {
@@ -110,12 +118,14 @@ export async function* withIdleTimeout<T>(
   try {
     for (;;) {
       let timer: NodeJS.Timeout | undefined;
+      let timedOut = false;
+      let next: IteratorResult<T>;
       try {
-        const next = await Promise.race([
+        next = await Promise.race([
           iterator.next(),
           new Promise<never>((_, reject) => {
             timer = setTimeout(() => {
-              options.onTimeout();
+              timedOut = true;
               reject(
                 new ProviderError(
                   `Model stream idle timeout after ${options.idleTimeoutMs} ms`,
@@ -125,16 +135,23 @@ export async function* withIdleTimeout<T>(
             }, options.idleTimeoutMs);
           }),
         ]);
-        if (next.done === true) {
-          finished = true;
-          return;
+      } catch (error) {
+        // 只有定时器真正赢得 race 时才中止底层连接；源自身报错不触发 onTimeout。
+        if (timedOut) {
+          options.onTimeout();
         }
-        yield next.value;
+        throw error;
       } finally {
         if (timer !== undefined) {
           clearTimeout(timer);
         }
       }
+      if (next.done === true) {
+        finished = true;
+        return;
+      }
+      // 定时器已在 yield 前清除，只度量源相邻事件的空闲间隔，不计入消费者处理耗时。
+      yield next.value;
     }
   } finally {
     if (!finished) {
@@ -160,6 +177,8 @@ function parseRetryAfter(value: string | null): number | undefined {
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
+  // 非有限值会被 setTimeout 警告并钳成 1ms，这里统一按 0ms 处理。
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
   return new Promise<void>((resolve, reject) => {
     let timer: NodeJS.Timeout | undefined;
     const onAbort = (): void => {
@@ -172,7 +191,7 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
     timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
-    }, ms);
+    }, safeMs);
   });
 }
 

@@ -188,7 +188,7 @@ export class ToolRegistry {
 }
 ```
 
-- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`；`format` 等未列出的注解关键字忽略。
+- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`；`format` 等未列出的注解关键字忽略。无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` 按校验失败报错，不静默放行。
 - 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
@@ -234,7 +234,7 @@ export interface Provider {
 - Provider 自身持有端点、模型名、密钥等配置；不在 `ChatRequest` 中传模型配置。
 - 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
 - 内置实现：`OpenAICompatibleProvider`（Chat Completions）与 `AnthropicProvider`（Messages API），配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试；SSE 解析共享根目录 `sse.ts`。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
-- 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）。
+- 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；单次退避封顶 30s，409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）；配置层 `maxRetries` 上限 10、`retryBaseDelayMs` 上限 30000。
 - OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。注意静态前缀低于最小可缓存长度（Sonnet / Opus 1024 token、Haiku 2048 token）时 `cache_control` 为 no-op；验证缓存命中应检查 `usage.cacheReadInputTokens > 0`。
 - `ProviderRegistry` 按模型 `type` 创建实例，并透传模型定义中的 `maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 
@@ -321,8 +321,8 @@ Agent loop 约定：
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
-- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型 `baseUrl` / `apiKeyEnv` 与 `agent.system`（含 profile 内覆盖）忽略并告警；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
-- `agent.maxSteps` 硬上限 256、`agent.maxTokens` 硬上限 128000，超限报 `CONFIG_VALIDATION_ERROR`。
+- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）与 `agent.system`（含 profile 内覆盖）忽略并告警；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
+- 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
 - 支持 `/exit`、`/clear`；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。

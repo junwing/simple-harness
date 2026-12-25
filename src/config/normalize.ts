@@ -58,10 +58,6 @@ const MCP_SERVER_KEYS = [
 const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp'] as const;
 const PROFILE_FORBIDDEN_KEYS = ['version', 'models', 'profiles'] as const;
 
-// agent 循环与单次输出上限，防止配置错误或不可信仓库把一次运行放大成无上限的付费循环。
-const MAX_AGENT_STEPS = 256;
-const MAX_AGENT_MAX_TOKENS = 128_000;
-
 // 单层校验只约束类型与已有字段的非空性；必填字段完整性在合并后的 Resolve 阶段校验，
 // 以允许项目层 / 本地层只覆盖命名映射中某个条目的差异字段。
 const MODEL_SCHEMA: JsonSchema = {
@@ -309,21 +305,12 @@ function normalizeAgent(layer: ConfigLayer, fieldPath: string, value: unknown): 
   if (value.system !== undefined) {
     result.system = takeString(layer, `${fieldPath}.system`, value.system);
   }
+  // 上限由信任策略在合并前按层处理：未信任层越界忽略并告警，可信层截断并告警。
   if (value.maxSteps !== undefined) {
-    result.maxSteps = takeBoundedPositiveInteger(
-      layer,
-      `${fieldPath}.maxSteps`,
-      value.maxSteps,
-      MAX_AGENT_STEPS,
-    );
+    result.maxSteps = takePositiveInteger(layer, `${fieldPath}.maxSteps`, value.maxSteps);
   }
   if (value.maxTokens !== undefined) {
-    result.maxTokens = takeBoundedPositiveInteger(
-      layer,
-      `${fieldPath}.maxTokens`,
-      value.maxTokens,
-      MAX_AGENT_MAX_TOKENS,
-    );
+    result.maxTokens = takePositiveInteger(layer, `${fieldPath}.maxTokens`, value.maxTokens);
   }
   if (value.temperature !== undefined) {
     result.temperature = takeFiniteNumber(layer, `${fieldPath}.temperature`, value.temperature);
@@ -589,19 +576,6 @@ function takePositiveInteger(layer: ConfigLayer, fieldPath: string, value: unkno
     fail(layer, '必须是大于等于 1 的整数', { fieldPath });
   }
   return value;
-}
-
-function takeBoundedPositiveInteger(
-  layer: ConfigLayer,
-  fieldPath: string,
-  value: unknown,
-  maximum: number,
-): number {
-  const parsed = takePositiveInteger(layer, fieldPath, value);
-  if (parsed > maximum) {
-    fail(layer, `不能超过 ${maximum}`, { fieldPath });
-  }
-  return parsed;
 }
 
 function takeNonNegativeInteger(layer: ConfigLayer, fieldPath: string, value: unknown): number {

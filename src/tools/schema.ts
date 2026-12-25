@@ -9,6 +9,7 @@ export interface ValidationResult {
  * 按 JSON Schema 子集校验值：type、properties、required、items、enum、anyOf、oneOf、allOf、not、const、
  * $ref（本地 $defs / definitions 指针）、additionalProperties，以及常用数值 / 字符串约束。
  * 错误路径以 `$` 表示根值；未列出的关键字（如 format）按规范作为注解忽略。
+ * 无法解析 / 成环的 `$ref`、元组 `items` 与非法 `pattern` 按校验失败处理，不静默放行。
  */
 export function validateValue(schema: JsonSchema, value: unknown): ValidationResult {
   const errors: string[] = [];
@@ -24,10 +25,16 @@ function validateNode(
   root: JsonSchema,
   activeRefs: Set<string>,
 ): void {
-  const schema = resolveSchemaRef(rawSchema, root, activeRefs);
-  if (schema === undefined) {
+  if (!isRecord(rawSchema)) {
+    errors.push(`${path}: invalid schema`);
     return;
   }
+  const resolved = resolveSchemaRef(rawSchema, root, activeRefs);
+  if ('error' in resolved) {
+    errors.push(`${path}: ${resolved.error}`);
+    return;
+  }
+  const schema = resolved.schema;
 
   if (schema.type !== undefined && !matchesSchemaType(value, schema.type)) {
     errors.push(`${path}: expected ${formatTypes(schema.type)}, got ${describeType(value)}`);
@@ -98,10 +105,12 @@ function validateNode(
     }
   }
 
-  const items = schema.items;
-  if (Array.isArray(value) && items !== undefined) {
+  const items: unknown = schema.items;
+  if (Array.isArray(items)) {
+    errors.push(`${path}: tuple items schema is not supported`);
+  } else if (Array.isArray(value) && items !== undefined) {
     for (const [index, item] of value.entries()) {
-      validateNode(items, item, `${path}[${index}]`, errors, root, new Set());
+      validateNode(items as JsonSchema, item, `${path}[${index}]`, errors, root, new Set());
     }
   }
 
@@ -122,35 +131,45 @@ function validateNode(
     if (schema.maxLength !== undefined && length > schema.maxLength) {
       errors.push(`${path}: string is longer than maxLength ${schema.maxLength}`);
     }
-    if (schema.pattern !== undefined && !matchesPattern(value, schema.pattern)) {
-      errors.push(`${path}: string does not match pattern`);
+    if (schema.pattern !== undefined) {
+      const matched = matchesPattern(value, schema.pattern);
+      if (matched === undefined) {
+        errors.push(`${path}: invalid schema pattern ${JSON.stringify(schema.pattern)}`);
+      } else if (!matched) {
+        errors.push(`${path}: string does not match pattern`);
+      }
     }
   }
 }
 
+type SchemaRefResolution = { schema: JsonSchema } | { error: string };
+
 /**
  * 解析本地 `$ref`（`#/$defs/...` 或 `#/definitions/...`）。
- * 同一节点上的引用链出现环时返回 undefined，避免无限递归；跨节点递归 schema 仍可正常校验。
+ * 无法解析或同一节点上的引用链成环时返回错误；跨节点递归 schema 仍可正常校验。
  */
 function resolveSchemaRef(
   schema: JsonSchema,
   root: JsonSchema,
   activeRefs: Set<string>,
-): JsonSchema | undefined {
+): SchemaRefResolution {
   let current = schema;
   while (current.$ref !== undefined) {
     const ref = current.$ref;
+    if (typeof ref !== 'string') {
+      return { error: 'schema $ref must be a string' };
+    }
     if (activeRefs.has(ref)) {
-      return undefined;
+      return { error: `circular $ref "${ref}"` };
     }
     const target = resolveLocalRef(root, ref);
     if (target === undefined) {
-      return undefined;
+      return { error: `unresolvable $ref "${ref}"` };
     }
     activeRefs.add(ref);
     current = target;
   }
-  return current;
+  return { schema: current };
 }
 
 function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | undefined {
@@ -171,11 +190,14 @@ function resolveLocalRef(root: JsonSchema, ref: string): JsonSchema | undefined 
   return isRecord(current) ? (current as JsonSchema) : undefined;
 }
 
-function matchesPattern(value: string, pattern: string): boolean {
+function matchesPattern(value: string, pattern: unknown): boolean | undefined {
+  if (typeof pattern !== 'string') {
+    return undefined;
+  }
   try {
     return new RegExp(pattern).test(value);
   } catch {
-    return true;
+    return undefined;
   }
 }
 

@@ -153,7 +153,40 @@ test('本地 $ref / $defs 解析并校验引用目标', () => {
     $defs: { A: { $ref: '#/$defs/B' }, B: { $ref: '#/$defs/A' } },
     $ref: '#/$defs/A',
   };
-  assert.equal(validateValue(cyclic, 'anything').valid, true);
+  const cyclicResult = validateValue(cyclic, 'anything');
+  assert.equal(cyclicResult.valid, false);
+  assert.deepEqual(cyclicResult.errors, ['$: circular $ref "#/$defs/A"']);
+});
+
+test('无法解析的 $ref、元组 items 与非法 pattern 产生校验错误而非放行', () => {
+  const remote = validateValue({ $ref: 'https://example.com/s.json' }, { any: 1 });
+  assert.equal(remote.valid, false);
+  assert.deepEqual(remote.errors, ['$: unresolvable $ref "https://example.com/s.json"']);
+
+  const missing = validateValue({ $ref: '#/$defs/Missing' }, 'x');
+  assert.equal(missing.valid, false);
+  assert.deepEqual(missing.errors, ['$: unresolvable $ref "#/$defs/Missing"']);
+
+  const selfCycle = validateValue(
+    { $defs: { Node: { $ref: '#/$defs/Node' } }, $ref: '#/$defs/Node' },
+    'x',
+  );
+  assert.equal(selfCycle.valid, false);
+  assert.deepEqual(selfCycle.errors, ['$: circular $ref "#/$defs/Node"']);
+
+  const tupleItems = validateValue(
+    {
+      type: 'array',
+      items: [{ type: 'string' }, { type: 'number' }] as unknown as JsonSchema,
+    },
+    ['a', 1],
+  );
+  assert.equal(tupleItems.valid, false);
+  assert.deepEqual(tupleItems.errors, ['$: tuple items schema is not supported']);
+
+  const badPattern = validateValue({ type: 'string', pattern: '([' }, 'x');
+  assert.equal(badPattern.valid, false);
+  assert.deepEqual(badPattern.errors, ['$: invalid schema pattern "(["']);
 });
 
 test('additionalProperties、oneOf、not 与字符串约束参与校验', () => {

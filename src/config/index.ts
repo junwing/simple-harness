@@ -14,12 +14,30 @@ import { parseYamlConfig } from './parser.ts';
 import { applyProfile } from './profile.ts';
 import { resolveConfig } from './validate.ts';
 import type {
+  ConfigLayer,
   ConfigSourceInfo,
   ConfigWarning,
   LoadHarnessConfigOptions,
   NormalizedConfig,
   ResolvedConfig,
 } from './types.ts';
+
+// 成本与可用性上限：未信任层越界忽略并告警，可信层越界截断并告警。
+const MAX_AGENT_STEPS = 256;
+const MAX_AGENT_MAX_TOKENS = 128_000;
+const MAX_MODEL_RETRIES = 10;
+const MAX_RETRY_BASE_DELAY_MS = 30_000;
+
+const UNTRUSTED_MODEL_FIELDS = [
+  'baseUrl',
+  'apiKeyEnv',
+  'apiKey',
+  'maxTokensField',
+  'timeoutMs',
+  'maxRetries',
+  'retryBaseDelayMs',
+  'streamIdleTimeoutMs',
+] as const;
 
 export { ConfigError, formatLayerSource } from './errors.ts';
 export type { ConfigErrorCode, ConfigErrorOptions } from './errors.ts';
@@ -78,9 +96,11 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     const text = readConfigFile(layer);
     const parsed = parseYamlConfig(text, source);
     const normalized = normalizeLayer(parsed, layer, home);
-    if (isProjectControlledLayer(layer.layer) && !trustProject) {
+    const untrusted = isProjectControlledLayer(layer.layer) && !trustProject;
+    if (untrusted) {
       stripUntrustedLayerFields(normalized, warnings, ignoredProjectFields);
     }
+    applyLayerLimits(normalized, layer, untrusted, warnings, ignoredProjectFields);
     mergeConfigMap(merged, normalized as unknown as ConfigMap, source, layer.layer);
     sources.push({ layer: layer.layer, path: layer.filePath });
   }
@@ -108,8 +128,8 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
 }
 
 /**
- * 未信任仓库内配置层（project / local）时移除会改变密钥去向、网络去向或系统提示词的字段：
- * 模型 baseUrl / apiKeyEnv 与 agent.system（含 profile 内覆盖），并记录告警与忽略字段用于错误提示。
+ * 未信任仓库内配置层（project / local）时移除会改变密钥 / 网络去向、成本或系统提示词的字段：
+ * 模型连接与调参字段（含字面量 apiKey）与 agent.system（含 profile 内覆盖），并记录告警与忽略字段用于错误提示。
  */
 function stripUntrustedLayerFields(
   config: NormalizedConfig,
@@ -152,7 +172,7 @@ function stripUntrustedModels(
   }
   for (const [id, model] of Object.entries(config.models)) {
     let stripped = false;
-    for (const field of ['baseUrl', 'apiKeyEnv'] as const) {
+    for (const field of UNTRUSTED_MODEL_FIELDS) {
       if (model[field] === undefined) {
         continue;
       }
@@ -167,6 +187,117 @@ function stripUntrustedModels(
   if (Object.keys(config.models).length === 0) {
     delete config.models;
   }
+}
+
+interface LimitContext {
+  layer: ConfigLayer;
+  untrusted: boolean;
+  warnings: ConfigWarning[];
+  ignoredFields: Set<string>;
+}
+
+/** 按层来源处理成本 / 可用性上限：未信任层忽略越界值，可信层截断，二者均告警。 */
+function applyLayerLimits(
+  config: NormalizedConfig,
+  layer: ConfigLayer,
+  untrusted: boolean,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  const context: LimitContext = { layer, untrusted, warnings, ignoredFields };
+  if (config.agent !== undefined) {
+    applyAgentLimits(config.agent, 'agent', context);
+    if (Object.keys(config.agent).length === 0) {
+      delete config.agent;
+    }
+  }
+  if (config.profiles !== undefined) {
+    for (const [name, profile] of Object.entries(config.profiles)) {
+      if (profile.agent === undefined) {
+        continue;
+      }
+      applyAgentLimits(profile.agent, `profiles.${name}.agent`, context);
+      if (Object.keys(profile.agent).length === 0) {
+        delete profile.agent;
+      }
+    }
+  }
+  if (config.models === undefined) {
+    return;
+  }
+  for (const [id, model] of Object.entries(config.models)) {
+    const maxRetries = limitValue(
+      model.maxRetries,
+      MAX_MODEL_RETRIES,
+      `models.${id}.maxRetries`,
+      context,
+    );
+    if (maxRetries === undefined) {
+      delete model.maxRetries;
+    } else {
+      model.maxRetries = maxRetries;
+    }
+    const retryBaseDelayMs = limitValue(
+      model.retryBaseDelayMs,
+      MAX_RETRY_BASE_DELAY_MS,
+      `models.${id}.retryBaseDelayMs`,
+      context,
+    );
+    if (retryBaseDelayMs === undefined) {
+      delete model.retryBaseDelayMs;
+    } else {
+      model.retryBaseDelayMs = retryBaseDelayMs;
+    }
+  }
+}
+
+function applyAgentLimits(
+  agent: NonNullable<NormalizedConfig['agent']>,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  const maxSteps = limitValue(
+    agent.maxSteps,
+    MAX_AGENT_STEPS,
+    `${fieldPath}.maxSteps`,
+    context,
+  );
+  if (maxSteps === undefined) {
+    delete agent.maxSteps;
+  } else {
+    agent.maxSteps = maxSteps;
+  }
+  const maxTokens = limitValue(
+    agent.maxTokens,
+    MAX_AGENT_MAX_TOKENS,
+    `${fieldPath}.maxTokens`,
+    context,
+  );
+  if (maxTokens === undefined) {
+    delete agent.maxTokens;
+  } else {
+    agent.maxTokens = maxTokens;
+  }
+}
+
+function limitValue(
+  value: number | undefined,
+  maximum: number,
+  fieldPath: string,
+  context: LimitContext,
+): number | undefined {
+  if (value === undefined || value <= maximum) {
+    return value;
+  }
+  if (context.untrusted) {
+    recordIgnoredField(fieldPath, context.warnings, context.ignoredFields);
+    return undefined;
+  }
+  context.warnings.push({
+    code: 'CONFIG_VALUE_CLAMPED',
+    message: `${formatLayerSource(context.layer)} 中 ${fieldPath} 原值 ${value} 超过上限 ${maximum}，已截断为 ${maximum}`,
+  });
+  return maximum;
 }
 
 function stripUntrustedAgentSystem(

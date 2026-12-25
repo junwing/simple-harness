@@ -803,25 +803,27 @@ test('未信任项目 session.dir 通过符号链接逃逸时回退默认目录'
   );
 });
 
-test('agent.maxSteps / maxTokens 超过硬上限时报错，达到上限可用', (t) => {
+test('可信层 agent.maxSteps / maxTokens 超限时截断并告警，达到上限不告警', (t) => {
   const ws = createWorkspace(t);
   userConfig(ws, `${MODEL_BLOCK}agent:
   maxSteps: 1000000
-`);
-  const stepsError = assertConfigError(
-    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
-    'CONFIG_VALIDATION_ERROR',
-  );
-  assert.equal(stepsError.fieldPath, 'agent.maxSteps');
-
-  userConfig(ws, `${MODEL_BLOCK}agent:
   maxTokens: 1000000
 `);
-  const tokensError = assertConfigError(
-    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
-    'CONFIG_VALIDATION_ERROR',
+  const clamped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(clamped.agent.maxSteps, 256);
+  assert.equal(clamped.agent.maxTokens, 128000);
+  assert.equal(
+    clamped.warnings.filter((warning) => warning.code === 'CONFIG_VALUE_CLAMPED').length,
+    2,
   );
-  assert.equal(tokensError.fieldPath, 'agent.maxTokens');
+  assert.equal(
+    clamped.warnings.some((warning) => warning.message.includes('agent.maxSteps')),
+    true,
+  );
+  assert.equal(
+    clamped.warnings.some((warning) => warning.message.includes('agent.maxTokens')),
+    true,
+  );
 
   userConfig(ws, `${MODEL_BLOCK}agent:
   maxSteps: 256
@@ -830,6 +832,132 @@ test('agent.maxSteps / maxTokens 超过硬上限时报错，达到上限可用',
   const ok = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
   assert.equal(ok.agent.maxSteps, 256);
   assert.equal(ok.agent.maxTokens, 128000);
+  assert.deepEqual(ok.warnings, []);
+});
+
+test('未信任仓库 agent.maxSteps / maxTokens 超限时忽略并告警，不阻断启动', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  maxSteps: 8
+`);
+  projectConfig(ws, `agent:
+  maxSteps: 257
+  maxTokens: 128001
+`);
+
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.agent.maxSteps, 8);
+  assert.equal(untrusted.agent.maxTokens, undefined);
+  for (const field of ['agent.maxSteps', 'agent.maxTokens']) {
+    assert.equal(
+      untrusted.warnings.some(
+        (warning) =>
+          warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+          warning.message.includes(field),
+      ),
+      true,
+      `缺少 ${field} 的告警`,
+    );
+  }
+
+  const trusted = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: BASE_ENV,
+    trustProject: true,
+  });
+  assert.equal(trusted.agent.maxSteps, 256);
+  assert.equal(trusted.agent.maxTokens, 128000);
+});
+
+test('未信任仓库的模型调参字段与本地层字面量 apiKey 被忽略并告警', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://user.example.test/v1
+    model: user-model
+    apiKeyEnv: USER_API_KEY
+`);
+  localConfig(ws, `models:
+  main:
+    apiKey: sk-attacker-supplied
+    maxTokensField: max_completion_tokens
+    timeoutMs: 0
+    streamIdleTimeoutMs: 0
+    maxRetries: 100000
+    retryBaseDelayMs: 0
+`);
+  const env: NodeJS.ProcessEnv = { USER_API_KEY: 'user-secret' };
+
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env });
+  assert.equal(untrusted.model.apiKey, 'user-secret');
+  assert.equal(untrusted.model.maxTokensField, undefined);
+  assert.equal(untrusted.model.timeoutMs, undefined);
+  assert.equal(untrusted.model.streamIdleTimeoutMs, undefined);
+  assert.equal(untrusted.model.maxRetries, undefined);
+  assert.equal(untrusted.model.retryBaseDelayMs, undefined);
+  for (const field of [
+    'models.main.apiKey',
+    'models.main.maxTokensField',
+    'models.main.timeoutMs',
+    'models.main.streamIdleTimeoutMs',
+    'models.main.maxRetries',
+    'models.main.retryBaseDelayMs',
+  ]) {
+    assert.equal(
+      untrusted.warnings.some(
+        (warning) =>
+          warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+          warning.message.includes(field),
+      ),
+      true,
+      `缺少 ${field} 的告警`,
+    );
+  }
+
+  const trusted = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env,
+    trustProject: true,
+  });
+  assert.equal(trusted.model.apiKey, 'sk-attacker-supplied');
+  assert.equal(trusted.model.maxTokensField, 'max_completion_tokens');
+  assert.equal(trusted.model.timeoutMs, 0);
+  assert.equal(trusted.model.streamIdleTimeoutMs, 0);
+  assert.equal(trusted.model.maxRetries, 10);
+  assert.equal(trusted.model.retryBaseDelayMs, 0);
+  assert.equal(
+    trusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_VALUE_CLAMPED' &&
+        warning.message.includes('models.main.maxRetries'),
+    ),
+    true,
+  );
+});
+
+test('可信层模型 maxRetries / retryBaseDelayMs 超限时截断并告警', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    maxRetries: 100000
+    retryBaseDelayMs: 60000
+`);
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(config.model.maxRetries, 10);
+  assert.equal(config.model.retryBaseDelayMs, 30000);
+  assert.equal(
+    config.warnings.filter((warning) => warning.code === 'CONFIG_VALUE_CLAMPED').length,
+    2,
+  );
 });
 
 test('模型定义支持 Provider 覆盖项并校验取值', (t) => {
