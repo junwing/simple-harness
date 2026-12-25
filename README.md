@@ -87,7 +87,7 @@ pnpm start
 内置 Provider 类型：
 
 - `openai-compatible`：兼容 OpenAI Chat Completions 的流式响应（SSE）与工具调用格式，填写任意兼容服务地址即可。`o*` / `gpt-5*` 模型自动使用 `max_completion_tokens`，其余使用 `max_tokens`；可用模型配置项 `maxTokensField` 显式覆盖。
-- `anthropic`：Anthropic Messages API，`baseUrl` 例如 `https://api.anthropic.com/v1`，`apiKeyEnv: ANTHROPIC_API_KEY`；system、tools 与最近的消息末尾块默认启用提示缓存（最多 4 个断点），`usage` 会回传缓存读写 token。
+- `anthropic`：Anthropic Messages API，`baseUrl` 例如 `https://api.anthropic.com/v1`，`apiKeyEnv: ANTHROPIC_API_KEY`；system、tools 与最近的消息末尾块默认启用提示缓存（最多 4 个断点），`usage` 会回传缓存读写 token（静态前缀低于最小可缓存长度时缓存不生效；判断命中可看 `usage.cacheReadInputTokens > 0`）。
 
 两类 Provider 默认等待响应头超时 60s、流式响应相邻事件空闲超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（带 ±25% 抖动，409 不重试）。可在模型定义中配置 `timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（`<= 0` 禁用）。
 

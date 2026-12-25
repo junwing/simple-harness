@@ -235,7 +235,7 @@ export interface Provider {
 - 流式细节（SSE 解析、工具调用参数分片累积、错误码映射）全部封装在具体 Provider 内；Agent 只消费规范化的 `ProviderEvent` 流，不感知厂商格式。
 - 内置实现：`OpenAICompatibleProvider`（Chat Completions）与 `AnthropicProvider`（Messages API），配置 `baseUrl`、`apiKey`、`model`，`fetch` 可注入以便测试；SSE 解析共享根目录 `sse.ts`。非 2xx 响应抛出 `ProviderError`（包含状态码与截断后的响应体）；任何日志与错误信息都不得包含 API key。
 - 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）。
-- OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。
+- OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。注意静态前缀低于最小可缓存长度（Sonnet / Opus 1024 token、Haiku 2048 token）时 `cache_control` 为 no-op；验证缓存命中应检查 `usage.cacheReadInputTokens > 0`。
 - `ProviderRegistry` 按模型 `type` 创建实例，并透传模型定义中的 `maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
 
 ### 4.4 Session
