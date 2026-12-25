@@ -1,4 +1,5 @@
 import { ProviderError } from '../errors.ts';
+import { clampTimerDelay } from '../timers.ts';
 
 export interface FetchWithRetryOptions {
   fetchImpl: typeof fetch;
@@ -24,7 +25,9 @@ export async function fetchWithRetry(
   init: RequestInit,
   options: FetchWithRetryOptions,
 ): Promise<Response> {
-  const { fetchImpl, signal, timeoutMs, maxRetries, retryBaseDelayMs } = options;
+  const { fetchImpl, signal, maxRetries, retryBaseDelayMs } = options;
+  // 超过 setTimeout 32 位上限的值会被 Node 钳成 1 ms，这里统一收敛并用于错误信息。
+  const timeoutMs = clampTimerDelay(options.timeoutMs);
   for (let attempt = 0; ; attempt += 1) {
     signal?.throwIfAborted();
     const controller = new AbortController();
@@ -109,7 +112,8 @@ export async function* withIdleTimeout<T>(
   source: AsyncIterable<T>,
   options: IdleTimeoutOptions,
 ): AsyncGenerator<T> {
-  if (options.idleTimeoutMs <= 0) {
+  const idleTimeoutMs = clampTimerDelay(options.idleTimeoutMs);
+  if (idleTimeoutMs <= 0) {
     yield* source;
     return;
   }
@@ -128,11 +132,11 @@ export async function* withIdleTimeout<T>(
               timedOut = true;
               reject(
                 new ProviderError(
-                  `Model stream idle timeout after ${options.idleTimeoutMs} ms`,
+                  `Model stream idle timeout after ${idleTimeoutMs} ms`,
                   { code: 'PROVIDER_TIMEOUT' },
                 ),
               );
-            }, options.idleTimeoutMs);
+            }, idleTimeoutMs);
           }),
         ]);
       } catch (error) {
@@ -177,8 +181,8 @@ function parseRetryAfter(value: string | null): number | undefined {
 
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
-  // 非有限值会被 setTimeout 警告并钳成 1ms，这里统一按 0ms 处理。
-  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  // 非有限值或超上限值会被 setTimeout 警告并钳成 1ms，这里统一收敛到安全范围。
+  const safeMs = clampTimerDelay(ms);
   return new Promise<void>((resolve, reject) => {
     let timer: NodeJS.Timeout | undefined;
     const onAbort = (): void => {

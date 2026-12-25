@@ -12,12 +12,14 @@ import type { ConfigMap } from './merge.ts';
 import { normalizeLayer } from './normalize.ts';
 import { parseYamlConfig } from './parser.ts';
 import { applyProfile } from './profile.ts';
+import { MAX_TIMER_DELAY_MS } from '../timers.ts';
 import { resolveConfig } from './validate.ts';
 import type {
   ConfigLayer,
   ConfigSourceInfo,
   ConfigWarning,
   LoadHarnessConfigOptions,
+  McpConfig,
   NormalizedConfig,
   ResolvedConfig,
 } from './types.ts';
@@ -93,10 +95,23 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
   const ignoredProjectFields = new Set<string>();
   for (const layer of discovery.layers) {
     const source = formatLayerSource(layer);
-    const text = readConfigFile(layer);
-    const parsed = parseYamlConfig(text, source);
-    const normalized = normalizeLayer(parsed, layer, home);
+    // 信任判定必须先于解析与归一化：未信任仓库不能靠写错配置阻断启动。
     const untrusted = isProjectControlledLayer(layer.layer) && !trustProject;
+    let normalized: NormalizedConfig;
+    try {
+      const text = readConfigFile(layer);
+      const parsed = parseYamlConfig(text, source);
+      normalized = normalizeLayer(parsed, layer, home, { untrusted });
+    } catch (cause) {
+      if (!untrusted) {
+        throw cause;
+      }
+      warnings.push({
+        code: 'CONFIG_UNTRUSTED_PROJECT_SKIPPED',
+        message: `未信任项目配置无法解析或校验失败，已跳过该层：${errorMessage(cause)}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      });
+      continue;
+    }
     if (untrusted) {
       stripUntrustedLayerFields(normalized, warnings, ignoredProjectFields);
     }
@@ -213,15 +228,16 @@ function applyLayerLimits(
   }
   if (config.profiles !== undefined) {
     for (const [name, profile] of Object.entries(config.profiles)) {
-      if (profile.agent === undefined) {
-        continue;
+      if (profile.agent !== undefined) {
+        applyAgentLimits(profile.agent, `profiles.${name}.agent`, context);
+        if (Object.keys(profile.agent).length === 0) {
+          delete profile.agent;
+        }
       }
-      applyAgentLimits(profile.agent, `profiles.${name}.agent`, context);
-      if (Object.keys(profile.agent).length === 0) {
-        delete profile.agent;
-      }
+      applyMcpLimits(profile.mcp, `profiles.${name}.mcp`, context);
     }
   }
+  applyMcpLimits(config.mcp, 'mcp', context);
   if (config.models === undefined) {
     return;
   }
@@ -248,6 +264,41 @@ function applyLayerLimits(
     } else {
       model.retryBaseDelayMs = retryBaseDelayMs;
     }
+    applyTimeoutLimit(model, 'timeoutMs', `models.${id}.timeoutMs`, context);
+    applyTimeoutLimit(
+      model,
+      'streamIdleTimeoutMs',
+      `models.${id}.streamIdleTimeoutMs`,
+      context,
+    );
+  }
+}
+
+/** 超时值同样不能超过 setTimeout 的 32 位上限，否则会被 Node 钳成 1 ms。 */
+function applyTimeoutLimit(
+  holder: { timeoutMs?: number; streamIdleTimeoutMs?: number },
+  field: 'timeoutMs' | 'streamIdleTimeoutMs',
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  const limited = limitValue(holder[field], MAX_TIMER_DELAY_MS, fieldPath, context);
+  if (limited === undefined) {
+    delete holder[field];
+  } else {
+    holder[field] = limited;
+  }
+}
+
+function applyMcpLimits(
+  mcp: McpConfig | undefined,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  if (mcp?.servers === undefined) {
+    return;
+  }
+  for (const [id, server] of Object.entries(mcp.servers)) {
+    applyTimeoutLimit(server, 'timeoutMs', `${fieldPath}.servers.${id}.timeoutMs`, context);
   }
 }
 
@@ -330,4 +381,8 @@ export function redactConfig(config: ResolvedConfig): ResolvedConfig {
   const clone = structuredClone(config);
   clone.model = { ...clone.model, apiKey: '***' };
   return clone;
+}
+
+function errorMessage(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
 }

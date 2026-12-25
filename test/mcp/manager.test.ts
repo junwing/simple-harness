@@ -163,6 +163,88 @@ test('McpManager 对超时的非必需服务告警并清理进程', async (t) =>
   await manager.close();
 });
 
+test('McpManager 跳过 inputSchema 形态无效的 MCP 工具并告警', async () => {
+  const warnings: string[] = [];
+  const fakeFetch = (async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'initialize') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock' } },
+      });
+    }
+    if (body.method === 'notifications/initialized') {
+      return new Response(null, { status: 202 });
+    }
+    if (body.method === 'tools/list') {
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: {
+          tools: [
+            { name: 'ok', description: '', inputSchema: { type: 'object' } },
+            {
+              name: 'tuple',
+              description: '',
+              inputSchema: { type: 'array', items: [{ type: 'string' }] },
+            },
+          ],
+        },
+      });
+    }
+    return new Response('unexpected', { status: 400 });
+  }) satisfies typeof fetch;
+
+  const tools = new ToolRegistry();
+  const manager = new McpManager({ fetch: fakeFetch, warn: (message) => warnings.push(message) });
+  await manager.start(
+    {
+      servers: {
+        remote: {
+          transport: 'http',
+          args: [],
+          env: {},
+          url: 'https://mcp.example.test/rpc',
+          headersEnv: {},
+          enabled: true,
+          required: true,
+          timeoutMs: 1000,
+        },
+      },
+    },
+    tools,
+  );
+
+  assert.deepEqual(
+    tools.list().map((tool) => tool.name),
+    ['mcp__remote__ok'],
+  );
+  assert.equal(warnings.some((message) => message.includes('inputSchema 无效')), true);
+  await manager.close();
+});
+
+test('HttpTransport 超大的 timeoutMs 不会被 setTimeout 钳成 1ms', async () => {
+  const fakeFetch = (async (_input, init) => {
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (body.method === 'initialize') {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return Response.json({
+        jsonrpc: '2.0',
+        id: body.id,
+        result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock' } },
+      });
+    }
+    return new Response(null, { status: 202 });
+  }) satisfies typeof fetch;
+
+  const client = new McpClient(
+    new HttpTransport({ url: 'https://mcp.example.test/rpc', fetch: fakeFetch }),
+  );
+  await client.initialize(3_000_000_000);
+  await client.close();
+});
+
 test('McpManager 通过 HTTP 发送 JSON-RPC、处理会话头与 headersEnv', async () => {
   interface Captured {
     url: string;

@@ -295,8 +295,21 @@ test('项目信任仅能通过显式选项或环境变量授予，项目 YAML �
   assert.equal(trustedByEnv.trustProject, true);
 
   projectConfig(ws, `${MODEL_BLOCK}trustProject: true\n`);
+  // 未信任时该层因未知字段被跳过并告警，不能把 trustProject 当作自授权。
+  const skipped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(skipped.trustProject, false);
+  assert.equal(
+    skipped.warnings.some((warning) => warning.code === 'CONFIG_UNTRUSTED_PROJECT_SKIPPED'),
+    true,
+  );
   assertConfigError(
-    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    () =>
+      loadHarnessConfig({
+        cwd: ws.project,
+        home: ws.home,
+        env: BASE_ENV,
+        trustProject: true,
+      }),
     'CONFIG_UNKNOWN_KEY',
   );
 });
@@ -457,13 +470,7 @@ test('profile 不存在或在 profile 中定义 models 时给出明确错误', (
   );
   assert.match(missingDefault.message, /default/);
 
-  projectConfig(ws, `models:
-  main:
-    type: openai-compatible
-    baseUrl: https://example.test/v1
-    model: test-model
-    apiKeyEnv: TEST_API_KEY
-profiles:
+  userConfig(ws, `${MODEL_BLOCK}profiles:
   bad:
     models:
       nested:
@@ -509,7 +516,7 @@ models:
   assert.equal(incomplete.fieldPath, 'models.main.baseUrl');
 });
 
-test('密钥：apiKeyEnv 缺失与项目层明文 apiKey 被拒绝', (t) => {
+test('密钥：apiKeyEnv 缺失与明文 apiKey 在未信任层忽略、受信任项目层拒绝', (t) => {
   const ws = createWorkspace(t);
   userConfig(ws, MODEL_BLOCK);
 
@@ -524,8 +531,27 @@ test('密钥：apiKeyEnv 缺失与项目层明文 apiKey 被拒绝', (t) => {
   main:
     apiKey: leaked-secret
 `);
+  // 未信任项目层的明文密钥不阻断启动，按信任闸门忽略并告警。
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.model.apiKey, 'secret-key');
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('models.main.apiKey'),
+    ),
+    true,
+  );
+
+  // 受信任的项目层仍禁止明文 apiKey，防止误提交。
   const inProject = assertConfigError(
-    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    () =>
+      loadHarnessConfig({
+        cwd: ws.project,
+        home: ws.home,
+        env: BASE_ENV,
+        trustProject: true,
+      }),
     'CONFIG_SECRET_IN_PROJECT',
   );
   assert.equal(inProject.fieldPath, 'models.main.apiKey');
@@ -957,6 +983,104 @@ models:
   assert.equal(
     config.warnings.filter((warning) => warning.code === 'CONFIG_VALUE_CLAMPED').length,
     2,
+  );
+});
+
+test('超时字段超过 setTimeout 上限时按层截断或忽略并告警', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    timeoutMs: 3000000000
+    streamIdleTimeoutMs: 3000000000
+mcp:
+  servers:
+    fs:
+      transport: stdio
+      command: node
+      timeoutMs: 3000000000
+`);
+  const trusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(trusted.model.timeoutMs, 2_147_483_647);
+  assert.equal(trusted.model.streamIdleTimeoutMs, 2_147_483_647);
+  assert.equal(trusted.mcp.servers.fs?.timeoutMs, 2_147_483_647);
+  assert.equal(
+    trusted.warnings.filter((warning) => warning.code === 'CONFIG_VALUE_CLAMPED').length,
+    3,
+  );
+
+  userConfig(ws, MODEL_BLOCK);
+  projectConfig(ws, `mcp:
+  servers:
+    remote:
+      transport: http
+      url: https://mcp.example.test/rpc
+      timeoutMs: 3000000000
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.mcp.servers.remote?.timeoutMs, undefined);
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('mcp.servers.remote.timeoutMs'),
+    ),
+    true,
+  );
+});
+
+test('未信任仓库的结构错误只跳过该层并告警，可信层仍报错', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  const cases: Array<{ name: string; content: string }> = [
+    { name: '未知字段', content: 'agent:\n  maxStpes: 1\n' },
+    { name: '负数 maxSteps', content: 'agent:\n  maxSteps: -1\n' },
+    { name: '非整数 maxSteps', content: 'agent:\n  maxSteps: 1.5\n' },
+    { name: '不支持的版本', content: 'version: 2\n' },
+    { name: 'YAML 语法错误', content: 'models: [\n' },
+  ];
+  for (const item of cases) {
+    projectConfig(ws, item.content);
+    const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+    assert.equal(config.model.baseUrl, 'https://example.test/v1', item.name);
+    assert.equal(config.model.apiKey, 'secret-key', item.name);
+    assert.equal(
+      config.warnings.some(
+        (warning) =>
+          warning.code === 'CONFIG_UNTRUSTED_PROJECT_SKIPPED' &&
+          warning.message.includes('未信任项目配置'),
+      ),
+      true,
+      `${item.name} 缺少跳过告警`,
+    );
+    assert.equal(
+      config.sources.some((source) => source.layer === 'project'),
+      false,
+      `${item.name} 不应把被跳过的层计入 sources`,
+    );
+  }
+
+  // 未信任 local 层与 project 层同等处理
+  projectConfig(ws, 'agent:\n  maxStpes: 1\n');
+  localConfig(ws, 'version: 2\n');
+  const bothSkipped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(bothSkipped.model.apiKey, 'secret-key');
+  assert.equal(
+    bothSkipped.warnings.filter(
+      (warning) => warning.code === 'CONFIG_UNTRUSTED_PROJECT_SKIPPED',
+    ).length,
+    2,
+  );
+
+  // 可信层（用户级）的同类结构错误仍阻断启动
+  userConfig(ws, 'models: [\n');
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_PARSE_ERROR',
   );
 });
 

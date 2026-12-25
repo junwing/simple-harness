@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { validateValue } from '../../src/tools/schema.ts';
+import { validateSchema, validateValue } from '../../src/tools/schema.ts';
 import type { JsonSchema } from '../../src/types.ts';
 
 test('校验基础类型并报告实际类型', () => {
@@ -187,6 +187,58 @@ test('无法解析的 $ref、元组 items 与非法 pattern 产生校验错误�
   const badPattern = validateValue({ type: 'string', pattern: '([' }, 'x');
   assert.equal(badPattern.valid, false);
   assert.deepEqual(badPattern.errors, ['$: invalid schema pattern "(["']);
+});
+
+test('validateSchema 在注册前静态发现会导致调用必然失败的 schema 缺陷', () => {
+  assert.deepEqual(
+    validateSchema({ type: 'object', properties: { name: { type: 'string' } } }),
+    [],
+  );
+  // 跨节点递归 schema 合法，不应误报为成环
+  assert.deepEqual(
+    validateSchema({
+      type: 'object',
+      properties: { root: { $ref: '#/$defs/Node' } },
+      $defs: {
+        Node: {
+          type: 'object',
+          properties: { next: { $ref: '#/$defs/Node' } },
+        },
+      },
+    }),
+    [],
+  );
+  assert.equal(
+    validateSchema({ type: 'array', items: [{ type: 'string' }] as unknown as JsonSchema }).some(
+      (error) => error.includes('tuple items'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ $ref: 'https://example.com/s.json' }).some((error) =>
+      error.includes('unresolvable $ref'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ $defs: { A: { $ref: '#/$defs/A' } }, $ref: '#/$defs/A' }).some((error) =>
+      error.includes('circular $ref'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({ type: 'string', pattern: '([' }).some((error) =>
+      error.includes('invalid schema pattern'),
+    ),
+    true,
+  );
+  assert.equal(
+    validateSchema({
+      type: 'object',
+      properties: { any: { anyOf: [{ type: 'string', pattern: '([' }] } },
+    }).some((error) => error.includes('invalid schema pattern')),
+    true,
+  );
 });
 
 test('additionalProperties、oneOf、not 与字符串约束参与校验', () => {

@@ -2,6 +2,7 @@ import type { ResolvedMcpConfig, ResolvedMcpServerConfig } from '../config/types
 import { HarnessError } from '../errors.ts';
 import type { ToolDefinition } from '../types.ts';
 import { ToolRegistry, isValidToolName } from '../tools/registry.ts';
+import { validateSchema } from '../tools/schema.ts';
 import { McpClient } from './client.ts';
 import { HttpTransport } from './http.ts';
 import { errorMessage } from './protocol.ts';
@@ -170,6 +171,13 @@ export class McpManager {
         if (!isValidToolName(toolDefinition.name)) {
           this.warn(
             `MCP 工具名 "${toolDefinition.name}" 不符合模型要求（仅允许 1-64 位字母、数字、下划线与连字符），已跳过`,
+          );
+          continue;
+        }
+        const schemaErrors = validateSchema(tool.inputSchema);
+        if (schemaErrors.length > 0) {
+          this.warn(
+            `MCP 工具 "${toolDefinition.name}" 的 inputSchema 无效（${schemaErrors[0]}），已跳过`,
           );
           continue;
         }

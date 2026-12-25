@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { HarnessError } from '../errors.ts';
+import { clampTimerDelay } from '../timers.ts';
 import { errorMessage, extractJsonRpcResult, isRecord } from './protocol.ts';
 import type { McpTransport } from './types.ts';
 
@@ -161,16 +162,17 @@ export class StdioTransport implements McpTransport {
         },
       });
       signal?.addEventListener('abort', onAbort, { once: true });
-      if (timeoutMs !== undefined && timeoutMs > 0) {
+      const effectiveTimeoutMs = timeoutMs === undefined ? 0 : clampTimerDelay(timeoutMs);
+      if (effectiveTimeoutMs > 0) {
         timer = setTimeout(() => {
           this.pending
             .get(id)
             ?.reject(
-              new HarnessError(`MCP 请求 "${method}" 超时（${timeoutMs} ms）`, {
+              new HarnessError(`MCP 请求 "${method}" 超时（${effectiveTimeoutMs} ms）`, {
                 code: 'MCP_TIMEOUT',
               }),
             );
-        }, timeoutMs);
+        }, effectiveTimeoutMs);
       }
       try {
         this.child.stdin.write(`${JSON.stringify(payload)}\n`);

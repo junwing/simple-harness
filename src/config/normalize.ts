@@ -126,11 +126,21 @@ const MCP_SERVER_SCHEMA: JsonSchema = {
   },
 };
 
+export interface NormalizeLayerOptions {
+  /** 未信任的项目 / 本地层：结构上允许字面量 apiKey 通过，交由信任闸门剥离并告警。 */
+  untrusted?: boolean;
+}
+
 /**
  * 单层归一化：清理 null、校验结构与字段类型、落实密钥策略，
  * 并把路径字段按该层基准目录转为绝对路径。
  */
-export function normalizeLayer(input: unknown, layer: ConfigLayer, home: string): NormalizedConfig {
+export function normalizeLayer(
+  input: unknown,
+  layer: ConfigLayer,
+  home: string,
+  options: NormalizeLayerOptions = {},
+): NormalizedConfig {
   const cleaned = stripNullValues(input);
   if (!isRecord(cleaned)) {
     fail(layer, '配置根节点必须是对象');
@@ -155,7 +165,7 @@ export function normalizeLayer(input: unknown, layer: ConfigLayer, home: string)
     result.model = takeNonEmptyString(layer, 'model', cleaned.model);
   }
   if (cleaned.models !== undefined) {
-    result.models = normalizeModels(layer, cleaned.models);
+    result.models = normalizeModels(layer, cleaned.models, options.untrusted ?? false);
   }
   if (cleaned.profiles !== undefined) {
     result.profiles = normalizeProfiles(layer, cleaned.profiles, home);
@@ -175,7 +185,11 @@ export function normalizeLayer(input: unknown, layer: ConfigLayer, home: string)
   return result;
 }
 
-function normalizeModels(layer: ConfigLayer, value: unknown): Record<string, ModelConfig> {
+function normalizeModels(
+  layer: ConfigLayer,
+  value: unknown,
+  untrusted: boolean,
+): Record<string, ModelConfig> {
   if (!isRecord(value)) {
     fail(layer, 'models 必须是对象', { fieldPath: 'models' });
   }
@@ -191,7 +205,9 @@ function normalizeModels(layer: ConfigLayer, value: unknown): Record<string, Mod
     }
     checkUnknownKeys(layer, fieldPath, rawEntry, MODEL_KEYS);
     assertSchema(layer, fieldPath, MODEL_SCHEMA, rawEntry);
-    if (!layer.allowLiteralSecret && Object.hasOwn(rawEntry, 'apiKey')) {
+    // 未信任层的明文 apiKey 留给信任闸门剥离并告警，避免一行配置阻断启动；
+    // 受信任的项目层仍禁止明文 apiKey，从机制上防止误提交。
+    if (!layer.allowLiteralSecret && !untrusted && Object.hasOwn(rawEntry, 'apiKey')) {
       fail(layer, '该配置层禁止明文 apiKey，请改用 apiKeyEnv', {
         code: 'CONFIG_SECRET_IN_PROJECT',
         fieldPath: `${fieldPath}.apiKey`,

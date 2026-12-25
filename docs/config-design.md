@@ -177,7 +177,7 @@ mcp:
 
 未知字段一律报 `CONFIG_UNKNOWN_KEY` 并给出字段路径（防止拼写错误被静默吞掉）；结构性错误在单层校验阶段报出，引用类错误在 Resolve 阶段报出。
 
-成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000。可信层（用户级、显式 `--config`、受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`），均不阻断启动。
+成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被静默钳成 1 ms）。可信层（用户级、显式 `--config`、受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`），均不阻断启动。
 
 ### 3.4 路径、密钥与归一化规则
 
@@ -196,10 +196,10 @@ mcp:
 **密钥策略**：
 
 1. 首选 `apiKeyEnv: VAR_NAME`：配置层只记录变量名，Resolve 阶段从注入的 env（默认 `process.env`）读取实际值。
-2. 字面量 `apiKey` 仅允许出现在用户级与本地覆盖层；**项目级出现 `apiKey` 直接报 `CONFIG_SECRET_IN_PROJECT`**，从机制上防止误提交；未信任仓库的本地覆盖层虽在结构上允许字面量，但会在信任闸门阶段被剥离并告警，避免静默覆盖用户自身密钥。
+2. 字面量 `apiKey` 仅允许出现在用户级与本地覆盖层；**受信任的项目级出现 `apiKey` 报 `CONFIG_SECRET_IN_PROJECT`**，从机制上防止误提交；未信任项目 / 本地层（包括仓库内的 `.harness/config.local.yaml`）虽在结构上允许字面量，但会在信任闸门阶段被剥离并告警，避免一行配置阻断启动或静默覆盖用户自身密钥。
 3. 解析顺序：字面量 `apiKey` > `apiKeyEnv` 指向的环境变量 > `HARNESS_API_KEY` 兜底（仅当模型条目未声明前两者时，避免破坏多模型各自密钥）；缺失时报 `CONFIG_SECRET_MISSING`（指明模型 id 与变量名）。
 4. 解析出的密钥仅保存在内存中的 `ResolvedConfig`；提供统一的脱敏序列化用于日志与错误输出，一律显示为 `***`，校验报错不回显该字段的值。
-5. 信任边界：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为仓库可以提交自己的 `config.local.yaml`）在未显式信任时：`models.*` 的 `baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs` 与 `agent.system`（含 profile 覆盖）在合并阶段被移除并告警（可通过 `--trust-project` 或 `HARNESS_TRUST_PROJECT=true` 信任）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；`session.dir` 不得越出 `projectRoot`（按 `realpath` 比较，拒绝符号链接逃逸），越界回退默认目录并告警；仓库内 `skills.dirs` 整体跳过加载；来自这两层的 MCP 服务标记 `fromProject` 并需信任后才连接。
+5. 信任边界：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为仓库可以提交自己的 `config.local.yaml`）在未显式信任时：`models.*` 的 `baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs` 与 `agent.system`（含 profile 覆盖）在合并阶段被移除并告警（可通过 `--trust-project` 或 `HARNESS_TRUST_PROJECT=true` 信任）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；YAML 解析或结构校验失败时丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；`session.dir` 不得越出 `projectRoot`（按 `realpath` 比较，拒绝符号链接逃逸），越界回退默认目录并告警；仓库内 `skills.dirs` 整体跳过加载；来自这两层的 MCP 服务标记 `fromProject` 并需信任后才连接。
 
 **环境变量覆盖映射**（保持与现有 [cli.ts](../src/cli.ts) 用法兼容）：
 
@@ -294,7 +294,7 @@ export interface ResolvedConfig {
 
 1. **Discovery**：按 3.1 得到有序文件层（低 → 高），并确定每层的 root 与是否允许字面量密钥。
 2. **Parser**：`yaml.parseDocument(text, { version: '1.2', uniqueKeys: true, prettyErrors: true, maxAliasCount: 100, merge: true })` 解析；收集 YAML errors（映射 `line/pos` → 行列号），拒绝自定义标签；对解析结果做 `toJS()` 前检查 size / alias 上限。仅此文件 import `yaml`。
-3. **单层归一化**：结构校验（复用 `validateValue` 做类型层校验，再叠加手写语义校验：枚举、必填组合、profile 禁止字段、项目层禁止 `apiKey`）；把所有路径字段按层 root 绝对化；空层直接跳过。
+3. **单层归一化**：结构校验（复用 `validateValue` 做类型层校验，再叠加手写语义校验：枚举、必填组合、profile 禁止字段、受信任项目层禁止 `apiKey`）；把所有路径字段按层 root 绝对化；空层直接跳过。未信任的 project / local 层先判定信任再解析，解析或校验失败时跳过该层并告警。
 4. **Merge**：按 3.2 规则由低到高合并，输出普通对象 + origin map。
 5. **Env Overlay**：按 3.4 映射生成最高文件之上的覆盖层（不改变文件层来源信息）。
 6. **Profile**：按解析顺序选定 profile，叠加其 `model` / `agent` / `session` / `skills` / `mcp`，解析活动模型 id 并校验引用存在。

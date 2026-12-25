@@ -219,6 +219,36 @@ name: bad-tools
   );
 });
 
+test('SkillRegistry 跳过 inputSchema 形态无效的工具并告警', async (t) => {
+  const root = createTempDir(t);
+  writeSkill(
+    root,
+    'schema-check',
+    `---
+name: schema-check
+---
+提示词。
+`,
+    `export const tools = [
+  { name: 'ok', inputSchema: { type: 'object' }, execute: () => 'ok' },
+  { name: 'tuple', inputSchema: { type: 'array', items: [{ type: 'string' }] }, execute: () => 'tuple' },
+  { name: 'bad-pattern', inputSchema: { type: 'string', pattern: '([' }, execute: () => 'bad' },
+  { name: 'remote-ref', inputSchema: { $ref: 'https://example.com/s.json' }, execute: () => 'remote' },
+];
+`,
+  );
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([root]));
+
+  assert.deepEqual(
+    contributions.tools.map((tool) => tool.name),
+    ['skill__schema-check__ok'],
+  );
+  assert.equal(warnings.filter((message) => message.includes('inputSchema 无效')).length, 3);
+});
+
 test('未信任 Skills 目录整体跳过：不注入提示词也不导入 tools.mjs', async (t) => {
   const root = createTempDir(t);
   const marker = path.join(root, 'imported.marker');

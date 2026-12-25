@@ -6,6 +6,7 @@ import { parseYamlConfig } from '../config/parser.ts';
 import type { ResolvedSkillsConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
 import { isValidToolName } from '../tools/registry.ts';
+import { validateSchema } from '../tools/schema.ts';
 import type { JsonSchema, ToolContext, ToolDefinition } from '../types.ts';
 import type {
   SkillContributions,
@@ -243,11 +244,18 @@ function adaptSkillTool(
     warn(`Skill 工具 "${rawTool.name}" 的 inputSchema 必须是对象，已跳过：${toolsPath}`);
     return undefined;
   }
+  const inputSchema = (rawTool.inputSchema ?? { type: 'object' }) as JsonSchema;
+  const schemaErrors = validateSchema(inputSchema);
+  if (schemaErrors.length > 0) {
+    warn(
+      `Skill 工具 "${rawTool.name}" 的 inputSchema 无效（${schemaErrors[0]}），已跳过：${toolsPath}`,
+    );
+    return undefined;
+  }
   const execute = rawTool.execute as (
     input: unknown,
     context: ToolContext,
   ) => Promise<unknown> | unknown;
-  const inputSchema = (rawTool.inputSchema ?? { type: 'object' }) as JsonSchema;
   const fullName = `skill__${skill.name}__${rawTool.name}`;
   if (!isValidToolName(fullName)) {
     warn(

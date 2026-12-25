@@ -1,4 +1,5 @@
 import { HarnessError } from '../errors.ts';
+import { clampTimerDelay } from '../timers.ts';
 import { parseSse } from '../sse.ts';
 import { errorMessage, extractJsonRpcResult, isRecord } from './protocol.ts';
 import type { McpTransport } from './types.ts';
@@ -192,15 +193,18 @@ async function withTimeout<T>(
   timeoutMs: number | undefined,
   controller: AbortController,
 ): Promise<T> {
-  if (timeoutMs === undefined || timeoutMs <= 0) {
+  const effectiveTimeoutMs = timeoutMs === undefined ? 0 : clampTimerDelay(timeoutMs);
+  if (effectiveTimeoutMs <= 0) {
     return work;
   }
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
-      reject(new HarnessError(`MCP 请求超时（${timeoutMs} ms）`, { code: 'MCP_TIMEOUT' }));
-    }, timeoutMs);
+      reject(
+        new HarnessError(`MCP 请求超时（${effectiveTimeoutMs} ms）`, { code: 'MCP_TIMEOUT' }),
+      );
+    }, effectiveTimeoutMs);
   });
   try {
     return await Promise.race([work, timeout]);

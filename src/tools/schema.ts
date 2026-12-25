@@ -17,6 +17,77 @@ export function validateValue(schema: JsonSchema, value: unknown): ValidationRes
   return { valid: errors.length === 0, errors };
 }
 
+/**
+ * 注册期静态检查 schema 形态：提前暴露会让任何入参都校验失败的缺陷
+ * （元组 items、无法解析或成环的 $ref、非法 pattern 等），避免工具注册成功后每次调用必然失败。
+ */
+export function validateSchema(schema: JsonSchema): string[] {
+  const errors: string[] = [];
+  checkSchemaNode(schema, schema, '$', errors, new Set());
+  return errors;
+}
+
+function checkSchemaNode(
+  rawSchema: unknown,
+  root: JsonSchema,
+  path: string,
+  errors: string[],
+  visited: Set<object>,
+): void {
+  if (!isRecord(rawSchema)) {
+    errors.push(`${path}: invalid schema`);
+    return;
+  }
+  if (visited.has(rawSchema)) {
+    return;
+  }
+  visited.add(rawSchema);
+
+  const resolved = resolveSchemaRef(rawSchema as JsonSchema, root, new Set());
+  if ('error' in resolved) {
+    errors.push(`${path}: ${resolved.error}`);
+    return;
+  }
+  const schema = resolved.schema;
+  if (schema !== rawSchema) {
+    if (visited.has(schema)) {
+      return;
+    }
+    visited.add(schema);
+  }
+
+  if (Array.isArray(schema.items)) {
+    errors.push(`${path}: tuple items schema is not supported`);
+  } else if (schema.items !== undefined) {
+    checkSchemaNode(schema.items, root, `${path}.items`, errors, visited);
+  }
+
+  if (schema.pattern !== undefined && matchesPattern('', schema.pattern) === undefined) {
+    errors.push(`${path}: invalid schema pattern ${JSON.stringify(schema.pattern)}`);
+  }
+
+  if (isRecord(schema.properties)) {
+    for (const [key, childSchema] of Object.entries(schema.properties)) {
+      checkSchemaNode(childSchema, root, `${path}.properties.${key}`, errors, visited);
+    }
+  }
+  if (isRecord(schema.additionalProperties)) {
+    checkSchemaNode(schema.additionalProperties, root, `${path}.additionalProperties`, errors, visited);
+  }
+  for (const keyword of ['anyOf', 'oneOf', 'allOf'] as const) {
+    const branches = schema[keyword];
+    if (!Array.isArray(branches)) {
+      continue;
+    }
+    for (const [index, branch] of branches.entries()) {
+      checkSchemaNode(branch, root, `${path}.${keyword}[${index}]`, errors, visited);
+    }
+  }
+  if (schema.not !== undefined) {
+    checkSchemaNode(schema.not, root, `${path}.not`, errors, visited);
+  }
+}
+
 function validateNode(
   rawSchema: JsonSchema,
   value: unknown,
