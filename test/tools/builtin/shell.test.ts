@@ -172,6 +172,46 @@ test('run_shell：AbortSignal 取消终止进程组并抛 AbortError', async (t)
   await waitForProcessExit(pid);
 });
 
+/** 构造一个派生 detached 后代并让其继承 stdio 的命令，用于验证管道被持有时的结算。 */
+function escapedDescendantCommand(): string {
+  return `node -e "const {spawn}=require('node:child_process'); const fs=require('node:fs'); const p=spawn(process.execPath,['-e','setTimeout(()=>{},10000)'],{detached:true,stdio:'inherit'}); p.unref(); fs.writeFileSync('escaped.pid', String(p.pid)); console.log('started'); setTimeout(()=>{}, 10000)"`;
+}
+
+async function killEscapedDescendant(dir: string): Promise<void> {
+  try {
+    const pid = Number((await readFile(path.join(dir, 'escaped.pid'), 'utf8')).trim());
+    if (Number.isInteger(pid) && pid > 0) {
+      process.kill(pid, 'SIGKILL');
+    }
+  } catch {
+    // 后代未创建或已退出时无需清理。
+  }
+}
+
+test('run_shell：后代进程逃出进程组并持有管道时超时仍能结算', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, tool } = await createTool(t, { timeoutMs: 800 });
+  t.after(() => killEscapedDescendant(dir));
+  const started = Date.now();
+  const error = await rejectWithHarnessError(
+    invoke(tool, { command: escapedDescendantCommand() }, createContext()),
+    'TOOL_SHELL_TIMEOUT',
+  );
+  assert.ok(Date.now() - started < 5000);
+  assert.ok(error.message.includes('started'));
+});
+
+test('run_shell：后代进程逃出进程组并持有管道时取消仍能结算', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, tool } = await createTool(t, { timeoutMs: 10_000 });
+  t.after(() => killEscapedDescendant(dir));
+  const controller = new AbortController();
+  const started = Date.now();
+  const promise = invoke(tool, { command: escapedDescendantCommand() }, createContext(controller.signal));
+  await waitForPidFile(path.join(dir, 'escaped.pid'));
+  controller.abort();
+  await assert.rejects(promise, (error: unknown) => isAbortError(error));
+  assert.ok(Date.now() - started < 5000);
+});
+
 test('run_shell：已取消的信号不会启动命令', async (t) => {
   const { dir, tool } = await createTool(t);
   const controller = new AbortController();

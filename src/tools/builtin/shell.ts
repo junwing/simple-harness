@@ -26,6 +26,10 @@ interface RunShellInput {
 
 /** SIGTERM 之后等待进程组自行退出的宽限时间。 */
 const KILL_GRACE_MS = 2000;
+/** 主进程退出后等待 stdio 排空的宽限时间；超时后主动销毁管道结算。 */
+const STREAM_DRAIN_GRACE_MS = 200;
+/** SIGKILL 之后的最终兜底宽限，防止后代进程持有管道导致 Promise 永不结算。 */
+const FORCED_SETTLE_GRACE_MS = 500;
 
 const POSIX_SAFE_ENV_KEYS = [
   'PATH',
@@ -125,41 +129,10 @@ async function executeShell(
     let spawnError: Error | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let killTimer: NodeJS.Timeout | undefined;
-
-    const terminate = (): void => {
-      const pid = child.pid;
-      if (pid === undefined) {
-        return;
-      }
-      if (isWindows) {
-        terminateWindowsTree(pid, child);
-        return;
-      }
-      signalPosixGroup(pid, 'SIGTERM', child);
-      if (killTimer !== undefined) {
-        return;
-      }
-      // SIGTERM 后宽限 2 秒再强制结束，避免忽略终止信号的子进程残留。
-      killTimer = setTimeout(() => {
-        killTimer = undefined;
-        if (!settled) {
-          signalPosixGroup(pid, 'SIGKILL', child);
-        }
-      }, KILL_GRACE_MS);
-    };
-
-    const requestTermination = (cause: 'timeout' | 'abort'): void => {
-      if (settled || terminationCause !== undefined) {
-        return;
-      }
-      terminationCause = cause;
-      terminate();
-    };
-
-    const onAbort = (): void => {
-      abortReason = signal?.reason;
-      requestTermination('abort');
-    };
+    let drainTimer: NodeJS.Timeout | undefined;
+    let forceSettleTimer: NodeJS.Timeout | undefined;
+    let exitedCode: number | null | undefined;
+    let exitedSignal: NodeJS.Signals | null | undefined;
 
     const cleanup = (): void => {
       if (timeoutTimer !== undefined) {
@@ -169,6 +142,14 @@ async function executeShell(
       if (killTimer !== undefined) {
         clearTimeout(killTimer);
         killTimer = undefined;
+      }
+      if (drainTimer !== undefined) {
+        clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      if (forceSettleTimer !== undefined) {
+        clearTimeout(forceSettleTimer);
+        forceSettleTimer = undefined;
       }
       signal?.removeEventListener('abort', onAbort);
     };
@@ -182,32 +163,10 @@ async function executeShell(
       action();
     };
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      stdoutCapture.append(chunk);
-    });
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrCapture.append(chunk);
-    });
-
-    child.on('error', (cause) => {
-      spawnError = cause;
-      // 进程未成功启动时不会再有 close 事件，立即以启动失败结算。
-      if (child.pid === undefined) {
-        settle(() => {
-          reject(
-            new HarnessError(`Failed to start shell command: ${cause.message}`, {
-              code: 'TOOL_SHELL_FAILED',
-              cause,
-            }),
-          );
-        });
-      }
-    });
-
-    child.on('close', (code, terminationSignal) => {
-      if (settled) {
-        return;
-      }
+    const settleWithStatus = (
+      code: number | null,
+      terminationSignal: NodeJS.Signals | null,
+    ): void => {
       const stdout = stdoutCapture.render('stdout');
       const stderr = stderrCapture.render('stderr');
       const output = formatOutput(code, terminationSignal, stdout, stderr);
@@ -252,6 +211,116 @@ async function executeShell(
           ),
         );
       });
+    };
+
+    const terminate = (): void => {
+      const pid = child.pid;
+      if (pid === undefined) {
+        return;
+      }
+      if (isWindows) {
+        terminateWindowsTree(pid, child);
+        return;
+      }
+      signalPosixGroup(pid, 'SIGTERM', child);
+      if (killTimer !== undefined) {
+        return;
+      }
+      // SIGTERM 后宽限 2 秒再强制结束，避免忽略终止信号的子进程残留。
+      killTimer = setTimeout(() => {
+        killTimer = undefined;
+        if (!settled) {
+          signalPosixGroup(pid, 'SIGKILL', child);
+        }
+      }, KILL_GRACE_MS);
+    };
+
+    const scheduleForceSettle = (): void => {
+      if (settled || forceSettleTimer !== undefined) {
+        return;
+      }
+      // 后代进程可能逃出进程组并持有 stdout/stderr，导致 close 永不触发；
+      // 在 SIGKILL 宽限后销毁管道并按已捕获输出结算，保证工具调用不会永久挂起。
+      forceSettleTimer = setTimeout(() => {
+        forceSettleTimer = undefined;
+        if (settled) {
+          return;
+        }
+        const pid = child.pid;
+        if (pid !== undefined) {
+          if (isWindows) {
+            child.kill('SIGKILL');
+          } else {
+            signalPosixGroup(pid, 'SIGKILL', child);
+          }
+        }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        settleWithStatus(exitedCode ?? null, exitedSignal ?? null);
+      }, KILL_GRACE_MS + FORCED_SETTLE_GRACE_MS);
+    };
+
+    const requestTermination = (cause: 'timeout' | 'abort'): void => {
+      if (settled || terminationCause !== undefined) {
+        return;
+      }
+      terminationCause = cause;
+      terminate();
+      scheduleForceSettle();
+    };
+
+    const onAbort = (): void => {
+      abortReason = signal?.reason;
+      requestTermination('abort');
+    };
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutCapture.append(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrCapture.append(chunk);
+    });
+
+    child.on('error', (cause) => {
+      spawnError = cause;
+      // 进程未成功启动时不会再有 close 事件，立即以启动失败结算。
+      if (child.pid === undefined) {
+        settle(() => {
+          reject(
+            new HarnessError(`Failed to start shell command: ${cause.message}`, {
+              code: 'TOOL_SHELL_FAILED',
+              cause,
+            }),
+          );
+        });
+      }
+    });
+
+    child.on('exit', (code, terminationSignal) => {
+      exitedCode = code;
+      exitedSignal = terminationSignal;
+      if (settled || drainTimer !== undefined) {
+        return;
+      }
+      // 主进程已退出，超时不再触发；给 stdio 一个短暂排空窗口后结算，
+      // 避免后代进程持有管道导致 close 事件永远不到来。
+      if (timeoutTimer !== undefined) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = undefined;
+      }
+      drainTimer = setTimeout(() => {
+        drainTimer = undefined;
+        if (settled) {
+          return;
+        }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        settleWithStatus(code, terminationSignal);
+      }, STREAM_DRAIN_GRACE_MS);
+    });
+
+    child.on('close', (code, terminationSignal) => {
+      settleWithStatus(code, terminationSignal);
     });
 
     signal?.addEventListener('abort', onAbort, { once: true });
