@@ -1,6 +1,6 @@
 {
   "name": "learn-agent",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "零框架依赖的 TypeScript Agent Harness 运行时库",
   "type": "module",
   "engines": {
