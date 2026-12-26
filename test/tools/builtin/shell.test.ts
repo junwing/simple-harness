@@ -332,6 +332,39 @@ test('run_shell：输出超限时保留头尾并标注省略字节数', async (t
     createContext(),
   );
   assert.ok(unicode.includes('[stdout truncated: omitted'));
+  // 头尾切点需对齐 UTF-8 字符边界，不能产生替换字符。
+  assert.equal(unicode.includes('\uFFFD'), false);
+  assert.ok(unicode.includes('你好世界'));
+});
+
+test('run_shell：同组后台子进程的输出在退出后仍被等待', { skip: process.platform === 'win32' }, async (t) => {
+  const { tool } = await createTool(t, { timeoutMs: 10_000 });
+  const started = Date.now();
+  const output = await invoke(tool, 
+    { command: `{ echo bg-start; sleep 0.4; echo bg-end; } & echo main` },
+    createContext(),
+  );
+
+  assert.ok(output.includes('exit_code: 0'));
+  assert.ok(output.includes('main'));
+  assert.ok(output.includes('bg-start'));
+  assert.ok(output.includes('bg-end'));
+  assert.ok(Date.now() - started >= 300);
+  assert.equal(output.includes('remaining output was discarded'), false);
+});
+
+test('run_shell：同组后台子进程超时后终止进程组且不会静默返回', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, tool } = await createTool(t, { timeoutMs: 500 });
+  const started = Date.now();
+  const error = await rejectWithHarnessError(
+    invoke(tool, { command: `sleep 10 & echo $! > bg.pid; echo main` }, createContext()),
+    'TOOL_SHELL_TIMEOUT',
+  );
+
+  assert.ok(Date.now() - started < 5000);
+  assert.ok(error.message.includes('main'));
+  const pid = await waitForPidFile(path.join(dir, 'bg.pid'));
+  await waitForProcessExit(pid);
 });
 
 test('run_shell：输入 timeoutMs 受配置上限钳制', async (t) => {

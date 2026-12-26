@@ -197,6 +197,8 @@ function coerceValueBySchema(
   return value;
 }
 
+// 数字字符串归一化规则：拒绝多余前导零；integer 目前只接受十进制整数写法，
+// "1e3" / "1.0" 等指数或小数零写法是否视为 integer 待评审确认（暂不归一化）。
 const INTEGER_STRING_PATTERN = /^-?(?:0|[1-9]\d*)$/;
 const NUMBER_STRING_PATTERN = /^-?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 

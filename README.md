@@ -186,7 +186,7 @@ pnpm start -- --profile code
 
 - `/clear`：清空当前会话历史
 - `/exit`：退出（也可以用 Ctrl+D 结束输入）
-- 交互式终端下，行尾加 `\` 可续行组成一条多行消息（保留各行缩进）；管道等非交互输入不做续行处理，逐行发送
+- 交互式终端下，行尾加 `\` 可续行组成一条多行消息（保留各行缩进）；行尾写成 `\\` 表示字面单个反斜杠（仅奇数个结尾反斜杠触发续行）；管道等非交互输入不做续行处理与转义，逐行发送
 
 输出约定：
 
@@ -337,6 +337,7 @@ node examples/custom-tool.ts
 | `McpManager` / `McpClient` / `StdioTransport` / `HttpTransport` | 连接 MCP 服务、注册 `mcp__<serverId>__<tool>` 工具并在退出时关闭连接 |
 | `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]`；无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` / `type` 按校验失败处理；支持布尔子 schema（`true` 不约束、`false` 恒拒绝） |
 | `validateSchema` | 注册期 schema 形态静态检查（元组 `items`、`$ref`、`pattern`、非法 `type`、`not` 恒失败、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等，合法布尔子 schema 放行），`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID` |
+| `coerceToolArguments` | 校验前按 schema 把模型以字符串传入的数字 / 布尔标量转为对应类型；与 `createAgent` 内部归一化使用同一实现，供自建 agent loop 复用 |
 | `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
 | `redactConfig` | 生成脱敏后的配置副本，用于日志与错误展示 |
 

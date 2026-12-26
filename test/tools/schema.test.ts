@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import * as harness from '../../src/index.ts';
 import { coerceToolArguments, validateSchema, validateValue } from '../../src/tools/schema.ts';
 import type { JsonSchema, SchemaType } from '../../src/types.ts';
 
@@ -91,6 +92,14 @@ test('coerceToolArguments：按 schema 把数字与布尔字符串转为对应�
   });
   assert.deepEqual(leadingZero, { code: '007', ratio: '01.5' });
   assert.equal(validateValue(leadingZeroSchema, leadingZero).valid, false);
+
+  // 当前 integer 仅接受十进制整数写法；指数 / 小数零写法是否归一化待与评审确认。
+  const exponent = coerceToolArguments(leadingZeroSchema, { code: '1e3', ratio: '1e3' });
+  assert.deepEqual(exponent, { code: '1e3', ratio: 1000 });
+});
+
+test('公共入口导出 coerceToolArguments 供自建 agent loop 复用', () => {
+  assert.equal(harness.coerceToolArguments, coerceToolArguments);
 });
 
 test('校验对象的 required 与嵌套 properties', () => {

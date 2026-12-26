@@ -210,9 +210,30 @@ export async function streamTurn(
   }
 }
 
-/** 行尾（忽略尾随空白）为反斜杠时视为续行标记。 */
+/** 拆出行尾连续反斜杠：content 为反斜杠之前的部分，count 为行尾反斜杠个数。 */
+function splitTrailingBackslashes(raw: string): { content: string; count: number } {
+  const trimmed = raw.trimEnd();
+  let count = 0;
+  let index = trimmed.length - 1;
+  while (index >= 0 && trimmed[index] === '\\') {
+    count += 1;
+    index -= 1;
+  }
+  return { content: trimmed.slice(0, index + 1), count };
+}
+
+/** 行尾奇数个反斜杠时最后一个作为续行标记，偶数个为字面反斜杠转义。 */
 function isContinuationLine(raw: string): boolean {
-  return raw.trimEnd().endsWith('\\');
+  return splitTrailingBackslashes(raw).count % 2 === 1;
+}
+
+/** 处理行尾转义：`\\` 表示字面反斜杠；奇数个时去掉续行标记并保留成对转义的单个反斜杠。 */
+function unescapeTrailingBackslashes(raw: string): string {
+  const { content, count } = splitTrailingBackslashes(raw);
+  if (count === 0) {
+    return raw;
+  }
+  return `${content}${'\\'.repeat(Math.floor(count / 2))}`;
 }
 
 export interface ComposeMessagesOptions {
@@ -221,9 +242,10 @@ export interface ComposeMessagesOptions {
 }
 
 /**
- * 把逐行输入合并为完整消息：行尾反斜杠表示续行，去掉续行符后用换行拼接后续行，
- * 保留各行缩进；遇到不以反斜杠结尾的行即构成一条消息。输入流结束仍有未完成的续行时一并提交。
- * continuation 为 false 时逐行 trim 后直接发送，不合并续行。
+ * 把逐行输入合并为完整消息：行尾奇数个反斜杠时最后一个作为续行标记，去掉标记后用换行拼接后续行；
+ * 行尾 `\\` 转义为字面单个反斜杠，偶数个反斜杠不触发续行。保留各行缩进；
+ * 遇到不以续行标记结尾的行即构成一条消息。输入流结束仍有未完成的续行时一并提交。
+ * continuation 为 false 时逐行 trim 后直接发送，不合并续行也不处理转义。
  */
 export async function* composeMessages(
   lines: AsyncIterable<string>,
@@ -242,10 +264,10 @@ export async function* composeMessages(
   let pending: string[] = [];
   for await (const raw of lines) {
     if (isContinuationLine(raw)) {
-      pending.push(raw.trimEnd().slice(0, -1));
+      pending.push(unescapeTrailingBackslashes(raw));
       continue;
     }
-    pending.push(raw);
+    pending.push(unescapeTrailingBackslashes(raw));
     const message = pending.join('\n');
     pending = [];
     if (message.trim() !== '') {
@@ -265,7 +287,7 @@ export interface RunReplOptions {
   continuation?: boolean;
 }
 
-/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息），处理 `/exit` 与 `/clear`。 */
+/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息，`\\` 转义字面反斜杠），处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,

@@ -229,6 +229,17 @@ test('composeMessages 把行尾反斜杠的连续行合并为一条多行消息'
   assert.deepEqual(messages, ['第一行\n  第二行\n第三行\n  第四行', '/exit']);
 });
 
+test('composeMessages 支持成对反斜杠转义，仅奇数个结尾反斜杠触发续行', async () => {
+  const messages: string[] = [];
+  for await (const message of composeMessages(
+    lines('C:\\path\\\\', 'keep\\\\\\', 'next', '/exit'),
+  )) {
+    messages.push(message);
+  }
+
+  assert.deepEqual(messages, ['C:\\path\\', 'keep\\\nnext', '/exit']);
+});
+
 test('composeMessages 在输入流结束时提交未完成的续行内容', async () => {
   const messages: string[] = [];
   for await (const message of composeMessages(lines('只有续行\\', '没有结尾'))) {

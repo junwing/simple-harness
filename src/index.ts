@@ -50,7 +50,7 @@ export type {
 } from './session/index.ts';
 
 export { ToolRegistry } from './tools/registry.ts';
-export { validateSchema, validateValue } from './tools/schema.ts';
+export { coerceToolArguments, validateSchema, validateValue } from './tools/schema.ts';
 export type { ValidationResult } from './tools/schema.ts';
 export { BUILTIN_TOOL_NAMES, createBuiltinTools } from './tools/builtin/index.ts';
 export type {
