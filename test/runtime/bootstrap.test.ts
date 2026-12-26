@@ -388,7 +388,10 @@ skills:
     content: '基础提示\n\n## demo\n演示技能\n\n演示技能说明。',
   });
   const firstTools = requests[0]?.body.tools as Array<{ function?: { name?: string } }>;
-  assert.equal(firstTools[0]?.function?.name, 'skill__demo__ping');
+  assert.deepEqual(
+    firstTools.map((tool) => tool.function?.name),
+    ['read_file', 'write_file', 'edit_file', 'delete_file', 'skill__demo__ping'],
+  );
   assert.ok(tools.get('skill__demo__ping'));
   await runtime.close();
 });
@@ -597,7 +600,13 @@ mcp:
     'tools/list',
     'tools/call',
   ]);
-  assert.deepEqual(tools.list().map((tool) => tool.name), ['mcp__remote__echo']);
+  assert.deepEqual(tools.list().map((tool) => tool.name), [
+    'read_file',
+    'write_file',
+    'edit_file',
+    'delete_file',
+    'mcp__remote__echo',
+  ]);
   assert.equal(runtime.session.messages.length, 4);
   await runtime.close();
 });

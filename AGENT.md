@@ -46,7 +46,7 @@
 ```
 types / errors
    ↑        ↑          ↑
- tools    session    config（errors + tools/schema）
+ tools    session    config（errors + tools/schema + tools/builtin/types）
    ↑        ↑          ↑
  agent   providers/registry   skills / mcp
       ↑        ↑                   ↑
@@ -58,15 +58,15 @@ types / errors
 - `types.ts`：核心数据类型（消息、内容块、工具、Provider、事件）。
 - `errors.ts`：错误类型。
 - `session/`：`Session` 接口、`InMemorySession`、JSONL `FileSession` 与 `SessionFactory`（按 `storage` 创建或回放会话）。
-- `tools/`：工具注册表与轻量 JSON Schema 校验。
-- `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile 与密钥解析；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
+- `tools/`：工具注册表、轻量 JSON Schema 校验与内置默认工具（`tools/builtin/`）。
+- `config/`：分层 YAML / 环境变量配置的发现、解析、校验、合并、profile、密钥解析与 `tools.builtin` 配置；仅 `parser.ts` 引用 `yaml`，只产出只读 `ResolvedConfig`，不创建运行时对象。
 - `providers/`：Provider 接口实现与 `ProviderRegistry`（按 `type` 创建 Provider，内置 `openai-compatible` 与 `anthropic`）。
 - `skills/`：`SkillRegistry` 扫描 `<skill>/SKILL.md` 与可选 `tools.mjs`，产出提示词片段和 `skill__<name>__<tool>` 工具。
 - `mcp/`：`McpManager`、最小 JSON-RPC 2.0 客户端与 stdio / HTTP 传输，产出 `mcp__<serverId>__<tool>` 工具。
 - `agent.ts`：核心 agent loop。
-- `runtime/bootstrap.ts`：异步 Composition Root，按 `ResolvedConfig` 装配 Provider、Session、Skills / MCP 工具与 Agent，并通过 `runtime.close()` 关闭 MCP 连接。
+- `runtime/bootstrap.ts`：异步 Composition Root，按 `ResolvedConfig` 装配 Provider、Session、内置默认工具、Skills / MCP 工具与 Agent，并通过 `runtime.close()` 关闭 MCP 连接。
 - `cli.ts`：交互式 CLI，使用 `node:util.parseArgs` 解析参数，只做参数解析、配置加载、运行时启动/关闭与事件渲染。
-- 核心库不包含任何具体业务工具（文件、命令、网络等）。
+- 核心库内置一组默认工具（`read_file`、`write_file`、`edit_file`、`delete_file` 与默认关闭的 `run_shell`），可通过 `tools.builtin` 配置关闭；网络等其余业务工具不内置。
 
 目标目录结构：
 
@@ -79,7 +79,9 @@ types / errors
 ├── .harness/
 │   └── config.example.yaml      # 项目级配置示例
 ├── docs/
-│   └── config-design.md         # 配置方案设计
+│   ├── config-design.md         # 配置方案设计
+│   ├── builtin-tools-design.md  # 默认内置工具方案设计
+│   └── pr-2-review-archive.md   # PR #2 评审意见归档、关键决策与整改跟踪
 ├── src/
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型
@@ -109,7 +111,13 @@ types / errors
 │   │   └── bootstrap.ts         # createHarnessFromConfig（异步）
 │   ├── tools/
 │   │   ├── registry.ts          # ToolRegistry
-│   │   └── schema.ts            # JSON Schema 轻量校验
+│   │   ├── schema.ts            # JSON Schema 轻量校验
+│   │   └── builtin/             # 默认内置工具
+│   │       ├── types.ts         # 工具名与默认值/上限常量
+│   │       ├── workspace.ts     # 工作区根目录与路径围栏
+│   │       ├── fs-tools.ts      # read_file / write_file / edit_file / delete_file
+│   │       ├── shell.ts         # run_shell
+│   │       └── index.ts         # createBuiltinTools
 │   └── providers/
 │       ├── registry.ts          # ProviderRegistry
 │       ├── retry.ts             # 请求超时与重试退避
@@ -193,6 +201,7 @@ export class ToolRegistry {
 - 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
+- 工具入参校验前先按 schema 做标量字符串归一化（`coerceToolArguments`，同时从 `src/index.ts` 导出，供自建 loop 复用）：当目标 schema 只接受 `integer` / `number` / `boolean` 时，把模型传入的数字字符串（如 `{"offset": "201"}`）或布尔字符串（`"true"` / `"false"`）转为对应类型；schema 接受 `string`、字符串无法安全转换或数字含多余前导零（如 `"007"`）时保持原样，由 `validateValue` 严格报错。归一化在写入会话与产出事件前完成，因此 `tool_use.input`、`tool_start`/`tool_end` 与实际执行入参一致；该机制对所有已注册工具生效，工具可通过 `ToolDefinition.coerceArguments: false` 显式关闭。仅处理带明确 `type` 的标量及 `properties` / `items` / `$ref`，`anyOf` / `oneOf` / `allOf` 与 `additionalProperties` 子 schema 仍按严格类型校验。该转换仅作用于工具入参，不影响配置层校验。
 - 工具失败不是致命错误：未知工具、参数校验失败、`validateValue` 自身异常（schema 形态异常）、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
 - 取消发生在工具执行期间时，为所有未回填的 `tool_use` 补 `isError: true` 的 `tool_result`（content 为 `Tool call cancelled`），保证会话历史始终成对；`buildRequest` 还会为回放/异常中断产生的悬空 `tool_use` 临时补合成结果（不修改会话历史）。
 
@@ -322,12 +331,22 @@ Agent loop 约定：
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
-- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）与 `agent.system`（含 profile 内覆盖）忽略并告警；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
+- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）、`agent.system`（含 profile 内覆盖）与 `tools` 整段忽略并告警；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入提示词、不导入 `tools.mjs`）；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
 - 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
-- 支持 `/exit`、`/clear`；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
-- CLI 自身不内置任何文件/命令等有副作用的工具；启用的 Skills / MCP 工具由 bootstrap 注册。
+- 支持 `/exit`、`/clear`；交互式终端（`stdin.isTTY`）下行尾 `\` 可续行为多行消息并保留各行缩进，行尾成对反斜杠 `\\` 转义为字面单个反斜杠（仅奇数个结尾反斜杠触发续行），管道等非交互输入逐行 trim 后直接发送、不做续行合并与转义；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
+- CLI 自身不直接实现工具；内置默认工具、启用的 Skills / MCP 工具均由 bootstrap 注册。
+
+### 4.8 默认内置工具
+
+- 内置工具位于 `src/tools/builtin/`，由 `createBuiltinTools(options)` 创建，公共入口 `src/index.ts` 导出 `createBuiltinTools`、`BUILTIN_TOOL_NAMES` 与选项类型。
+- 工具固定为 `read_file`、`write_file`、`edit_file`、`delete_file`、`run_shell`。前四个默认启用；`run_shell` 默认关闭，需在 `tools.builtin.shell.enabled: true` 显式开启。
+- 工作区根目录取 `tools.builtin.workspaceRoot`（配置层解析为绝对路径），缺省取 `deps.cwd ?? process.cwd()`；启动时校验目录存在并做 `realpath`。文件工具只能操作工作区内路径，通过真实路径比较拒绝 `../`、兄弟前缀目录与符号链接逃逸；写入 / 编辑 / 删除拒绝符号链接，删除只允许普通文件且不递归目录。路径围栏只防越界，不防工作区内改写：未信任仓库中四个文件工具仍默认启用且可写可删（`delete_file` 不可恢复），信任闸门只约束仓库配置权限、不代表内容可信；敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行。
+- 工作区围栏不是 Shell 沙箱：`run_shell` 可在当前用户权限下执行任意命令，默认只透传基础环境变量（`inheritEnv: true` 才继承完整 `process.env`），POSIX 下仅在 `SHELL` 为已知 POSIX shell（sh/bash/zsh/dash/ksh/mksh/ash）时采用、否则回退 `/bin/sh`，超时或取消时终止整个进程组；同组后台进程重定向 stdio 后工具立即返回并在输出附残留进程 note。工具失败抛 `HarnessError` 由 agent 回填 `isError`；取消抛 `AbortError`。
+- `tools.builtin` 配置参与信任闸门：未信任的项目 / 本地层整段忽略并告警。可信层超上限时截断并告警：`maxReadBytes` 默认 262144 / 上限 4194304，`readDefaultLimit` 默认 1000 / 上限 2000（`read_file` 未传 `limit` 时的默认读取行数），`maxOutputBytes` 默认 131072 / 上限 1048576，`shell.timeoutMs` 默认 120000 / 上限 600000。
+- 注册顺序：自定义注入工具（`deps.tools`）与内置工具先进入注册表，随后是 Skills、MCP；内置工具与已有工具同名时启动期抛 `TOOL_ALREADY_REGISTERED`，提示通过 `tools.builtin.enabled: false` 关闭内置工具，不静默覆盖。
+- 详细契约、错误码与测试要求见 [docs/builtin-tools-design.md](docs/builtin-tools-design.md)。
 
 ## 5. 开发命令
 
@@ -357,7 +376,7 @@ Agent loop 约定：
 ## 7. 扩展点
 
 - **新增 Provider**：实现 `Provider`，在 `providers/<name>.ts` 内完成请求构造、流解析、工具调用聚合与错误映射；导出具体实现，并在 `createDefaultProviderRegistry` 注册（或由调用方通过 `ProviderRegistry.register` 注入），不修改 `agent.ts`。
-- **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库不内置具体工具，示例放 `examples/`。
+- **新增工具**：提供 `ToolDefinition`（含 `inputSchema` 与 `execute`），通过 `ToolRegistry.register` 注册；核心库已内置五个默认工具，其余自定义工具示例放 `examples/`；与内置工具同名时需通过 `tools.builtin.enabled: false` 或改名避免启动期冲突。
 - **Skills**：目录 `<skill>/SKILL.md`（frontmatter `name` / `description` + 正文提示词）可附 `tools.mjs` 导出工具数组；Skill 名收敛为 ASCII，工具命名空间 `skill__<name>__<tool>` 且最终名必须满足 `^[a-zA-Z0-9_-]{1,64}$`，`inputSchema` 需通过注册期形态自检，不合法则告警跳过该工具，由 `SkillRegistry` 加载并注入 system 提示词；未信任的仓库内 Skills 目录整体跳过加载。
 - **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 并发连接（`tools/list` 跟随 `nextCursor` 分页拉取，工具按配置顺序注册，`inputSchema` 形态自检不通过则告警跳过该工具；来自仓库内配置层的 stdio / HTTP 服务均需 `trustProject` 才连接）；`ToolContext.signal` 透传到 `tools/call`（stdio 拒绝 pending 请求、HTTP abort fetch）；stdio 子进程默认只透传基础环境变量，可用 `inheritEnv: true` 继承完整 `process.env`，stdout 非 JSON 日志行只告警忽略；HTTP 传输兼容 JSON 与 SSE 响应并在关闭时发送 DELETE 终止会话；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。已知边界：当前为纯 request/response，协议版本固定 `2024-11-05`，尚未实现 `Last-Event-ID`、GET 订阅与协议版本协商。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
@@ -388,5 +407,5 @@ Agent loop 约定：
 - 权限审批系统
 - 上下文压缩、摘要、历史裁剪
 - 工具并行执行
-- 内置文件 / Shell / 网络等具体工具
+- 内置网络工具、二进制文件读写、目录递归删除、回收站、OS 沙箱与容器执行（当前仅内置五个文本文件 / 命令工具）
 - 多模态输入、多运行模式

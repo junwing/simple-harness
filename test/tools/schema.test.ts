@@ -1,6 +1,7 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
-import { validateSchema, validateValue } from '../../src/tools/schema.ts';
+import * as harness from '../../src/index.ts';
+import { coerceToolArguments, validateSchema, validateValue } from '../../src/tools/schema.ts';
 import type { JsonSchema, SchemaType } from '../../src/types.ts';
 
 test('校验基础类型并报告实际类型', () => {
@@ -24,6 +25,81 @@ test('校验基础类型并报告实际类型', () => {
     valid: false,
     errors: ['$: expected null, got undefined'],
   });
+});
+
+test('coerceToolArguments：按 schema 把数字与布尔字符串转为对应类型且不改动原对象', () => {
+  const schema: JsonSchema = {
+    type: 'object',
+    properties: {
+      offset: { type: 'integer', minimum: 1 },
+      scale: { type: 'number' },
+      name: { type: 'string' },
+      flexible: { type: ['string', 'integer'] },
+      overwrite: { type: 'boolean' },
+      replaceAll: { type: 'boolean' },
+      nested: {
+        type: 'object',
+        properties: { limit: { type: 'integer' } },
+      },
+      items: { type: 'array', items: { type: 'integer' } },
+    },
+  };
+  const input = {
+    offset: '201',
+    scale: '1.5',
+    name: '201',
+    flexible: '7',
+    overwrite: 'true',
+    replaceAll: 'false',
+    nested: { limit: '50' },
+    items: ['1', '2'],
+  };
+
+  const output = coerceToolArguments(schema, input);
+  assert.deepEqual(output, {
+    offset: 201,
+    scale: 1.5,
+    name: '201',
+    flexible: '7',
+    overwrite: true,
+    replaceAll: false,
+    nested: { limit: 50 },
+    items: [1, 2],
+  });
+  // 不修改原始入参对象，便于调用方保留模型原始输出。
+  assert.equal(input.offset, '201');
+  assert.equal(input.overwrite, 'true');
+  assert.deepEqual(validateValue(schema, output).errors, []);
+
+  // 无法安全转换的字符串保持原样，仍由严格校验报错。
+  const invalid = coerceToolArguments(schema, {
+    offset: '2.5',
+    scale: 'NaN',
+    overwrite: 'yes',
+    items: ['bad'],
+  });
+  assert.deepEqual(invalid, { offset: '2.5', scale: 'NaN', overwrite: 'yes', items: ['bad'] });
+  assert.equal(validateValue(schema, invalid).valid, false);
+
+  // 前导零等格式敏感值不被静默改写，仍按严格校验拒绝。
+  const leadingZeroSchema: JsonSchema = {
+    type: 'object',
+    properties: { code: { type: 'integer' }, ratio: { type: 'number' } },
+  };
+  const leadingZero = coerceToolArguments(leadingZeroSchema, {
+    code: '007',
+    ratio: '01.5',
+  });
+  assert.deepEqual(leadingZero, { code: '007', ratio: '01.5' });
+  assert.equal(validateValue(leadingZeroSchema, leadingZero).valid, false);
+
+  // 当前 integer 仅接受十进制整数写法；指数 / 小数零写法是否归一化待与评审确认。
+  const exponent = coerceToolArguments(leadingZeroSchema, { code: '1e3', ratio: '1e3' });
+  assert.deepEqual(exponent, { code: '1e3', ratio: 1000 });
+});
+
+test('公共入口导出 coerceToolArguments 供自建 agent loop 复用', () => {
+  assert.equal(harness.coerceToolArguments, coerceToolArguments);
 });
 
 test('校验对象的 required 与嵌套 properties', () => {

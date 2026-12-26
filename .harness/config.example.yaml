@@ -71,3 +71,19 @@ mcp:
       enabled: false
       required: false
       timeoutMs: 30000
+
+# 默认内置工具：四个文件工具默认启用；run_shell 默认关闭，需显式开启
+# 项目级配置中的 tools 段需要 --trust-project 才生效
+# 注意：未信任仓库中被忽略的 tools 段不会关闭文件工具，四个文件工具仍默认可写可删工作区内文件；
+# 敏感环境请在用户级配置中将 builtin.enabled 设为 false，或在隔离工作区运行
+tools:
+  builtin:
+    enabled: true
+    # workspaceRoot: .          # 相对该配置层基准目录；缺省取启动目录
+    # maxReadBytes: 262144      # 读取输出上限，最大 4194304
+    # readDefaultLimit: 1000    # read_file 默认读取行数，最大 2000
+    # maxOutputBytes: 131072    # Shell 输出上限，最大 1048576
+    shell:
+      enabled: false
+      timeoutMs: 120000         # 最大 600000
+      inheritEnv: false         # 仅透传基础环境变量，避免密钥泄露

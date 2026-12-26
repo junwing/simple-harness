@@ -13,6 +13,12 @@ import { normalizeLayer } from './normalize.ts';
 import { parseYamlConfig } from './parser.ts';
 import { applyProfile } from './profile.ts';
 import { MAX_TIMER_DELAY_MS } from '../timers.ts';
+import {
+  MAX_OUTPUT_BYTES_LIMIT,
+  MAX_READ_BYTES_LIMIT,
+  MAX_READ_LIMIT,
+  MAX_SHELL_TIMEOUT_MS,
+} from '../tools/builtin/types.ts';
 import { resolveConfig, validateMcpServerShape } from './validate.ts';
 import type {
   ConfigLayer,
@@ -25,6 +31,7 @@ import type {
   NormalizedConfig,
   ProfileConfig,
   ResolvedConfig,
+  ToolsConfig,
 } from './types.ts';
 
 // 成本与可用性上限：未信任层越界忽略并告警，可信层越界截断并告警。
@@ -48,6 +55,7 @@ export { ConfigError, formatLayerSource } from './errors.ts';
 export type { ConfigErrorCode, ConfigErrorOptions } from './errors.ts';
 export type {
   AgentConfig,
+  BuiltinToolsConfig,
   ConfigLayer,
   ConfigLayerName,
   ConfigSourceInfo,
@@ -59,14 +67,19 @@ export type {
   NormalizedConfig,
   ProfileConfig,
   ResolvedAgentConfig,
+  ResolvedBuiltinToolsConfig,
   ResolvedConfig,
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
   ResolvedModelConfig,
   ResolvedSessionConfig,
+  ResolvedShellToolsConfig,
   ResolvedSkillsConfig,
+  ResolvedToolsConfig,
   SessionConfig,
+  ShellToolsConfig,
   SkillsConfig,
+  ToolsConfig,
 } from './types.ts';
 
 /**
@@ -165,6 +178,10 @@ function stripUntrustedLayerFields(
   ignoredFields: Set<string>,
 ): void {
   stripUntrustedModels(config, warnings, ignoredFields);
+  if (config.tools !== undefined) {
+    delete config.tools;
+    recordIgnoredField('tools', warnings, ignoredFields);
+  }
   if (config.agent !== undefined) {
     stripUntrustedAgentSystem(config.agent, 'agent.system', warnings, ignoredFields);
     if (Object.keys(config.agent).length === 0) {
@@ -386,6 +403,7 @@ function applyLayerLimits(
     }
   }
   applyMcpLimits(config.mcp, 'mcp', context);
+  applyToolsLimits(config.tools, 'tools', context);
   if (config.models === undefined) {
     return;
   }
@@ -447,6 +465,64 @@ function applyMcpLimits(
   }
   for (const [id, server] of Object.entries(mcp.servers)) {
     applyTimeoutLimit(server, 'timeoutMs', `${fieldPath}.servers.${id}.timeoutMs`, context);
+  }
+}
+
+function applyToolsLimits(
+  tools: ToolsConfig | undefined,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  const builtin = tools?.builtin;
+  if (builtin === undefined) {
+    return;
+  }
+  const maxReadBytes = limitValue(
+    builtin.maxReadBytes,
+    MAX_READ_BYTES_LIMIT,
+    `${fieldPath}.builtin.maxReadBytes`,
+    context,
+  );
+  if (maxReadBytes === undefined) {
+    delete builtin.maxReadBytes;
+  } else {
+    builtin.maxReadBytes = maxReadBytes;
+  }
+  const readDefaultLimit = limitValue(
+    builtin.readDefaultLimit,
+    MAX_READ_LIMIT,
+    `${fieldPath}.builtin.readDefaultLimit`,
+    context,
+  );
+  if (readDefaultLimit === undefined) {
+    delete builtin.readDefaultLimit;
+  } else {
+    builtin.readDefaultLimit = readDefaultLimit;
+  }
+  const maxOutputBytes = limitValue(
+    builtin.maxOutputBytes,
+    MAX_OUTPUT_BYTES_LIMIT,
+    `${fieldPath}.builtin.maxOutputBytes`,
+    context,
+  );
+  if (maxOutputBytes === undefined) {
+    delete builtin.maxOutputBytes;
+  } else {
+    builtin.maxOutputBytes = maxOutputBytes;
+  }
+  if (builtin.shell === undefined) {
+    return;
+  }
+  const timeoutMs = limitValue(
+    builtin.shell.timeoutMs,
+    MAX_SHELL_TIMEOUT_MS,
+    `${fieldPath}.builtin.shell.timeoutMs`,
+    context,
+  );
+  if (timeoutMs === undefined) {
+    delete builtin.shell.timeoutMs;
+  } else {
+    builtin.shell.timeoutMs = timeoutMs;
   }
 }
 

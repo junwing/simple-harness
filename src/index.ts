@@ -31,8 +31,11 @@ export type {
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
   ResolvedModelConfig,
+  ResolvedBuiltinToolsConfig,
   ResolvedSessionConfig,
+  ResolvedShellToolsConfig,
   ResolvedSkillsConfig,
+  ResolvedToolsConfig,
 } from './config/index.ts';
 
 export { FileSession, InMemorySession, createSessionFactory } from './session/index.ts';
@@ -47,8 +50,14 @@ export type {
 } from './session/index.ts';
 
 export { ToolRegistry } from './tools/registry.ts';
-export { validateSchema, validateValue } from './tools/schema.ts';
+export { coerceToolArguments, validateSchema, validateValue } from './tools/schema.ts';
 export type { ValidationResult } from './tools/schema.ts';
+export { BUILTIN_TOOL_NAMES, createBuiltinTools } from './tools/builtin/index.ts';
+export type {
+  BuiltinShellOptions,
+  BuiltinToolName,
+  BuiltinToolsOptions,
+} from './tools/builtin/index.ts';
 
 export { OpenAICompatibleProvider } from './providers/openai-compatible.ts';
 export type { OpenAICompatibleProviderOptions } from './providers/openai-compatible.ts';

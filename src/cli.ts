@@ -142,6 +142,28 @@ function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliC
   };
 }
 
+const MAX_LOG_FIELD_CHARS = 200;
+
+/** 清洗写入 stderr 的模型可控字段：转义控制字符并限制长度，避免伪造日志行或注入 ANSI 序列。 */
+function sanitizeLogField(value: string): string {
+  let sanitized = '';
+  let count = 0;
+  for (const char of value) {
+    if (count >= MAX_LOG_FIELD_CHARS) {
+      sanitized += '…';
+      break;
+    }
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (codePoint < 0x20 || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f)) {
+      sanitized += `\\u${codePoint.toString(16).padStart(4, '0')}`;
+    } else {
+      sanitized += char;
+    }
+    count += 1;
+  }
+  return sanitized;
+}
+
 /**
  * 执行一轮对话并渲染事件流：
  * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
@@ -160,9 +182,17 @@ export async function streamTurn(
         writers.stdout.write(event.text);
         wroteText = true;
       } else if (event.type === 'tool_start') {
-        writers.stderr.write(`[tool] ${event.call.name} 开始\n`);
+        const toolName = sanitizeLogField(event.call.name);
+        const filePath = event.call.name === 'read_file' ? event.call.input.path : undefined;
+        const target =
+          typeof filePath === 'string' && filePath !== ''
+            ? ` ${sanitizeLogField(filePath)}`
+            : '';
+        writers.stderr.write(`[tool] ${toolName} 开始${target}\n`);
       } else if (event.type === 'tool_end') {
-        writers.stderr.write(`[tool] ${event.call.name} ${event.result.isError ? '失败' : '完成'}\n`);
+        writers.stderr.write(
+          `[tool] ${sanitizeLogField(event.call.name)} ${event.result.isError ? '失败' : '完成'}\n`,
+        );
       } else if (event.type === 'run_end' && event.reason === 'max_steps') {
         writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
       }
@@ -180,27 +210,97 @@ export async function streamTurn(
   }
 }
 
+/** 拆出行尾连续反斜杠：content 为反斜杠之前的部分，count 为行尾反斜杠个数。 */
+function splitTrailingBackslashes(raw: string): { content: string; count: number } {
+  const trimmed = raw.trimEnd();
+  let count = 0;
+  let index = trimmed.length - 1;
+  while (index >= 0 && trimmed[index] === '\\') {
+    count += 1;
+    index -= 1;
+  }
+  return { content: trimmed.slice(0, index + 1), count };
+}
+
+/** 行尾奇数个反斜杠时最后一个作为续行标记，偶数个为字面反斜杠转义。 */
+function isContinuationLine(raw: string): boolean {
+  return splitTrailingBackslashes(raw).count % 2 === 1;
+}
+
+/** 处理行尾转义：`\\` 表示字面反斜杠；奇数个时去掉续行标记并保留成对转义的单个反斜杠。 */
+function unescapeTrailingBackslashes(raw: string): string {
+  const { content, count } = splitTrailingBackslashes(raw);
+  if (count === 0) {
+    return raw;
+  }
+  return `${content}${'\\'.repeat(Math.floor(count / 2))}`;
+}
+
+export interface ComposeMessagesOptions {
+  /** 是否启用行尾反斜杠续行；管道等非交互输入应设为 false，避免破坏逐行语义。 */
+  continuation?: boolean;
+}
+
+/**
+ * 把逐行输入合并为完整消息：行尾奇数个反斜杠时最后一个作为续行标记，去掉标记后用换行拼接后续行；
+ * 行尾 `\\` 转义为字面单个反斜杠，偶数个反斜杠不触发续行。保留各行缩进；
+ * 遇到不以续行标记结尾的行即构成一条消息。输入流结束仍有未完成的续行时一并提交。
+ * continuation 为 false 时逐行 trim 后直接发送，不合并续行也不处理转义。
+ */
+export async function* composeMessages(
+  lines: AsyncIterable<string>,
+  options: ComposeMessagesOptions = {},
+): AsyncGenerator<string> {
+  if (options.continuation === false) {
+    for await (const raw of lines) {
+      const line = raw.trim();
+      if (line !== '') {
+        yield line;
+      }
+    }
+    return;
+  }
+
+  let pending: string[] = [];
+  for await (const raw of lines) {
+    if (isContinuationLine(raw)) {
+      pending.push(unescapeTrailingBackslashes(raw));
+      continue;
+    }
+    pending.push(unescapeTrailingBackslashes(raw));
+    const message = pending.join('\n');
+    pending = [];
+    if (message.trim() !== '') {
+      yield message;
+    }
+  }
+  const rest = pending.join('\n');
+  if (rest.trim() !== '') {
+    yield rest;
+  }
+}
+
 export interface RunReplOptions {
   /** 当前轮次的 AbortController 变化时回调；回合结束时回调 undefined。 */
   onTurnController?: (controller: AbortController | undefined) => void;
+  /** 是否启用行尾反斜杠续行；默认 true，CLI 管道输入传 false。 */
+  continuation?: boolean;
 }
 
-/** 交互式 REPL 循环：逐行读取输入，处理 `/exit` 与 `/clear`。 */
+/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息，`\\` 转义字面反斜杠），处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
   lines: AsyncIterable<string>,
   options: RunReplOptions = {},
 ): Promise<void> {
-  for await (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (line === '') {
-      continue;
-    }
-    if (line === '/exit') {
+  const continuation = options.continuation ?? true;
+  for await (const line of composeMessages(lines, { continuation })) {
+    const command = line.trim();
+    if (command === '/exit') {
       return;
     }
-    if (line === '/clear') {
+    if (command === '/clear') {
       agent.session.clear();
       writers.stderr.write('会话已清空\n');
       continue;
@@ -260,20 +360,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  const interactive = process.stdin.isTTY === true;
   const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
   const sessionHint =
     args.session !== undefined
       ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
       : `会话：${runtime.session.id}`;
+  const replHints = interactive
+    ? '输入 /exit 退出，/clear 清空会话，行尾加 \\ 可续行'
+    : '输入 /exit 退出，/clear 清空会话';
   writers.stderr.write(
-    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话）\n`,
+    `模型：${config.model.model}${profileHint}，${sessionHint}（${replHints}）\n`,
   );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
   const rl = createInterface({
     input: process.stdin,
     output: process.stderr,
-    terminal: process.stdin.isTTY === true,
+    terminal: interactive,
   });
   let rlClosed = false;
   rl.on('close', () => {
@@ -306,11 +410,14 @@ async function main(): Promise<void> {
           yield line;
           // 管道输入时 stdin 可能在上一轮处理期间已关闭，此时再 prompt 会抛 ERR_USE_AFTER_CLOSE。
           if (!rlClosed) {
+            // 仅交互终端展示续行提示符；管道输入逐行处理，不进入续行状态。
+            rl.setPrompt(interactive && isContinuationLine(line) ? '... ' : '> ');
             rl.prompt();
           }
         }
       })(),
       {
+        continuation: interactive,
         onTurnController: (controller) => {
           turnController = controller;
         },
