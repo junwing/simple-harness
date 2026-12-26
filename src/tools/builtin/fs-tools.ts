@@ -225,6 +225,8 @@ interface ReadState extends ReadLimits {
   firstEmittedLine: number;
   lastEmittedLine: number;
   totalLines: number;
+  /** offset 之前的未终止片段被流式丢弃时为 true，EOF 时需补计一次行数。 */
+  discardedUnterminated: boolean;
   stopped: boolean;
   truncation: 'none' | 'lines' | 'bytes' | 'line-truncated';
   nextOffset: number;
@@ -239,6 +241,7 @@ function createReadState(limits: ReadLimits): ReadState {
     firstEmittedLine: 0,
     lastEmittedLine: 0,
     totalLines: 0,
+    discardedUnterminated: false,
     stopped: false,
     truncation: 'none',
     nextOffset: 0,
@@ -335,7 +338,13 @@ async function streamFileLines(
 
   if (!state.stopped) {
     pending += decodeUtf8(decoder, undefined, false, relative);
-    if (pending !== '') consumeReadLine(state, pending, false);
+    if (pending !== '') {
+      consumeReadLine(state, pending, false);
+    } else if (state.discardedUnterminated) {
+      // 最后一行无尾换行且因位于 offset 之前被丢弃，EOF 时补计一次。
+      state.totalLines += 1;
+      state.discardedUnterminated = false;
+    }
   }
 
   if (state.totalLines < state.offset) {
@@ -373,7 +382,10 @@ function decodeUtf8(
 function keepPendingLeftover(state: ReadState, leftover: string): string {
   if (leftover === '') return '';
   const lineNo = state.totalLines + 1;
-  if (lineNo < state.offset) return '';
+  if (lineNo < state.offset) {
+    state.discardedUnterminated = true;
+    return '';
+  }
   if (leftover.length > state.maxReadBytes) {
     consumeReadLine(state, leftover.slice(0, state.maxReadBytes), false);
     return '';
@@ -383,6 +395,7 @@ function keepPendingLeftover(state: ReadState, leftover: string): string {
 
 function consumeReadLine(state: ReadState, rawLine: string, terminatedByNewline: boolean): void {
   state.totalLines += 1;
+  state.discardedUnterminated = false;
   const lineNo = state.totalLines;
   if (lineNo < state.offset) return;
   if (state.emittedCount >= state.limit) {

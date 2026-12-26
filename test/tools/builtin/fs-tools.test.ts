@@ -206,6 +206,25 @@ test('read_file：offset 越界报错，空文件默认读取返回空串', asyn
   assert.match(emptyOutOfRange.message, /0 line/);
 });
 
+test('read_file：无尾换行文件的总行数统计准确', async (t) => {
+  const { root, call } = await setup(t);
+  await writeFile(path.join(root, 'no-newline.txt'), 'x\ny');
+  const twoLines = await expectHarnessError(
+    call('read_file', { path: 'no-newline.txt', offset: 3 }),
+    'TOOL_OFFSET_OUT_OF_RANGE',
+  );
+  assert.match(twoLines.message, /has 2 line\(s\)/);
+
+  await writeFile(path.join(root, 'oneline.txt'), 'z'.repeat(300 * 1024));
+  const truncated = (await call('read_file', { path: 'oneline.txt' })) as string;
+  assert.match(truncated, /remainder of this line omitted/);
+  const oneLine = await expectHarnessError(
+    call('read_file', { path: 'oneline.txt', offset: 2 }),
+    'TOOL_OFFSET_OUT_OF_RANGE',
+  );
+  assert.match(oneLine.message, /has 1 line\(s\)/);
+});
+
 test('read_file：NUL 与非法 UTF-8 均报 TOOL_BINARY_FILE', async (t) => {
   const { root, call } = await setup(t);
   await writeFile(path.join(root, 'nul.bin'), Buffer.from([0x61, 0x00, 0x62]));
