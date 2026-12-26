@@ -150,7 +150,7 @@ function createReadFileTool(
   return {
     name: 'read_file',
     description:
-      `Read a UTF-8 text file from the workspace and return it with 1-based line numbers. Supports offset/limit (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}); long output is truncated at a byte limit with a next-offset hint. Binary files are rejected.`,
+      `Read a UTF-8 text file from the workspace and return it with 1-based line numbers. Empty files return an empty string. Supports offset/limit (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}); long output is truncated at a byte limit with a next-offset hint. Binary files are rejected.`,
     inputSchema: READ_FILE_SCHEMA,
     async execute(input, context) {
       context.signal?.throwIfAborted();
@@ -339,6 +339,9 @@ async function streamFileLines(
   }
 
   if (state.totalLines < state.offset) {
+    if (state.totalLines === 0 && state.offset === 1) {
+      return '';
+    }
     throw new HarnessError(
       `Offset ${state.offset} is out of range: ${relative} has ${state.totalLines} line(s)`,
       { code: 'TOOL_OFFSET_OUT_OF_RANGE' },

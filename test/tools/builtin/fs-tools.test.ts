@@ -188,7 +188,7 @@ test('read_file：首行超长时截断该行并明确说明无法按 offset 续
   );
 });
 
-test('read_file：offset 越界与空文件报 TOOL_OFFSET_OUT_OF_RANGE', async (t) => {
+test('read_file：offset 越界报错，空文件默认读取返回空串', async (t) => {
   const { root, call } = await setup(t);
   await writeFile(path.join(root, 'short.txt'), 'a\nb\n');
   const outOfRange = await expectHarnessError(
@@ -198,11 +198,12 @@ test('read_file：offset 越界与空文件报 TOOL_OFFSET_OUT_OF_RANGE', async 
   assert.match(outOfRange.message, /2 line/);
 
   await writeFile(path.join(root, 'empty.txt'), '');
-  const empty = await expectHarnessError(
-    call('read_file', { path: 'empty.txt' }),
+  assert.equal((await call('read_file', { path: 'empty.txt' })) as string, '');
+  const emptyOutOfRange = await expectHarnessError(
+    call('read_file', { path: 'empty.txt', offset: 2 }),
     'TOOL_OFFSET_OUT_OF_RANGE',
   );
-  assert.match(empty.message, /0 line/);
+  assert.match(emptyOutOfRange.message, /0 line/);
 });
 
 test('read_file：NUL 与非法 UTF-8 均报 TOOL_BINARY_FILE', async (t) => {
