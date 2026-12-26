@@ -447,7 +447,8 @@ export interface ResolvedToolsConfig {
 - 未信任的项目层与本地覆盖层（`isProjectControlledLayer` 为真且 `trustProject` 为假）：
   - 整段 `tools` 配置忽略并删除，告警 `CONFIG_UNTRUSTED_PROJECT_IGNORED`，字段路径为 `tools`；
   - 与 `agent.system` 的处理方式一致：先归一化，再由 `stripUntrustedLayerFields` 在合并前剥离，保证仓库内容不能让配置结构错误阻断启动；
-  - 未信任层试图开启 Shell、修改 `workspaceRoot`、放宽上限均不会生效。
+  - 未信任层试图开启 Shell、修改 `workspaceRoot`、放宽上限均不会生效；
+  - 信任闸门仅约束配置权限，不改变文件工具的默认可用性：未信任仓库下四个文件工具仍默认启用，可写/删工作区内文件（`delete_file` 不可恢复）；敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行。
 - 可信层（用户级、显式 `--config`、受信任的项目/本地层）：
   - 数值超上限时截断到上限并告警 `CONFIG_VALUE_CLAMPED`；
   - `workspaceRoot` 允许指向项目外路径（由用户显式配置决定）。
@@ -725,6 +726,7 @@ pnpm build
 | 风险 | 影响 | 缓解措施 |
 | --- | --- | --- |
 | Prompt 注入诱导 Shell 执行危险命令 | 数据损坏、凭据泄露 | `run_shell` 默认关闭；默认最小环境变量；文档明确高权限本质；后续再引入审批或沙箱 |
+| Prompt 注入诱导写 / 删工作区文件 | 工作区内文件被改写或删除（`delete_file` 不可恢复） | 四个文件工具默认启用且不受信任闸门降权；信任闸门只限制仓库配置权限、不代表内容可信；路径围栏只防越界不防工作区内修改；文档明确边界，敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行；后续可评估只读模式与审批 |
 | 取消或超时后残留子进程或挂起 | 后台进程继续写文件、占用资源或工具调用卡死 | 独立进程组、`SIGTERM` 后 `SIGKILL`、Windows 树杀；主进程退出后排空限时 + 最终硬截止销毁管道；测试覆盖逃逸后代持有管道的场景，并记录无法可靠杀死逃逸进程的边界 |
 | 大文件或超长输出撑爆内存/上下文 | 运行时卡顿、token 超限 | 读取流式提前停止；字节上限；写/改/删只返回元数据；Shell 头尾截断并标注 |
 | 符号链接或路径构造逃逸工作区 | 读写工作区外文件 | 统一 `realpath` + `path.relative` 围栏；写/改/删拒绝符号链接；新建文件校验最近祖先 |
