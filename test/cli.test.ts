@@ -112,6 +112,36 @@ test('streamTurn 在 read_file 启动日志后附加文件路径', async () => {
   assert.equal(err.join(''), '[tool] read_file 开始 README.md\n[tool] read_file 完成\n');
 });
 
+test('streamTurn 清洗工具名与路径中的换行和控制字符', async () => {
+  const readCall = {
+    id: 'c1',
+    name: 'read_file',
+    input: { path: 'bad\n[log]\x1b[31m' },
+  };
+  const fakeNameCall = {
+    id: 'c2',
+    name: 'evil\n[tool] fake 完成',
+    input: {},
+  };
+  const agent = createEventAgent([
+    { type: 'tool_start', call: readCall },
+    { type: 'tool_end', call: readCall, result: { callId: 'c1', content: 'ok', isError: false } },
+    { type: 'tool_start', call: fakeNameCall },
+    { type: 'tool_end', call: fakeNameCall, result: { callId: 'c2', content: 'ok', isError: false } },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters();
+
+  await streamTurn(agent, '读文件', writers);
+
+  const log = err.join('');
+  assert.equal(log.includes('\x1b'), false);
+  assert.equal(log.includes('\n[tool] fake'), false);
+  assert.equal(log.split('\n').filter((line) => line !== '').length, 4);
+  assert.match(log, /\\u000a/);
+  assert.match(log, /\\u001b/);
+});
+
 test('streamTurn 捕获运行错误：输出到 stderr 且为已输出文本补换行', async () => {
   const agent: Agent = {
     session: new InMemorySession('test'),

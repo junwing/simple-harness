@@ -142,6 +142,28 @@ function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliC
   };
 }
 
+const MAX_LOG_FIELD_CHARS = 200;
+
+/** 清洗写入 stderr 的模型可控字段：转义控制字符并限制长度，避免伪造日志行或注入 ANSI 序列。 */
+function sanitizeLogField(value: string): string {
+  let sanitized = '';
+  let count = 0;
+  for (const char of value) {
+    if (count >= MAX_LOG_FIELD_CHARS) {
+      sanitized += '…';
+      break;
+    }
+    const codePoint = char.codePointAt(0) ?? 0;
+    if (codePoint < 0x20 || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f)) {
+      sanitized += `\\u${codePoint.toString(16).padStart(4, '0')}`;
+    } else {
+      sanitized += char;
+    }
+    count += 1;
+  }
+  return sanitized;
+}
+
 /**
  * 执行一轮对话并渲染事件流：
  * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
@@ -160,11 +182,17 @@ export async function streamTurn(
         writers.stdout.write(event.text);
         wroteText = true;
       } else if (event.type === 'tool_start') {
+        const toolName = sanitizeLogField(event.call.name);
         const filePath = event.call.name === 'read_file' ? event.call.input.path : undefined;
-        const target = typeof filePath === 'string' && filePath !== '' ? ` ${filePath}` : '';
-        writers.stderr.write(`[tool] ${event.call.name} 开始${target}\n`);
+        const target =
+          typeof filePath === 'string' && filePath !== ''
+            ? ` ${sanitizeLogField(filePath)}`
+            : '';
+        writers.stderr.write(`[tool] ${toolName} 开始${target}\n`);
       } else if (event.type === 'tool_end') {
-        writers.stderr.write(`[tool] ${event.call.name} ${event.result.isError ? '失败' : '完成'}\n`);
+        writers.stderr.write(
+          `[tool] ${sanitizeLogField(event.call.name)} ${event.result.isError ? '失败' : '完成'}\n`,
+        );
       } else if (event.type === 'run_end' && event.reason === 'max_steps') {
         writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
       }
