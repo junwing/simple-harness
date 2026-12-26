@@ -334,7 +334,7 @@ Agent loop 约定：
 - 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
-- 支持 `/exit`、`/clear`；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
+- 支持 `/exit`、`/clear`；交互式终端（`stdin.isTTY`）下行尾 `\` 可续行为多行消息并保留各行缩进，管道等非交互输入逐行 trim 后直接发送、不做续行合并；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
 - CLI 自身不直接实现工具；内置默认工具、启用的 Skills / MCP 工具均由 bootstrap 注册。
 
 ### 4.8 默认内置工具

@@ -208,6 +208,29 @@ test('composeMessages 在输入流结束时提交未完成的续行内容', asyn
   assert.deepEqual(messages, ['只有续行\n没有结尾']);
 });
 
+test('composeMessages 保留续行消息首行缩进', async () => {
+  const messages: string[] = [];
+  for await (const message of composeMessages(
+    lines('  第一行\\', '    第二行\\', '  第三行', '   ', '/exit'),
+  )) {
+    messages.push(message);
+  }
+
+  assert.deepEqual(messages, ['  第一行\n    第二行\n  第三行', '/exit']);
+});
+
+test('composeMessages 关闭续行时逐行发送，行尾反斜杠不合并', async () => {
+  const messages: string[] = [];
+  for await (const message of composeMessages(
+    lines('C:\\path\\', 'next', '   ', '  hi  '),
+    { continuation: false },
+  )) {
+    messages.push(message);
+  }
+
+  assert.deepEqual(messages, ['C:\\path\\', 'next', 'hi']);
+});
+
 test('runRepl 支持续行输入并把多行内容作为单条消息发送', async () => {
   const calls: string[] = [];
   const agent: Agent = {
@@ -220,10 +243,26 @@ test('runRepl 支持续行输入并把多行内容作为单条消息发送', asy
   };
   const { writers, out } = createWriters();
 
-  await runRepl(agent, writers, lines('第一行\\', '第二行', '/exit'));
+  await runRepl(agent, writers, lines('第一行\\', '  第二行', '/exit'));
 
-  assert.deepEqual(calls, ['第一行\n第二行']);
-  assert.equal(out.join(''), '收到:第一行\n第二行\n');
+  assert.deepEqual(calls, ['第一行\n  第二行']);
+  assert.equal(out.join(''), '收到:第一行\n  第二行\n');
+});
+
+test('runRepl 关闭续行时管道输入逐行发送', async () => {
+  const calls: string[] = [];
+  const agent: Agent = {
+    session: new InMemorySession('s'),
+    async *run(input) {
+      calls.push(input);
+      yield { type: 'run_end', reason: 'completed' };
+    },
+  };
+  const { writers } = createWriters();
+
+  await runRepl(agent, writers, lines('trail\\', 'next', '/exit'), { continuation: false });
+
+  assert.deepEqual(calls, ['trail\\', 'next']);
 });
 
 test('parseCliArgs 解析 --config / --profile / --model / --session 与 help', () => {

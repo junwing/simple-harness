@@ -187,11 +187,30 @@ function isContinuationLine(raw: string): boolean {
   return raw.trimEnd().endsWith('\\');
 }
 
+export interface ComposeMessagesOptions {
+  /** 是否启用行尾反斜杠续行；管道等非交互输入应设为 false，避免破坏逐行语义。 */
+  continuation?: boolean;
+}
+
 /**
  * 把逐行输入合并为完整消息：行尾反斜杠表示续行，去掉续行符后用换行拼接后续行，
  * 保留各行缩进；遇到不以反斜杠结尾的行即构成一条消息。输入流结束仍有未完成的续行时一并提交。
+ * continuation 为 false 时逐行 trim 后直接发送，不合并续行。
  */
-export async function* composeMessages(lines: AsyncIterable<string>): AsyncGenerator<string> {
+export async function* composeMessages(
+  lines: AsyncIterable<string>,
+  options: ComposeMessagesOptions = {},
+): AsyncGenerator<string> {
+  if (options.continuation === false) {
+    for await (const raw of lines) {
+      const line = raw.trim();
+      if (line !== '') {
+        yield line;
+      }
+    }
+    return;
+  }
+
   let pending: string[] = [];
   for await (const raw of lines) {
     if (isContinuationLine(raw)) {
@@ -199,14 +218,14 @@ export async function* composeMessages(lines: AsyncIterable<string>): AsyncGener
       continue;
     }
     pending.push(raw);
-    const message = pending.join('\n').trim();
+    const message = pending.join('\n');
     pending = [];
-    if (message !== '') {
+    if (message.trim() !== '') {
       yield message;
     }
   }
-  const rest = pending.join('\n').trim();
-  if (rest !== '') {
+  const rest = pending.join('\n');
+  if (rest.trim() !== '') {
     yield rest;
   }
 }
@@ -214,20 +233,24 @@ export async function* composeMessages(lines: AsyncIterable<string>): AsyncGener
 export interface RunReplOptions {
   /** 当前轮次的 AbortController 变化时回调；回合结束时回调 undefined。 */
   onTurnController?: (controller: AbortController | undefined) => void;
+  /** 是否启用行尾反斜杠续行；默认 true，CLI 管道输入传 false。 */
+  continuation?: boolean;
 }
 
-/** 交互式 REPL 循环：读取输入（行尾 `\` 可续行为多行消息），处理 `/exit` 与 `/clear`。 */
+/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息），处理 `/exit` 与 `/clear`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
   lines: AsyncIterable<string>,
   options: RunReplOptions = {},
 ): Promise<void> {
-  for await (const line of composeMessages(lines)) {
-    if (line === '/exit') {
+  const continuation = options.continuation ?? true;
+  for await (const line of composeMessages(lines, { continuation })) {
+    const command = line.trim();
+    if (command === '/exit') {
       return;
     }
-    if (line === '/clear') {
+    if (command === '/clear') {
       agent.session.clear();
       writers.stderr.write('会话已清空\n');
       continue;
@@ -287,20 +310,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  const interactive = process.stdin.isTTY === true;
   const profileHint = config.profile !== undefined ? `，profile：${config.profile}` : '';
   const sessionHint =
     args.session !== undefined
       ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
       : `会话：${runtime.session.id}`;
+  const replHints = interactive
+    ? '输入 /exit 退出，/clear 清空会话，行尾加 \\ 可续行'
+    : '输入 /exit 退出，/clear 清空会话';
   writers.stderr.write(
-    `模型：${config.model.model}${profileHint}，${sessionHint}（输入 /exit 退出，/clear 清空会话，行尾加 \\ 可续行）\n`,
+    `模型：${config.model.model}${profileHint}，${sessionHint}（${replHints}）\n`,
   );
 
   // 提示符与输入回显走 stderr，stdout 只保留模型输出的文本，便于通过管道使用。
   const rl = createInterface({
     input: process.stdin,
     output: process.stderr,
-    terminal: process.stdin.isTTY === true,
+    terminal: interactive,
   });
   let rlClosed = false;
   rl.on('close', () => {
@@ -333,13 +360,14 @@ async function main(): Promise<void> {
           yield line;
           // 管道输入时 stdin 可能在上一轮处理期间已关闭，此时再 prompt 会抛 ERR_USE_AFTER_CLOSE。
           if (!rlClosed) {
-            // 续行状态与上一行是否以反斜杠结尾一致，用不同提示符提示输入尚未提交。
-            rl.setPrompt(isContinuationLine(line) ? '... ' : '> ');
+            // 仅交互终端展示续行提示符；管道输入逐行处理，不进入续行状态。
+            rl.setPrompt(interactive && isContinuationLine(line) ? '... ' : '> ');
             rl.prompt();
           }
         }
       })(),
       {
+        continuation: interactive,
         onTurnController: (controller) => {
           turnController = controller;
         },
