@@ -80,7 +80,8 @@ types / errors
 │   └── config.example.yaml      # 项目级配置示例
 ├── docs/
 │   ├── config-design.md         # 配置方案设计
-│   └── builtin-tools-design.md  # 默认内置工具方案设计
+│   ├── builtin-tools-design.md  # 默认内置工具方案设计
+│   └── pr-2-review-archive.md   # PR #2 评审意见归档、关键决策与整改跟踪
 ├── src/
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型

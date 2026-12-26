@@ -186,7 +186,7 @@ export type {
 **行为**：
 
 1. 路径围栏解析后确认目标是普通文件（读取允许指向工作区内的符号链接，其真实目标必须仍在工作区内）。
-2. 按块读取并在每个已读块中检查 NUL：包含 NUL 视为二进制，直接报 `TOOL_BINARY_FILE`（与 `edit_file` 的 NUL 检查口径一致，不再只嗅探开头 8 KiB）。
+2. 按块读取并在每个已读块中检查 NUL：包含 NUL 视为二进制，直接报 `TOOL_BINARY_FILE`（与 `edit_file` 的 NUL 检查口径对已读取的块一致，不再只嗅探开头 8 KiB；因行数或字节预算提前停止时，停止点之后未读到的部分不检查）。
 3. 按块读取并用流式 UTF-8 解码器解码；遇到非法 UTF-8 序列同样报 `TOOL_BINARY_FILE`，不静默替换。
 4. 从 `offset` 行开始输出，未传 `limit` 时默认读 1000 行（由 `tools.builtin.readDefaultLimit` 配置，默认 1000、上限 2000）；每行格式为 6 位右对齐行号 + 制表符 + 内容。
 5. 累计输出达到 `maxReadBytes`（默认 256 KiB）或已读取 `limit` 行时停止，不把整个大文件载入内存。若因行数限制或字节限制提前结束，在末尾追加一行：
@@ -324,7 +324,7 @@ export type {
    - POSIX 使用 `detached: true` 建立新进程组，超时或取消时先 `kill(-pid, 'SIGTERM')`，2 秒宽限后 `kill(-pid, 'SIGKILL')`；
    - Windows 使用 `taskkill /pid <pid> /T /F`，失败再调用 `child.kill()`；
    - 正常完成等待 `close` 以收齐输出；主进程 `exit` 后检测进程组：POSIX 下若同组仍有存活后台进程，则保留超时计时器继续等待 `close`（后台结束后收齐输出，过长则超时终止整个进程组），避免静默截断同组后台输出或留下孤儿进程；
-   - 若同组后台进程自行关闭或重定向 stdio 导致 `close` 提前触发，工具按主进程退出码返回，并在输出追加 `note: process group still has running process(es); they were not waited for or terminated`；这类进程不会被等待或终止；
+   - 若同组后台进程自行关闭或重定向 stdio 导致 `close` 提前触发，工具按主进程退出码返回，并在输出追加 `note: process group still has running process(es); they were not waited for or terminated`；这类进程不会被等待或终止；Windows 不支持 POSIX 进程组检测，不输出该 note；
    - 仅当进程组已无存活成员但 stdout/stderr 仍被逃逸后代持有（或 Windows 无法检测时），给 stdio 短暂排空窗口（200 ms），到期仍未 `close` 时主动销毁管道、在输出追加 `note: output pipes remained open after process exit; remaining output was discarded` 并结算；
    - 超时或取消在 `SIGKILL` 宽限后再设 500 ms 最终硬截止（纯防御分支）：到期仍未结算则销毁管道、补齐同样的输出丢弃 note 并按已捕获输出 reject，确保工具调用不会无限等待。
 6. 输出采集：stdout 与 stderr 分别保留头部与尾部，合计上限为 `maxOutputBytes`（默认 128 KiB），超出部分记录省略字节数并插入截断标记；不向模型流式发送中间输出。
@@ -378,7 +378,8 @@ stderr:
 - Windows 盘符、大小写不敏感、保留文件名等差异首版仅做条件分支与基础测试，主要验收平台为 macOS / Linux。
 - 路径围栏只约束文件工具；`run_shell` 允许任意命令，不能靠路径规则限制，因此默认关闭。
 - 通过 `setsid` / 守护化等方式逃出进程组的后代进程无法仅靠进程组信号可靠杀死；实现保证超时、取消与正常结算不会因子进程持有管道而永久挂起，但这类后代可能残留，其退出后继续输出的内容会在 200 ms 排空窗口后丢弃并附 note 提示，后续如需强约束需引入 OS 沙箱或 cgroups。
-- 普通同组后台进程（`{ ... } &` 等）不属于逃逸后代：保持 stdout/stderr 打开时其输出会被继续等待至结束或超时，不会被固定排空窗口截断；若其自行关闭/重定向 stdio，工具会立即返回并在输出附 note 提示进程组仍有存活进程，不会等待或终止它们；Windows 不支持 POSIX 进程组检测，沿用排空窗口策略。
+- 普通同组后台进程（`{ ... } &` 等）不属于逃逸后代：保持 stdout/stderr 打开时其输出会被继续等待至结束或超时，不会被固定排空窗口截断；若其自行关闭/重定向 stdio，工具会立即返回并在输出附 note 提示进程组仍有存活进程，不会等待或终止它们；Windows 不支持 POSIX 进程组检测，沿用排空窗口策略且不输出残留 note。
+- `process.kill(-pid, 0)` 无法区分僵尸进程：理论上同组后台进程刚退出、尚未被 init 回收的极短窗口可能误报残留 note；实测已结束的后台命令未触发，仅作为已知边界记录，不引入额外探测。
 
 ## 5. 配置设计
 
