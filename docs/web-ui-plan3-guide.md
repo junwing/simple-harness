@@ -1047,7 +1047,7 @@ tail -5 /tmp/run.sse
 
 性能与容量基线（fake Provider，单实例，记录到验收报告）：
 
-- [ ] 压测环境将 `WEB_MAX_ACTIVE_SESSIONS` 调大至 120（默认上限 50 下先验证 50 个会话各 1 路运行），使用 100 个会话各发起 1 路并发 SSE 运行，错误率为 0 且无 `SESSION_CAPACITY`；进程无持续内存增长。
+- [ ] 压测环境将 `WEB_MAX_ACTIVE_SESSIONS` 调大至 120，并将 `WEB_RATE_LIMIT_RUNS_PER_MIN` 与 `WEB_RATE_LIMIT_API_PER_MIN` 调大至足以覆盖 100 次运行及相应请求（或用多用户分摊），避免 429 干扰容量结论；默认上限 50 下先验证 50 个会话各 1 路运行。使用 100 个会话各发起 1 路并发 SSE 运行，错误率为 0 且无 `SESSION_CAPACITY`；进程无持续内存增长。
 - [ ] 不含模型耗时的接口开销：普通 JSON 接口 P95 ≤ 200ms；SSE 事件从 `AgentEvent` 到写出额外开销 P95 ≤ 200ms。
 - [ ] 空闲会话按 `WEB_SESSION_IDLE_TTL_MS` 回收，`active_sessions` 回到基线；进程 RSS 回到稳定水平。
 - [ ] 前端首屏 JS gzip ≤ 300KB；页面刷新后会话历史可完整恢复。
