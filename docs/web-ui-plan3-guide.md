@@ -171,6 +171,10 @@ const configPath = process.env.WEB_HARNESS_CONFIG;
 if (!configPath) {
   throw new Error('必须设置 WEB_HARNESS_CONFIG');
 }
+// 禁止使用 HARNESS_CONFIG 替代显式配置，也禁止通过 HARNESS_TRUST_PROJECT 影响信任闸门
+if (process.env.HARNESS_CONFIG !== undefined || process.env.HARNESS_TRUST_PROJECT !== undefined) {
+  throw new Error('禁止设置 HARNESS_CONFIG / HARNESS_TRUST_PROJECT');
+}
 const baseConfig = loadHarnessConfig({
   configPath,
   cwd: process.env.WEB_WORKSPACE_ROOT,
@@ -180,9 +184,9 @@ const baseConfig = loadHarnessConfig({
 ```
 
 说明：
-- `loadHarnessConfig` 实际按 `options.configPath ?? readExplicitConfigPath(env)` 选择显式配置，而 `readExplicitConfigPath` 读取的是 `HARNESS_CONFIG` 环境变量。两者都缺失时会重新启用自动发现（从 `cwd` 向上查找 `.harness/` 与用户目录），因此服务启动校验必须拒绝环境中出现 `HARNESS_CONFIG`。
+- `loadHarnessConfig` 实际按 `options.configPath ?? readExplicitConfigPath(env)` 选择显式配置，而 `readExplicitConfigPath` 读取的是 `HARNESS_CONFIG` 环境变量。两者都缺失时会重新启用自动发现（从 `cwd` 向上查找 `.harness/` 与用户目录），因此上面的启动校验在缺少 `WEB_HARNESS_CONFIG` 或环境中出现 `HARNESS_CONFIG` 时都会拒绝启动（完整校验顺序见 4.3）。
 - 传入 `configPath` 时配置发现被禁用，只加载该文件与 `HARNESS_*` 环境变量覆盖，不会合并 `~/.harness/config.yaml` 或仓库 `.harness/config.yaml`。
-- `trustProject` 的解析为 `options.trustProject ?? (HARNESS_TRUST_PROJECT === '1' || 'true')`；本服务显式传 `false`，同时启动校验拒绝环境中出现 `HARNESS_TRUST_PROJECT`，避免误配或后续改动破坏该策略。
+- `trustProject` 的解析为 `options.trustProject ?? (HARNESS_TRUST_PROJECT === '1' || 'true')`；本服务显式传 `false`，同时上面的启动校验拒绝环境中出现 `HARNESS_TRUST_PROJECT`，避免误配或后续改动破坏该策略。
 - `HARNESS_BASE_URL`、`HARNESS_MODEL`、`HARNESS_PROFILE`、`HARNESS_API_KEY` 仍属允许的模型覆盖变量；生产环境除非有意切换，否则不要设置前三者。
 
 关键事实必须记住：
@@ -565,7 +569,7 @@ function scopeConfig(
 }
 ```
 
-说明：`scopeConfig` 只强制覆盖 `session.storage/dir`、`tools.builtin.workspaceRoot` 与 `tools.builtin.shell.enabled=false`；`tools.builtin.enabled` 等其余字段继承基准配置，保留通过基准配置关闭全部内置工具的能力。
+说明：`scopeConfig` 只强制覆盖 `session.storage/dir`、`tools.builtin.workspaceRoot` 与 `tools.builtin.shell.enabled=false`；`tools.builtin.enabled` 等其余字段继承基准配置，保留通过基准配置关闭全部内置工具的能力。注意：含 `[tool]` 的 fake 用例（如 T07）依赖基准配置保持默认的 `tools.builtin.enabled: true`；关闭内置工具的环境下该用例预期为工具失败路径（详见 4.7 与 8.2 T07）。
 
 派生规则：
 
@@ -586,6 +590,7 @@ const runtime = await createHarnessFromConfig(scopedConfig, {
 
 ```ts
 import { createDefaultProviderRegistry } from 'learn-agent';
+import type { ResolvedConfig } from 'learn-agent';
 import { createFakeProvider } from './dev/fake-provider.ts';
 
 const registry = createDefaultProviderRegistry();
@@ -657,6 +662,7 @@ Hono 实现提示：可用 `streamSSE` 编写流，但必须显式调用写入�
 
 - 仅当 `NODE_ENV !== 'production'` 且 `WEB_DEV_FAKE_PROVIDER=1` 时启用；生产环境读到 `WEB_DEV_FAKE_PROVIDER=1` 必须启动失败。
 - 通过 `ProviderRegistry` 注册自定义类型 `dev-fake`，按 4.3 的 fake 分支将其注入 `deps.registry`，并在用户作用域配置拷贝中把 `model.type` 改为 `dev-fake`、`apiKey` 置为空占位；开发配置需提供占位密钥以通过 `loadHarnessConfig` 校验（例如 `HARNESS_API_KEY=dev-placeholder`）；其余装配（`Session`、内置工具、Skills、MCP）仍走 `createHarnessFromConfig`，保证测到真实链路。
+- `createFakeProvider()` 返回的对象必须实现核心库的 `Provider` 接口：`readonly name: string` 与 `stream(request: ChatRequest, signal?: AbortSignal): AsyncIterable<ProviderEvent>`（相关类型从 `learn-agent` 以 `import type` 导入）。`tool_call` 事件的形状为 `{ type: 'tool_call', call: ToolCall }`，其中 `ToolCall` 为 `{ id, name, input }`；工具参数对象的字段名是 `input`（不是 `arguments`），`id` 需在同一次运行内唯一。`stream` 必须接收并尊重 `signal`：`[slow]` 的延迟等待在 `signal` 中止时应立即以 `AbortError` 结束，避免取消/断连用例等待完整延迟。
 - 固定行为（测试用例依赖以下约定，此处描述 Fake Provider 的 Provider 层输出）：
 
 | 输入特征 | Fake Provider 行为（Provider 层） |
@@ -668,7 +674,7 @@ Hono 实现提示：可用 `streamSSE` 编写流，但必须显式调用写入�
 
 事件层级说明：上表的 `text_delta` 映射为 3.4 的 SSE 事件；`tool_call`、`usage`、`finish` 是 Provider 层事件（`ProviderEvent`），由 Agent loop 内部消费并转换为 `AgentEvent`：工具调用体现为 `tool_start` / `tool_end`，用量只在 `run_end.usage` 中输出，`finish: stop` 不单独发送 SSE 事件。实现时不得把 `ProviderEvent` 直接写入 SSE 信封。
 
-开发与测试初始化时在当前工作区写入 `hello.txt`（内容 `hello`）以便 `[tool]` 成功；同时可删除该文件验证工具失败回填路径。Fake Provider 不发起任何网络请求。
+开发与测试初始化时在当前工作区写入 `hello.txt`（内容 `hello`）以便 `[tool]` 成功；同时可删除该文件验证工具失败回填路径。`[tool]` 用例（含 T07）隐含要求基准配置保持 `tools.builtin.enabled: true`（默认值，作用域配置会继承该字段，见 4.3）；若基准配置整体关闭内置工具，Fake Provider 仍会发出 `read_file` 的 `tool_call`，但核心库会回填未注册工具错误（`tool_end.result.isError: true`，内容为 `Tool "read_file" is not registered`），此时应预期工具失败路径而不是文件读取成功。Fake Provider 不发起任何网络请求。
 
 ### 4.8 优雅关闭
 
@@ -965,7 +971,7 @@ chmod 600 /var/backups/harness/*.tar.gz
 | T04 | 缺少/错误 CSRF 头，跨站 Origin | 403 |
 | T05 | 创建会话、列表、历史、删除 | 状态码与 DTO 符合第 3 章；删除后进入回收目录且不再列出 |
 | T06 | 普通输入运行的 SSE 事件 | 事件顺序与 3.4 一致，`seq` 连续，含 `run_start/run_end` |
-| T07 | `[tool]` 输入（文件存在与不存在） | `tool_start`/`tool_end` 各一次；失败时 `isError: true`；最终文本正常结束 |
+| T07 | `[tool]` 输入（文件存在与不存在；要求基准配置保持 `tools.builtin.enabled: true`，即默认值） | `tool_start`/`tool_end` 各一次；文件存在时成功，文件不存在或基准配置关闭内置工具时 `isError: true`（后者为未注册工具错误）；最终文本正常结束 |
 | T08 | 同会话并发运行 | 第二次 409；并发不同会话允许 |
 | T09 | `[slow]` 运行中途取消 | 收到 `run_error(ABORTED)`；锁在 1 秒内释放；随后可再次运行 |
 | T10 | 客户端强断连接（`curl --max-time`） | 服务端中止运行并释放锁；无后台残留进程 |
