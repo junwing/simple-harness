@@ -164,18 +164,26 @@ sudo chmod 600 /etc/harness/harness.yaml   # 文件创建后执行
 
 2. 按附录 A 写入 `/etc/harness/harness.yaml`，至少包含 `version: 1`、一个 `models` 条目、`defaultProfile` 与对应 `profiles`。模型鉴权使用 `apiKeyEnv: HARNESS_API_KEY`，不要写字面量密钥。
 3. 将 `HARNESS_API_KEY` 放入服务进程环境（systemd `EnvironmentFile`、容器 secret 或部署平台环境变量），不要写入配置文件、镜像或前端。
-4. 服务端调用配置加载时使用固定方式：
+4. 服务端加载配置时必须显式指定 `WEB_HARNESS_CONFIG`（所有环境均必填，缺失或文件不可读时拒绝启动）：
 
 ```ts
+const configPath = process.env.WEB_HARNESS_CONFIG;
+if (!configPath) {
+  throw new Error('必须设置 WEB_HARNESS_CONFIG');
+}
 const baseConfig = loadHarnessConfig({
-  configPath: process.env.WEB_HARNESS_CONFIG, // 例如 /etc/harness/harness.yaml
+  configPath,
   cwd: process.env.WEB_WORKSPACE_ROOT,
   env: process.env,
   trustProject: false,
 });
 ```
 
-说明：指定 `configPath` 时配置发现被禁用，只加载该文件与 `HARNESS_*` 环境变量覆盖，不会合并 `~/.harness/config.yaml` 或仓库 `.harness/config.yaml`。`HARNESS_BASE_URL`、`HARNESS_MODEL`、`HARNESS_PROFILE` 会覆盖文件配置，生产环境除非有意切换，否则不要设置这些变量。
+说明：
+- `loadHarnessConfig` 实际按 `options.configPath ?? readExplicitConfigPath(env)` 选择显式配置，而 `readExplicitConfigPath` 读取的是 `HARNESS_CONFIG` 环境变量。两者都缺失时会重新启用自动发现（从 `cwd` 向上查找 `.harness/` 与用户目录），因此服务启动校验必须拒绝环境中出现 `HARNESS_CONFIG`。
+- 传入 `configPath` 时配置发现被禁用，只加载该文件与 `HARNESS_*` 环境变量覆盖，不会合并 `~/.harness/config.yaml` 或仓库 `.harness/config.yaml`。
+- `trustProject` 的解析为 `options.trustProject ?? (HARNESS_TRUST_PROJECT === '1' || 'true')`；本服务显式传 `false`，同时启动校验拒绝环境中出现 `HARNESS_TRUST_PROJECT`，避免误配或后续改动破坏该策略。
+- `HARNESS_BASE_URL`、`HARNESS_MODEL`、`HARNESS_PROFILE`、`HARNESS_API_KEY` 仍属允许的模型覆盖变量；生产环境除非有意切换，否则不要设置前三者。
 
 关键事实必须记住：
 
@@ -191,9 +199,13 @@ const baseConfig = loadHarnessConfig({
 1. 生成密码哈希（哈希脚本在阶段 1 实现，路径 `server/src/scripts/hash-password.ts`）。若当前尚未实现该脚本，可先完成 2.5 的工作区初始化与脚本实现，再回到本步骤生成哈希；阶段 3 认证联调前必须完成：
 
 ```bash
-node server/src/scripts/hash-password.ts 'S3cret-Password'
+read -rsp '输入待哈希密码: ' PW; echo
+printf '%s' "$PW" | node server/src/scripts/hash-password.ts
+unset PW
 # 输出示例：scrypt$16384$8$1$<saltBase64>$<hashBase64>
 ```
+
+密码只通过 stdin 传入，禁止作为命令行参数（会进入 shell history 与 `ps` 输出）；交互终端下也可直接运行脚本，由脚本关闭回显后读取一行。
 
 2. 按附录 B 写入 `/etc/harness/users.json`，权限设为 `600`。
 3. 生成 Cookie 签名密钥并放入服务环境：
@@ -223,7 +235,9 @@ deploy/               # 可选：Dockerfile、compose、Nginx 配置、运维脚
 
 实施步骤：
 
-1. 更新 `AGENT.md`：在第 9 节把“Web / 桌面 UI”从当前非目标中移除（注明仅 Web UI 接入工作已启动，桌面端仍不在范围），并在目录结构中加入 `docs/web-ui-plan3-guide.md`、`packages/contract/`、`server/`、`web/` 的说明；同时明确根 `package.json` 的依赖约束只约束核心包，Web 包允许独立依赖。此修改应与首个代码提交分开或作为独立 docs 提交。
+1. 更新 `AGENT.md`，以下两处必须同步修订（作为独立 docs 提交，在 Definition of Done 检查前完成）：
+   - 第 2 节第 2 条（零框架依赖与最小运行时依赖）：改为“核心库（根包）运行时仅允许 `yaml`，禁止引入任何业务相关或 Agent / Harness 框架类依赖；核心库 `devDependencies` 仅允许 `typescript` 和 `@types/node`。Web 接入层代码必须放在独立 workspace 包（`packages/contract`、`server/`、`web/`），可在各自 `package.json` 中声明依赖，但不得被核心库导入。”
+   - 第 9 节“当前非目标”：移除“Web / 桌面 UI”，改为“桌面 UI（Web 接入层已启动，见 `docs/web-ui-plan3-guide.md`）”；并在目录结构说明中加入 `docs/web-ui-plan3-guide.md`、`packages/contract/`、`server/`、`web/`。
 2. 在仓库根目录创建 `pnpm-workspace.yaml`：
 
 ```yaml
@@ -283,6 +297,8 @@ test-results/
 
 `server` 与 `web` 的 `typecheck` / `test` / `build` 脚本按上表配置；`server` 不需要 `exports`。
 
+注意：workspace 协议依赖（`server` 的 `"learn-agent": "workspace:*"`、`server` 与 `web` 的 `"@harness/web-contract": "workspace:*"`）必须在创建子包 `package.json` 时手写进对应的 `dependencies`；`pnpm add` 不会自动写入 `workspace:*` 协议。先写全三个子包的 `package.json`（含这些依赖与脚本），再执行安装命令；`pnpm add` 仅用于补充 npm 仓库依赖并会保留已有依赖。
+
 6. 安装依赖（依赖版本由 pnpm 写入锁文件）：
 
 ```bash
@@ -334,7 +350,7 @@ pnpm --filter @harness/web-client build
 | `POST /api/auth/logout` | Cookie + CSRF | 无 | `204` | 清除会话 Cookie 与 CSRF Cookie |
 | `GET /api/me` | Cookie | 无 | `200 {"user":{...}}` | 当前用户信息 |
 | `GET /api/meta` | Cookie | 无 | `200 {"model","profile?","contractVersion", "limits":{...}}` | 前端展示用元信息，不含密钥 |
-| `GET /api/sessions` | Cookie | 无 | `200 {"sessions":[...]}` | 当前用户的会话列表，按 `updatedAt` 降序，最多 200 条 |
+| `GET /api/sessions` | Cookie | 无 | `200 {"sessions":[...]}` | 当前用户的会话列表，按 `updatedAt` 降序，最多 `WEB_SESSION_LIST_MAX` 条（默认 200） |
 | `POST /api/sessions` | Cookie + CSRF | `{}` | `201 {"session":{...}}` | 创建会话并立即建立空会话文件 |
 | `GET /api/sessions/:id/messages` | Cookie | 无 | `200 {"sessionId","messages","truncated","running"}` | 返回最近至多 `WEB_HISTORY_MAX_MESSAGES` 条，按时间升序 |
 | `POST /api/sessions/:id/runs` | Cookie + CSRF | `{"input": string}` | `200 text/event-stream` | 发起一轮运行；错误在流开始前以 JSON 返回 |
@@ -369,10 +385,9 @@ pnpm --filter @harness/web-client build
 | 413 | `PAYLOAD_TOO_LARGE` | 请求体超过限制 |
 | 429 | `RATE_LIMITED` | 触发登录、运行或通用限流，响应带 `Retry-After` |
 | 500 | `INTERNAL_ERROR` | 未预期异常，日志记录详情，响应不含堆栈 |
-| 502 | `PROVIDER_ERROR` | 流开始前就发生的模型调用失败 |
 | 503 | `SESSION_CAPACITY` / `NOT_READY` / `SHUTTING_DOWN` | 活跃会话已满无法回收、启动未完成、正在关闭 |
 
-SSE 建立后的错误使用 `run_error` 事件收尾，`payload.code` 取值：`ABORTED`、`SHUTTING_DOWN`、`PROVIDER_ERROR`、`HARNESS_ERROR`（沿用 `HarnessError.code`）、`INTERNAL_ERROR`。
+SSE 建立后的错误使用 `run_error` 事件收尾，`payload.code` 取值：`ABORTED`、`SHUTTING_DOWN`、`PROVIDER_ERROR`、`HARNESS_ERROR`（沿用 `HarnessError.code`）、`INTERNAL_ERROR`。由于 §4.5 在调用 `agent.run` 前已打开 SSE，模型/Provider 错误固定以流内 `run_error(PROVIDER_ERROR)` 返回，不存在 502 JSON 分支；开流前的 JSON 错误仅来自认证、参数校验、归属、并发、容量与运行时创建失败。
 
 ### 3.4 SSE 事件信封与映射
 
@@ -413,8 +428,8 @@ interface RunEventEnvelope<T extends RunEventType = RunEventType> {
 补充规则：
 
 - 心跳为 SSE 注释行 `: ping\n\n`，每 `WEB_HEARTBEAT_MS`（默认 10000ms）发送一次，不写入 `seq`，不计入数据事件。
-- 流开始前失败：返回普通 JSON 错误，不进入 SSE。
-- 流开始后失败：发送 `run_error` 后立即结束响应；若客户端已断开则不发送。
+- 流开始前失败（认证、参数校验、归属、并发冲突、容量不足、运行时创建失败）：返回普通 JSON 错误，不进入 SSE。
+- 流开始后失败（包括全部模型/Provider 调用错误）：发送 `run_error` 后立即结束响应；若客户端已断开则不发送。
 - 本版不支持断线续传（`Last-Event-ID`）；前端重连时通过 `GET /api/sessions/:id/messages` 恢复历史。
 - 服务端开流时必须设置响应头：`Content-Type: text/event-stream; charset=utf-8`、`Cache-Control: no-cache, no-transform`、`Connection: keep-alive`、`X-Accel-Buffering: no`。
 
@@ -479,7 +494,7 @@ server/
 | `NODE_ENV` | `development` | 否 | 生产必须为 `production` |
 | `WEB_HOST` | `127.0.0.1` | 否 | 容器内或同机反代后可设为 `0.0.0.0`，不要直接暴露公网 |
 | `WEB_PORT` | `8787` | 否 | 监听端口，1–65535 |
-| `WEB_HARNESS_CONFIG` | 空 | 生产建议 | 显式配置文件路径，传给 `loadHarnessConfig({ configPath })` |
+| `WEB_HARNESS_CONFIG` | 空 | 必填（所有环境） | 显式配置文件路径，传给 `loadHarnessConfig({ configPath })`；缺失或不可读时启动失败；禁止用 `HARNESS_CONFIG` 代替 |
 | `WEB_HARNESS_PROFILE` | 空 | 否 | 传给 `loadHarnessConfig({ profile })`，覆盖默认 profile |
 | `WEB_WORKSPACE_ROOT` | `/var/lib/harness/workspaces` | 是 | 用户工作区根目录，实际目录 `<root>/<userId>` |
 | `WEB_SESSION_ROOT` | `/var/lib/harness/sessions` | 是 | 用户会话根目录，实际目录 `<root>/<userId>` |
@@ -492,12 +507,13 @@ server/
 | `WEB_TRUST_PROXY` | `false` | 否 | 位于反向代理后设为 `true`，才采信 `X-Forwarded-*` |
 | `WEB_TRUSTED_PROXY_IPS` | `127.0.0.1,::1` | 否 | `proxy` 模式下允许的用户头来源地址 |
 | `WEB_PROXY_USER_HEADER` | `X-Forwarded-User` | 否 | `proxy` 模式的用户名头名称 |
-| `WEB_MAX_ACTIVE_SESSIONS` | `50` | 否 | 单实例同时保留的运行时会话上限 |
+| `WEB_MAX_ACTIVE_SESSIONS` | `50` | 否 | 单实例同时保留的运行时会话上限（每会话最多 1 个运行，也是并发运行上限） |
 | `WEB_SESSION_IDLE_TTL_MS` | `1800000` | 否 | 空闲会话运行时回收时间（30 分钟） |
 | `WEB_HEARTBEAT_MS` | `10000` | 否 | SSE 心跳间隔，必须小于代理读超时 |
 | `WEB_MAX_INPUT_CHARS` | `32768` | 否 | 单次输入最大字符数 |
 | `WEB_JSON_BODY_LIMIT_BYTES` | `65536` | 否 | JSON 请求体最大字节数 |
 | `WEB_HISTORY_MAX_MESSAGES` | `200` | 否 | 历史接口最多返回的消息条数 |
+| `WEB_SESSION_LIST_MAX` | `200` | 否 | 会话列表接口最多返回条数，范围 1–500 |
 | `WEB_RATE_LIMIT_API_PER_MIN` | `300` | 否 | 每用户每分钟通用 API 请求上限 |
 | `WEB_RATE_LIMIT_RUNS_PER_MIN` | `10` | 否 | 每用户每分钟发起运行上限 |
 | `WEB_LOGIN_MAX_ATTEMPTS` | `5` | 否 | 登录窗口内最大失败次数（按 IP + 用户名） |
@@ -509,14 +525,16 @@ server/
 | `HARNESS_API_KEY` | 空 | 按模型配置 | 模型 `apiKeyEnv` 引用的密钥，由服务环境提供 |
 | `HARNESS_BASE_URL` / `HARNESS_MODEL` / `HARNESS_PROFILE` | 空 | 否 | 环境覆盖；生产如非有意切换，保持未设置 |
 
-固定策略（不提供环境变量开启）：`trustProject` 永远为 `false`；`tools.builtin.shell.enabled` 永远为 `false`；不启用通配 CORS。
+`WEB_MAX_ACTIVE_SESSIONS` 同时是单实例并发运行上限（每会话最多 1 个运行）。
+
+固定策略：启动校验一律拒绝环境中存在 `HARNESS_CONFIG` 与 `HARNESS_TRUST_PROJECT`（存在即失败）；`trustProject` 由代码显式传 `false`，不提供环境变量开启；`tools.builtin.shell.enabled` 永远为 `false`；不启用通配 CORS。
 
 ### 4.3 启动流程与用户作用域配置
 
 `server.ts` 启动顺序必须为：
 
-1. 读取并校验环境变量；创建 `WEB_WORKSPACE_ROOT`、`WEB_SESSION_ROOT`、数据目录并检查可写；生产环境 `WEB_AUTH_FILE` 权限不是 `600` 时拒绝启动；生产环境 `WEB_STATIC_DIR` 为空或缺少 `index.html` 时拒绝启动；`WEB_AUTH_SECRET` 缺失或不足 32 字节时拒绝启动。
-2. 调用 `loadHarnessConfig` 加载基准配置，记录 `warnings`（清洗后输出）；校验 `model` 已解析且 `agent.maxSteps >= 1`。
+1. 读取并校验环境变量；`WEB_HARNESS_CONFIG` 为空或文件不可读时拒绝启动；环境中存在 `HARNESS_CONFIG` 或 `HARNESS_TRUST_PROJECT` 时拒绝启动（所有环境）；创建 `WEB_WORKSPACE_ROOT`、`WEB_SESSION_ROOT`、数据目录并检查可写；生产环境 `WEB_AUTH_FILE` 权限不是 `600` 时拒绝启动；生产环境 `WEB_STATIC_DIR` 为空或缺少 `index.html` 时拒绝启动；`WEB_AUTH_SECRET` 缺失或不足 32 字节时拒绝启动。
+2. 用校验后的 `configPath` 调用 `loadHarnessConfig({ configPath, cwd: WEB_WORKSPACE_ROOT, env, trustProject: false })` 加载基准配置，记录 `warnings`（清洗后输出）；校验 `model` 已解析且 `agent.maxSteps >= 1`。不得省略 `trustProject: false`，不得使用 `HARNESS_CONFIG` 替代 `configPath`。
 3. 读取用户文件，校验用户 id、用户名唯一性；为每个用户确保工作区与会话目录存在，并对路径做真实路径归属校验。
 4. 初始化中间件、路由、静态资源、错误处理；开始监听 `WEB_HOST:WEB_PORT`。
 5. 注册 `SIGTERM` / `SIGINT` 处理函数（见 4.8）。
@@ -538,7 +556,7 @@ function scopeConfig(
       ...base.tools,
       builtin: {
         ...base.tools.builtin,
-        enabled: true,
+        // 保留基准配置的 tools.builtin.enabled；敏感环境可在基准配置整体关闭内置工具
         workspaceRoot: workspaceDir,
         shell: { ...base.tools.builtin.shell, enabled: false },
       },
@@ -547,11 +565,13 @@ function scopeConfig(
 }
 ```
 
+说明：`scopeConfig` 只强制覆盖 `session.storage/dir`、`tools.builtin.workspaceRoot` 与 `tools.builtin.shell.enabled=false`；`tools.builtin.enabled` 等其余字段继承基准配置，保留通过基准配置关闭全部内置工具的能力。
+
 派生规则：
 
 - `workspaceDir` = `path.join(WEB_WORKSPACE_ROOT, userId)`；`sessionDir` = `path.join(WEB_SESSION_ROOT, userId)`。
 - 创建运行时前对两个目录执行 `realpathSync`，确认仍在对应根目录内，拒绝符号链接逃逸；目录不存在时以 `0700` 创建。
-- 每个运行时调用方式固定为：
+- 非 fake 模式下，每个运行时的固定调用方式为（fake 模式的 registry 与 model 覆盖见下一条）：
 
 ```ts
 const runtime = await createHarnessFromConfig(scopedConfig, {
@@ -561,6 +581,31 @@ const runtime = await createHarnessFromConfig(scopedConfig, {
   warn: (message) => logger.warn('harness.runtime.warning', { message: sanitize(message) }),
 });
 ```
+
+- 开发/测试启用 Fake Provider 时，必须额外注入 `registry` 并覆盖用户作用域的 `model`（仅 `NODE_ENV !== 'production'` 且 `WEB_DEV_FAKE_PROVIDER=1` 时允许）：
+
+```ts
+import { createDefaultProviderRegistry } from 'learn-agent';
+import { createFakeProvider } from './dev/fake-provider.ts';
+
+const registry = createDefaultProviderRegistry();
+registry.register('dev-fake', { create: () => createFakeProvider() });
+
+const fakeConfig: ResolvedConfig = {
+  ...scopedConfig,
+  model: { ...scopedConfig.model, type: 'dev-fake', apiKey: '' },
+};
+
+const runtime = await createHarnessFromConfig(fakeConfig, {
+  registry,               // 不传 registry 时默认注册表只含 openai-compatible / anthropic，dev-fake 会抛 CONFIG_PROVIDER_NOT_FOUND
+  sessionId,
+  cwd: workspaceDir,
+  env: process.env,
+  warn: (message) => logger.warn('harness.runtime.warning', { message: sanitize(message) }),
+});
+```
+
+说明：`loadHarnessConfig` 阶段仍会校验模型配置，因此 fake 模式的开发配置或环境需提供占位密钥（例如开发环境设置 `HARNESS_API_KEY=dev-placeholder`，或在开发配置中写占位 `apiKey`）；通过校验后再按上面拷贝把 `model.type` 改为 `dev-fake` 并将 `apiKey` 置空。Fake Provider 本身不使用该密钥；生产环境出现 `WEB_DEV_FAKE_PROVIDER=1` 必须启动失败。
 
 - `createHarnessFromConfig` 会启动内置工具、Skills 与 MCP；每个会话一个运行时，空闲回收与关闭必须调用 `runtime.close()`。若 MCP 启动成本高，在配置中只启用必要服务，并通过 `WEB_MAX_ACTIVE_SESSIONS`、空闲回收控制总量。
 
@@ -578,7 +623,7 @@ const runtime = await createHarnessFromConfig(scopedConfig, {
 6. **断连**：SSE 连接关闭时触发 `controller.abort()`；服务端仍需等待 `agent.run` 抛出 `AbortError` 并执行清理后再释放锁。核心库已保证工具执行期间取消会为未回填的 `tool_use` 补 `isError` 结果（`Tool call cancelled`），服务端不得跳过等待直接清理。
 7. **回收**：定时器（建议 60 秒）扫描，`busy === false` 且 `now - lastActiveAt > WEB_SESSION_IDLE_TTL_MS` 时调用 `runtime.close()` 并从池移除；回收中的条目不能再被并发访问。
 8. **删除**：先检查 `busy`，为真返回 409 `RUN_IN_PROGRESS`；否则调用 `runtime.close()`、将 `<id>.jsonl` 移动到 `<sessionDir>/.trash/<id>-<timestamp>.jsonl`（目录 `0700`），再移出池并返回 204。会话 id 必须满足 `^[A-Za-z0-9][A-Za-z0-9._-]*$`（与核心 `FileSession` 校验一致），不能包含路径分隔符。`.trash` 不参与列表与统计，由运维按保留策略定期清理（建议 30 天，具体写入运行手册）。
-9. **列表**：扫描当前用户会话目录下的 `*.jsonl`（忽略 `.trash` 与非法文件名），读取首行 meta 记录（形如 `{"type":"meta","version":1,"id","createdAt","model","profile?","cwd"}`），`updatedAt` 取文件 `mtime`；按 `updatedAt` 降序，最多返回 200 条。损坏、`type` 不是 `meta` 或缺少必要字段的文件跳过并记录告警。
+9. **列表**：扫描当前用户会话目录下的 `*.jsonl`（忽略 `.trash` 与非法文件名），读取首行 meta 记录（形如 `{"type":"meta","version":1,"id","createdAt","model","profile?","cwd"}`），`updatedAt` 取文件 `mtime`；按 `updatedAt` 降序，最多返回 `WEB_SESSION_LIST_MAX` 条（默认 200，范围 1–500）。损坏、`type` 不是 `meta` 或缺少必要字段的文件跳过并记录告警。
 10. **历史**：返回 `runtime.session.messages` 最近 `WEB_HISTORY_MAX_MESSAGES` 条（保持时间升序），`truncated` 表示是否截断；`running` 取 `entry.busy`。无运行时但文件存在时按规则 3 加载后再返回。
 
 ### 4.5 运行接口与 SSE 实现规格
@@ -598,6 +643,8 @@ const runtime = await createHarnessFromConfig(scopedConfig, {
    - 未预期异常：记录带 `requestId`、`runId` 的错误日志，向客户端发送 `code: "INTERNAL_ERROR"`，不返回堆栈。
 8. `finally`：清理心跳定时器，解除流关闭监听，清空 `activeRun`，将 `busy` 置回 `false`，更新 `lastActiveAt`。此顺序不可调换，确保任何退出路径都释放锁。
 
+错误时机约束：模型调用在 `agent.run` 内部执行，此时 SSE 响应头已发送，因此 `ProviderError` 只能作为 `run_error(PROVIDER_ERROR)` 返回；不存在 502 JSON 分支。开流前的 JSON 错误只覆盖步骤 1–2 的校验/归属/并发错误，以及运行时创建失败（见 3.3）。
+
 Hono 实现提示：可用 `streamSSE` 编写流，但必须显式调用写入并等待每次写入完成；若使用原生 `Response` 流，需逐块 `enqueue` 并保证取消信号传到 `AbortController`。无论哪种实现，请求断开都必须中止运行，不能产生“客户端已走、后台还在跑并占锁”的僵尸运行。
 
 ### 4.6 异常与错误映射
@@ -609,15 +656,17 @@ Hono 实现提示：可用 `streamSSE` 编写流，但必须显式调用写入�
 为了在不联网环境下完成联调与 E2E，实现 `server/src/dev/fake-provider.ts`：
 
 - 仅当 `NODE_ENV !== 'production'` 且 `WEB_DEV_FAKE_PROVIDER=1` 时启用；生产环境读到 `WEB_DEV_FAKE_PROVIDER=1` 必须启动失败。
-- 通过 `ProviderRegistry` 注册自定义类型 `dev-fake`，在用户作用域配置拷贝中把 `model.type` 改为 `dev-fake`、`apiKey` 置为空占位；其余装配（`Session`、内置工具、Skills、MCP）仍走 `createHarnessFromConfig`，保证测到真实链路。
-- 固定行为（测试用例依赖以下约定）：
+- 通过 `ProviderRegistry` 注册自定义类型 `dev-fake`，按 4.3 的 fake 分支将其注入 `deps.registry`，并在用户作用域配置拷贝中把 `model.type` 改为 `dev-fake`、`apiKey` 置为空占位；开发配置需提供占位密钥以通过 `loadHarnessConfig` 校验（例如 `HARNESS_API_KEY=dev-placeholder`）；其余装配（`Session`、内置工具、Skills、MCP）仍走 `createHarnessFromConfig`，保证测到真实链路。
+- 固定行为（测试用例依赖以下约定，此处描述 Fake Provider 的 Provider 层输出）：
 
-| 输入特征 | 行为 |
+| 输入特征 | Fake Provider 行为（Provider 层） |
 | --- | --- |
-| 普通文本 | 依次输出 3 个 `text_delta`：`echo: `、输入前 80 字符、`\n`；随后 `usage`（inputTokens=10，outputTokens=5）、`finish: stop` |
+| 普通文本 | 依次产生 3 个 `text_delta` 事件：`echo: `、输入前 80 字符、`\n`；随后产生 `usage`（inputTokens=10，outputTokens=5）与 `finish: stop` |
 | 含 `[slow]` | 上述文本分片之间各延迟 1000ms，用于测试取消、心跳与断连 |
-| 含 `[tool]` | 第一轮返回 `read_file` 工具调用（参数 `{"path":"hello.txt","limit":20}`），收到工具结果后的第二轮返回文本 `tool done` 并结束 |
+| 含 `[tool]` | 第一轮产生 `tool_call` 事件调用 `read_file`（参数 `{"path":"hello.txt","limit":20}`），收到工具结果后的第二轮产生文本 `tool done` 并结束 |
 | 含 `[error]` | 在流中抛出 `ProviderError`（`code: "PROVIDER_ERROR"`，`status: 500`），用于验证 `run_error` |
+
+事件层级说明：上表的 `text_delta` 映射为 3.4 的 SSE 事件；`tool_call`、`usage`、`finish` 是 Provider 层事件（`ProviderEvent`），由 Agent loop 内部消费并转换为 `AgentEvent`：工具调用体现为 `tool_start` / `tool_end`，用量只在 `run_end.usage` 中输出，`finish: stop` 不单独发送 SSE 事件。实现时不得把 `ProviderEvent` 直接写入 SSE 信封。
 
 开发与测试初始化时在当前工作区写入 `hello.txt`（内容 `hello`）以便 `[tool]` 成功；同时可删除该文件验证工具失败回填路径。Fake Provider 不发起任何网络请求。
 
@@ -665,6 +714,7 @@ web/
 
 - `server.proxy['/api'] = { target: 'http://127.0.0.1:8787', changeOrigin: false }`；开发时使用同源相对路径 `/api/...`，保证 Cookie 与 CSRF 语义与生产一致。
 - 构建输出 `dist/`，默认不生成 sourcemap（生产）；资源文件名带哈希。
+- 设置 `build.assetsInlineLimit: 0`（避免 Vite 将小 CSS 以 `<style>` 或 data URI 内联，导致 §6.5 的 `style-src 'self'` CSP 违规）；高亮主题等 CSS 统一走构建产出的外部样式表。
 - 不配置任何会绕过同源检查的 CORS 或代理例外。
 
 ### 5.3 API 客户端与 SSE 解析器
@@ -680,7 +730,7 @@ web/
 1. 使用 `fetch(url, { method: 'POST', headers: { 'Accept': 'text/event-stream', 'Content-Type': 'application/json', 'X-CSRF-Token': csrf }, credentials: 'same-origin', body: JSON.stringify({ input }), signal })`。
 2. 若 `!response.ok` 或 `Content-Type` 不是 `text/event-stream`，按 JSON 错误处理并结束，不进入 SSE 状态。
 3. 读取 `response.body.getReader()` + `new TextDecoder()`，维护字符串缓冲；每批解码后按 SSE 规范规范化行结束符（`\r\n` 与孤立 `\r` 视为 `\n`），按 `\n` 切分，保留最后一段不完整行在缓冲中。
-4. 维护 `eventName` 与 `dataLines`：空行派发事件；`:` 开头为注释（忽略，用于心跳）；`event:` 设置事件名；`data:` 去掉一个可选前导空格后加入 `dataLines`；未知字段忽略。派发时若 `dataLines` 非空，拼接为字符串并 `JSON.parse`，校验 `v === 1` 且 `type` 在已知集合内，再交给上层。
+4. 维护 `eventName` 与 `dataLines`：空行派发事件；`:` 开头为注释（忽略，用于心跳）；`event:` 设置事件名；`data:` 去掉一个可选前导空格后加入 `dataLines`；未知字段忽略。派发时若 `dataLines` 非空，按 SSE 规范用 `\n` 将多行 `data:` 连接为一个字符串并 `JSON.parse`，校验 `v === 1` 且 `type` 在已知集合内，再交给上层。
 5. 协议级错误（非法 JSON、未知版本）终止本次流并显示“协议错误”，不尝试继续解析。
 6. 用户点击停止时调用 `AbortController.abort()`；同时保证 `reader.cancel()` 被调用。捕获 `AbortError` 后由界面转为“已取消”状态，不当作网络错误。
 7. 流自然结束但未收到 `run_end` / `run_error` 时，视为连接中断（`STREAM_INTERRUPTED`），保留已收到内容并提示用户刷新历史。
@@ -743,7 +793,7 @@ web/
 ```
 
 - 密码哈希使用 `node:crypto` 的 `scrypt`，参数 N=16384、r=8、p=1、keylen=64、随机盐 16 字节；格式 `scrypt$<N>$<r>$<p>$<saltBase64>$<hashBase64>`。校验使用 `timingSafeEqual`。
-- `hash-password.ts` 读取命令行参数密码，输出上述哈希字符串；禁止把明文密码写入日志。
+- `hash-password.ts` 禁止从命令行参数读取密码（会暴露到 shell history 与 `ps`）；交互终端下关闭回显读取一行，非交互场景读取 stdin 首个换行前的内容，输出上述哈希字符串后退出。密码不得写入日志、shell 历史或进程参数。
 - `id` 必须匹配 `^[a-z0-9][a-z0-9_-]{0,31}$` 且全局唯一；`username` 唯一，仅允许字母、数字与 `._-@`（1–64 字符）。
 - `proxy` 模式下可由反向代理传入用户名头，服务端按 `username` 匹配用户文件，匹配不到返回 401；仅当 `WEB_TRUST_PROXY=true` 且 TCP 对端地址在 `WEB_TRUSTED_PROXY_IPS` 时才读取该头，禁止信任来自公网的该头。该模式禁用 `/api/auth/login` 与 `/api/auth/logout`（返回 404），由 `GET /api/me` 在校验通过后补发 `harness_csrf` Cookie。
 - 本版 `role` 仅作为展示字段返回，不实现管理端接口；所有登录用户权限等价。该限制必须在部署文档中说明。
@@ -919,7 +969,7 @@ chmod 600 /var/backups/harness/*.tar.gz
 | T08 | 同会话并发运行 | 第二次 409；并发不同会话允许 |
 | T09 | `[slow]` 运行中途取消 | 收到 `run_error(ABORTED)`；锁在 1 秒内释放；随后可再次运行 |
 | T10 | 客户端强断连接（`curl --max-time`） | 服务端中止运行并释放锁；无后台残留进程 |
-| T11 | `[error]` 模型错误 | 流开始前返回 502 JSON 或流返回 `run_error(PROVIDER_ERROR)`，取决于错误发生时机 |
+| T11 | `[error]` 模型错误 | 流在调用 `agent.run` 前已开启，错误固定以 SSE `run_error(PROVIDER_ERROR)` 返回并关闭流；无 502 JSON 分支 |
 | T12 | 达到 `maxSteps`（可配置小值或 fake 行为） | `run_end` 的 `reason` 为 `max_steps`；界面显示提示 |
 | T13 | 历史超过 `WEB_HISTORY_MAX_MESSAGES` | 仅返回最近 N 条且 `truncated: true`；顺序为时间升序 |
 | T14 | 重启 BFF 后打开旧会话 | 历史完整回放，可继续对话 |
@@ -997,7 +1047,7 @@ tail -5 /tmp/run.sse
 
 性能与容量基线（fake Provider，单实例，记录到验收报告）：
 
-- [ ] 100 路并发 SSE 运行（分布在若干会话）错误率为 0；进程无持续内存增长。
+- [ ] 压测环境将 `WEB_MAX_ACTIVE_SESSIONS` 调大至 120（默认上限 50 下先验证 50 个会话各 1 路运行），使用 100 个会话各发起 1 路并发 SSE 运行，错误率为 0 且无 `SESSION_CAPACITY`；进程无持续内存增长。
 - [ ] 不含模型耗时的接口开销：普通 JSON 接口 P95 ≤ 200ms；SSE 事件从 `AgentEvent` 到写出额外开销 P95 ≤ 200ms。
 - [ ] 空闲会话按 `WEB_SESSION_IDLE_TTL_MS` 回收，`active_sessions` 回到基线；进程 RSS 回到稳定水平。
 - [ ] 前端首屏 JS gzip ≤ 300KB；页面刷新后会话历史可完整恢复。
@@ -1164,7 +1214,7 @@ tools:
 }
 ```
 
-哈希由 `node server/src/scripts/hash-password.ts '<密码>'` 生成；文件权限 `chown <service-user>:<service-group> /etc/harness/users.json && chmod 600 /etc/harness/users.json`。
+哈希按 2.4 的 stdin 方式生成（`printf '%s' "$PW" | node server/src/scripts/hash-password.ts`，或交互式运行脚本后关闭回显输入；禁止把密码作为命令行参数）；文件权限 `chown <service-user>:<service-group> /etc/harness/users.json && chmod 600 /etc/harness/users.json`。
 
 ## 附录 C：环境变量参考（`/etc/harness/web.env`，权限 600）
 
@@ -1189,11 +1239,12 @@ WEB_MAX_INPUT_CHARS=32768
 WEB_RATE_LIMIT_API_PER_MIN=300
 WEB_RATE_LIMIT_RUNS_PER_MIN=10
 WEB_SHUTDOWN_DRAIN_MS=8000
+WEB_SESSION_LIST_MAX=200
 WEB_METRICS_TOKEN=<随机令牌，可按需>
-HARNESS_API_KEY=<由密钥系统注入，不写入此文件>
+# HARNESS_API_KEY 不在此文件配置，由部署平台或密钥系统注入进程环境
 ```
 
-开发环境最小集：`NODE_ENV=development`、`WEB_HOST=127.0.0.1`、`WEB_PORT=8787`、`WEB_HARNESS_CONFIG=/tmp/harness.yaml`、`WEB_WORKSPACE_ROOT=./data/workspaces`、`WEB_SESSION_ROOT=./data/sessions`、`WEB_STATIC_DIR=`（留空则由 Vite 提供前端）、`WEB_AUTH_MODE=local`、`WEB_AUTH_FILE=./data/users.json`、`WEB_AUTH_SECRET=dev-only-secret-at-least-32-bytes-long`、`WEB_COOKIE_SECURE=false`、`WEB_DEV_FAKE_PROVIDER=1`。
+开发环境最小集：`NODE_ENV=development`、`WEB_HOST=127.0.0.1`、`WEB_PORT=8787`、`WEB_HARNESS_CONFIG=/tmp/harness.yaml`、`WEB_WORKSPACE_ROOT=./data/workspaces`、`WEB_SESSION_ROOT=./data/sessions`、`WEB_STATIC_DIR=`（留空则由 Vite 提供前端）、`WEB_AUTH_MODE=local`、`WEB_AUTH_FILE=./data/users.json`、`WEB_AUTH_SECRET=dev-only-secret-at-least-32-bytes-long`、`WEB_COOKIE_SECURE=false`、`WEB_DEV_FAKE_PROVIDER=1`、`HARNESS_API_KEY=dev-placeholder`（fake 模式仅用于通过配置加载校验，使用真实模型时替换为真实密钥）。
 
 ## 附录 D：Dockerfile 与 Compose 参考
 
@@ -1279,13 +1330,13 @@ server {
 | 校验项 | 依据 | 结果 |
 | --- | --- | --- |
 | 核心运行接口与事件类型 | [`src/agent.ts`](../src/agent.ts)、[`src/types.ts`](../src/types.ts) | `Agent.run(input, { signal })` 为异步事件流；`AgentEvent` 含 7 类（`run_start`、`step_start`、`text_delta`、`tool_start`、`tool_end`、`step_end`、`run_end`）；事件映射表与之对应 |
-| 运行时装配入口 | [`src/runtime/bootstrap.ts`](../src/runtime/bootstrap.ts) | `createHarnessFromConfig(config, deps)` 返回 `agent/provider/session/close()`；`deps` 支持 `fetch/tools/registry/sessionId/cwd/env/warn`；本手册的作用域装配与关闭要求与其一致 |
-| 配置类型与限制 | [`src/config/types.ts`](../src/config/types.ts)、[`src/config/index.ts`](../src/config/index.ts) | `ResolvedConfig` 字段、`loadHarnessConfig` 选项（`configPath`、`profile`、`trustProject` 等）与信任闸门行为描述一致；配置为深冻结对象 |
+| 运行时装配入口 | [`src/runtime/bootstrap.ts`](../src/runtime/bootstrap.ts)、[`src/providers/registry.ts`](../src/providers/registry.ts) | `createHarnessFromConfig(config, deps)` 返回 `agent/provider/session/close()`；`deps` 支持 `fetch/tools/registry/sessionId/cwd/env/warn`；`registry` 缺省为内置注册表（仅 `openai-compatible` / `anthropic`），`dev-fake` 必须显式注入并覆盖 `model.type`；本手册的作用域装配与关闭要求与其一致 |
+| 配置类型与限制 | [`src/config/types.ts`](../src/config/types.ts)、[`src/config/index.ts`](../src/config/index.ts)、[`src/config/env.ts`](../src/config/env.ts) | `ResolvedConfig` 字段、`loadHarnessConfig` 选项（`configPath`、`profile`、`trustProject` 等）与信任闸门行为描述一致；`options.configPath ?? HARNESS_CONFIG` 决定显式配置，`trustProject` 可由 `HARNESS_TRUST_PROJECT` 兜底（服务端显式传 `false` 并在启动校验禁用该变量）；配置为深冻结对象 |
 | 会话存储细节 | [`src/session/file.ts`](../src/session/file.ts)、[`src/session/factory.ts`](../src/session/factory.ts) | JSONL 文件命名 `<id>.jsonl`、首行 meta、id 校验规则 `^[A-Za-z0-9][A-Za-z0-9._-]*$`、默认目录 `<projectRoot>/.harness/sessions` |
 | 内置工具默认值与上限 | [`src/tools/builtin/types.ts`](../src/tools/builtin/types.ts) | `read_file` 默认 1000 行/上限 2000、`maxReadBytes` 262144/上限 4194304、`maxOutputBytes` 131072/上限 1048576、Shell 超时默认 120000/上限 600000、Shell 默认关闭 |
 | 项目脚本与版本 | [`package.json`](../package.json) | `typecheck`、`test`（`node --test "test/**/*.test.ts"`）、`build`（`tsc -p tsconfig.build.json`）；`engines.node >= 24`；`packageManager: pnpm@12.30.1`；运行时依赖仅 `yaml` |
 | 工程约束 | [`AGENT.md`](../AGENT.md) | 零框架依赖、可擦除 TS、必须使用 `.ts` 相对导入、公共 API 从 `src/index.ts` 导出、测试不访问真实网络；本手册均遵循 |
 | 信任闸门与安全边界 | [`AGENT.md`](../AGENT.md) 第 4.7/4.8 节、[`src/config/index.ts`](../src/config/index.ts) | 未信任项目层的模型、工具、Skills、MCP 被忽略；路径围栏不代表 Shell 沙箱；本手册固定 `trustProject=false` 与 Shell 关闭 |
-| 文档结构与要求覆盖 | 用户要求 1–5 | 覆盖前置条件、依赖准备、分步流程、参数配置、异常处理、验收标准、注意事项、排查指引、验证节点；每个实施阶段均定义校验门禁 |
+| 文档完整性与要素覆盖 | 本手册目录与校验节点 V1–V7 | 前置条件、依赖准备、分步流程、参数配置、异常处理、验收标准、注意事项、排查指引与验证节点均已分章覆盖；每个实施阶段均定义校验门禁 |
 
 **自检结论**：文档中的端点、事件、配置字段、默认值与命令均与当前仓库基线一致；新增部分（BFF 路由、环境变量、Cookie/CSRF、部署示例）为待实施设计规格，不依赖仓库中尚不存在的实现，实施时按本手册逐章落地并以各校验节点验收。
