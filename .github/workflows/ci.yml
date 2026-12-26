@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [feature/web-ui-bff-spa, main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CI: 'true'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12.30.1
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Core typecheck, test and build
+        run: pnpm typecheck && pnpm test && pnpm build
+
+      - name: Contract package build and test
+        run: pnpm --filter @harness/web-contract build && pnpm --filter @harness/web-contract test
+
+      - name: Server typecheck, test, build
+        run: pnpm --filter @harness/web-server typecheck && pnpm --filter @harness/web-server test && pnpm --filter @harness/web-server build
+
+      - name: Web client typecheck, test, build
+        run: pnpm --filter @harness/web-client typecheck && pnpm --filter @harness/web-client test && pnpm --filter @harness/web-client build
+
+      - name: Install Playwright Chromium
+        run: pnpm --filter @harness/web-client exec playwright install --with-deps chromium
+
+      - name: Playwright E2E (local fake provider)
+        run: pnpm --filter @harness/web-client e2e
