@@ -1,0 +1,17 @@
+services:
+  harness-web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    image: harness-web:${HARNESS_WEB_TAG:-latest}
+    restart: unless-stopped
+    stop_grace_period: 15s
+    env_file:
+      - ${HARNESS_WEB_ENV_FILE:-/etc/harness/web.env}
+    environment:
+      HARNESS_API_KEY: ${HARNESS_API_KEY}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - /var/lib/harness:/var/lib/harness
+      - /etc/harness:/etc/harness:ro

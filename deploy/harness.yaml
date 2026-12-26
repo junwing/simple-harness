@@ -1,0 +1,48 @@
+version: 1
+defaultProfile: web
+
+profiles:
+  web:
+    model: main
+    agent:
+      maxSteps: 24
+
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://api.example.com/v1
+    model: gpt-4o-mini
+    apiKeyEnv: HARNESS_API_KEY
+    timeoutMs: 60000
+    streamIdleTimeoutMs: 60000
+    maxRetries: 2
+    retryBaseDelayMs: 300
+
+agent:
+  system: |
+    你是一个团队助手。所有文件操作仅限当前工作区。
+  maxSteps: 24
+  maxTokens: 4096
+
+# 服务端会按用户覆盖 session.dir 与 tools.builtin.workspaceRoot；此处值仅作为基准配置。
+session:
+  storage: file
+  dir: /var/lib/harness/sessions
+
+skills:
+  dirs: []
+
+mcp:
+  servers: {}
+
+tools:
+  builtin:
+    enabled: true
+    workspaceRoot: /var/lib/harness/workspaces
+    maxReadBytes: 262144
+    readDefaultLimit: 1000
+    maxOutputBytes: 131072
+    shell:
+      enabled: false
+      timeoutMs: 120000
+      inheritEnv: false

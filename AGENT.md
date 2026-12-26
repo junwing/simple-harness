@@ -17,7 +17,7 @@
 以下约束不可擅自放宽，确需调整时先征得用户同意并更新本文。
 
 1. **禁止使用现成 harness / agent 框架**：如 LangChain、LangGraph、Vercel AI SDK、OpenAI Agents SDK、Mastra、Claude Agent SDK、AutoGen、CrewAI 等。模型接口直接用 `fetch` 调用。
-2. **零框架依赖与最小运行时依赖**：运行时仅允许通用基础解析依赖 `yaml`；禁止引入任何业务相关或 Agent / Harness 框架类依赖，新增其他运行时依赖前必须先询问用户。`devDependencies` 仅允许 `typescript` 和 `@types/node`。
+2. **零框架依赖与最小运行时依赖**：核心库（根包）运行时仅允许 `yaml`，禁止引入任何业务相关或 Agent / Harness 框架类依赖；核心库 `devDependencies` 仅允许 `typescript` 和 `@types/node`。Web 接入层代码必须放在独立 workspace 包（`packages/contract`、`server/`、`web/`），可在各自 `package.json` 中声明依赖，但不得被核心库导入。
 3. **纯 ESM + 原生 TS 执行**：`"type": "module"`；依赖 Node 原生类型剥离能力运行 `.ts` 源码，因此：
    - 仅使用**可擦除**的 TS 语法：禁止 `enum`、`namespace`、构造函数参数属性、旧式装饰器；
    - 相对导入必须写 `.ts` 扩展名（由 `tsconfig` 在构建时改写为 `.js`）；
@@ -81,7 +81,12 @@ types / errors
 ├── docs/
 │   ├── config-design.md         # 配置方案设计
 │   ├── builtin-tools-design.md  # 默认内置工具方案设计
+│   ├── web-ui-plan3-guide.md    # Web UI 接入实施手册（方案三）
 │   └── pr-2-review-archive.md   # PR #2 评审意见归档、关键决策与整改跟踪
+├── packages/
+│   └── contract/                # @harness/web-contract：Web 接入层共享契约
+├── server/                      # @harness/web-server：BFF 服务
+├── web/                         # @harness/web-client：React SPA
 ├── src/
 │   ├── index.ts                 # 公共 API 出口
 │   ├── types.ts                 # 核心类型
@@ -401,7 +406,7 @@ Agent loop 约定：
 
 以下内容**当前不做**，也不为此预留抽象；只有用户明确要求时才重新评估：
 
-- Web / 桌面 UI
+- 桌面 UI（Web 接入层已启动，见 `docs/web-ui-plan3-guide.md`）
 - 多 Agent 编排、subagent、任务分解
 - 数据库形式的会话存储（当前仅支持 JSONL 文件会话）
 - 权限审批系统

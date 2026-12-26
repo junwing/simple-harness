@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+dist
+**/dist
+data
+.harness
+.git
+.github
+*.log
+playwright-report
+test-results
+web/e2e
+test
+server/test
+web/test
+docs
