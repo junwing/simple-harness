@@ -23,7 +23,12 @@ const BINARY_SNIFF_BYTES = 8 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 /** diff 摘要的总行数上限（含 [diff truncated] 标记行）。 */
 const MAX_DIFF_LINES = 20;
+/** 单行 diff 保留的原始字符数上限；超长行首尾保留、中间标注省略。 */
+const MAX_DIFF_LINE_CHARS = 240;
+/** diff 摘要的总字节上限，避免单行大文件把上下文撑爆。 */
+const MAX_DIFF_BYTES = 4 * 1024;
 const MAX_AMBIGUOUS_LINES = 5;
+const DIFF_TRUNCATED_MARKER = '[diff truncated]';
 
 const READ_FILE_SCHEMA: JsonSchema = {
   type: 'object',
@@ -637,7 +642,21 @@ function replaceMatches(
   return parts.join('');
 }
 
-/** 生成变更行的简短 diff，只保留每个替换涉及的行，超出上限时追加截断标记。 */
+interface DiffEntry {
+  kind: '-' | '+';
+  lineNo: number;
+  text: string;
+}
+
+interface OverlappingLine {
+  lineNo: number;
+  text: string;
+}
+
+/**
+ * 生成变更行的简短 diff：只保留每个替换涉及的行，同一行多次命中去重，
+ * 并同时受行数、单行长度与总字节上限约束，超出时追加截断标记。
+ */
 function buildDiffPreview(
   original: string,
   updated: string,
@@ -645,40 +664,120 @@ function buildDiffPreview(
   oldLength: number,
   newLength: number,
 ): string {
-  const entries: string[] = [];
+  const entries: DiffEntry[] = [];
+  const seenOld = new Set<number>();
+  const seenNew = new Set<number>();
+  // 匹配位置单调递增，定位器只向前扫描，避免对大量 replaceAll 命中反复从头计数。
+  const locateOldLine = createLineNumberLocator(original);
+  const locateNewLine = createLineNumberLocator(updated);
   let delta = 0;
   for (const position of positions) {
-    for (const line of linesOverlapping(original, position, position + oldLength)) {
-      entries.push(`- ${displayLine(line)}`);
+    for (const line of linesOverlapping(original, position, position + oldLength, locateOldLine)) {
+      if (seenOld.has(line.lineNo)) continue;
+      seenOld.add(line.lineNo);
+      entries.push({ kind: '-', lineNo: line.lineNo, text: displayLine(line.text) });
     }
     const newStart = position + delta;
     if (newLength > 0) {
-      for (const line of linesOverlapping(updated, newStart, newStart + newLength)) {
-        entries.push(`+ ${displayLine(line)}`);
+      for (const line of linesOverlapping(updated, newStart, newStart + newLength, locateNewLine)) {
+        if (seenNew.has(line.lineNo)) continue;
+        seenNew.add(line.lineNo);
+        entries.push({ kind: '+', lineNo: line.lineNo, text: displayLine(line.text) });
       }
     }
     delta += newLength - oldLength;
   }
-  if (entries.length <= MAX_DIFF_LINES) return entries.join('\n');
-  return [...entries.slice(0, MAX_DIFF_LINES - 1), '[diff truncated]'].join('\n');
+  return renderDiffEntries(entries);
+}
+
+function renderDiffEntries(entries: readonly DiffEntry[]): string {
+  const lineLimited = entries.length > MAX_DIFF_LINES;
+  const lineBudget = lineLimited ? MAX_DIFF_LINES - 1 : entries.length;
+  let truncated = lineLimited;
+  const lines: string[] = [];
+  let bytes = 0;
+
+  for (let index = 0; index < lineBudget; index += 1) {
+    const entry = entries[index];
+    if (entry === undefined) break;
+    const formatted = `${entry.kind} ${truncateDiffLine(entry.text)}`;
+    const addedBytes = Buffer.byteLength(formatted, 'utf8') + (lines.length > 0 ? 1 : 0);
+    if (bytes + addedBytes > MAX_DIFF_BYTES) {
+      truncated = true;
+      break;
+    }
+    lines.push(formatted);
+    bytes += addedBytes;
+  }
+
+  if (!truncated) return lines.join('\n');
+
+  const markerBytes = Buffer.byteLength(DIFF_TRUNCATED_MARKER, 'utf8');
+  while (lines.length > 0 && bytes + 1 + markerBytes > MAX_DIFF_BYTES) {
+    const removed = lines.pop();
+    if (removed === undefined) break;
+    bytes -= Buffer.byteLength(removed, 'utf8') + (lines.length > 0 ? 1 : 0);
+  }
+  lines.push(DIFF_TRUNCATED_MARKER);
+  return lines.join('\n');
+}
+
+function truncateDiffLine(line: string): string {
+  if (line.length <= MAX_DIFF_LINE_CHARS) return line;
+  const half = Math.floor(MAX_DIFF_LINE_CHARS / 2);
+  let headEnd = half;
+  if (headEnd > 0 && isHighSurrogate(line.charCodeAt(headEnd - 1))) headEnd -= 1;
+  let tailStart = line.length - half;
+  if (tailStart < line.length && isLowSurrogate(line.charCodeAt(tailStart))) tailStart += 1;
+  const omitted = line.length - headEnd - (line.length - tailStart);
+  return `${line.slice(0, headEnd)}…[${omitted} chars omitted]…${line.slice(tailStart)}`;
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 function displayLine(line: string): string {
   return line.endsWith('\r') ? line.slice(0, -1) : line;
 }
 
-/** 返回与字符区间 [start, end) 有重叠的所有完整行。 */
-function linesOverlapping(text: string, start: number, end: number): string[] {
+/** 返回从 index 起递增的「字符下标 → 1 起始行号」定位器。 */
+function createLineNumberLocator(text: string): (index: number) => number {
+  let cursor = 0;
+  let lineNo = 1;
+  return (index: number): number => {
+    const target = Math.min(Math.max(index, cursor), text.length);
+    while (cursor < target) {
+      if (text.charCodeAt(cursor) === 10) lineNo += 1;
+      cursor += 1;
+    }
+    return lineNo;
+  };
+}
+
+/** 返回与字符区间 [start, end) 有重叠的所有完整行及其行号。 */
+function linesOverlapping(
+  text: string,
+  start: number,
+  end: number,
+  locateLine: (index: number) => number,
+): OverlappingLine[] {
   if (end <= start) return [];
-  const lines: string[] = [];
+  const lines: OverlappingLine[] = [];
   let lineStart = start === 0 ? 0 : text.lastIndexOf('\n', start - 1) + 1;
+  let lineNo = locateLine(lineStart);
   for (;;) {
     const newlineIndex = text.indexOf('\n', lineStart);
     const lineEnd = newlineIndex === -1 ? text.length : newlineIndex;
-    lines.push(text.slice(lineStart, lineEnd));
+    lines.push({ lineNo, text: text.slice(lineStart, lineEnd) });
     // end - 1 是区间内最后一个字符的下标；换行符不晚于它时说明区间在本行结束。
     if (newlineIndex === -1 || newlineIndex >= end - 1) break;
     lineStart = newlineIndex + 1;
+    lineNo += 1;
   }
   return lines;
 }

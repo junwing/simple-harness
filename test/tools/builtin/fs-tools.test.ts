@@ -495,6 +495,49 @@ test('edit_file：diff 超过 20 行时截断并追加标记', async (t) => {
   assert.ok(content.endsWith('row-29\n'));
 });
 
+test('edit_file：同单行多次命中 replaceAll 时 diff 去重', async (t) => {
+  const { root, call } = await setup(t);
+  await writeFile(path.join(root, 'same-line.txt'), 'foo foo foo foo\n');
+
+  const result = await call('edit_file', {
+    path: 'same-line.txt',
+    oldString: 'foo',
+    newString: 'bar',
+    replaceAll: true,
+  });
+  assert.deepEqual(result, {
+    path: 'same-line.txt',
+    replacements: 4,
+    lines: [1],
+    diff: '- foo foo foo foo\n+ bar bar bar bar',
+  });
+});
+
+test('edit_file：单行大文件的 diff 受单行长度与总字节上限约束', async (t) => {
+  const { root, call } = await setup(t);
+  const file = path.join(root, 'oneline.txt');
+  await writeFile(file, `${'a'.repeat(1_000_000)}NEEDLE${'b'.repeat(1_000_000)}`);
+
+  const single = (await call('edit_file', {
+    path: 'oneline.txt',
+    oldString: 'NEEDLE',
+    newString: 'CHANGED',
+  })) as { diff: string };
+  assert.ok(Buffer.byteLength(single.diff, 'utf8') < 2048);
+  assert.ok(single.diff.includes('chars omitted'));
+
+  const manyLine = path.join(root, 'wide-lines.txt');
+  await writeFile(manyLine, `${Array.from({ length: 12 }, () => 'x'.repeat(300)).join('\n')}\n`);
+  const bounded = (await call('edit_file', {
+    path: 'wide-lines.txt',
+    oldString: 'x',
+    newString: 'y',
+    replaceAll: true,
+  })) as { diff: string };
+  assert.ok(Buffer.byteLength(bounded.diff, 'utf8') <= 4096);
+  assert.ok(bounded.diff.endsWith('[diff truncated]'));
+});
+
 test('delete_file：删除普通文件并返回相对路径', async (t) => {
   const { root, call } = await setup(t);
   await mkdir(path.join(root, 'tmp'));
