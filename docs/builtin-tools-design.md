@@ -143,6 +143,7 @@ export type {
 - **名称固定**：`read_file`、`write_file`、`edit_file`、`delete_file`、`run_shell`，全部符合 `^[a-zA-Z0-9_-]{1,64}$`。
 - **输入 schema**：使用现有校验器支持的 JSON Schema 子集，顶层使用 `additionalProperties: false` 拒绝多余字段。
 - **路径参数**：统一为 `path: string`；相对路径基于工作区根目录解析，绝对路径必须落在工作区内。
+- **入参归一化**：校验前由 Agent 按 `inputSchema` 把模型以字符串传入的数字 / 布尔标量转成对应类型（跳过含多余前导零的值，仅处理带明确 `type` 的标量及 `properties` / `items` / `$ref`）；归一化后的入参同时写入会话与事件，工具可通过 `coerceArguments: false` 关闭。
 - **输出类型**：`read_file` 与 `run_shell` 返回字符串；其余工具返回小对象，由 Agent `JSON.stringify` 后回填。
 - **错误消息**：面向模型使用简洁英文，包含可操作上下文（路径、原因、建议），不回显文件正文与敏感环境变量。
 - **错误码**：

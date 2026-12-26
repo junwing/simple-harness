@@ -313,7 +313,9 @@ process.stdout.write('\n');
 node examples/custom-tool.ts
 ```
 
-工具参数校验只支持 JSON Schema 子集：`type`（含类型数组如 `['string', 'null']`）、`properties`、`required`、`items`、`enum`、`anyOf`、`const`。工具名需满足 `^[a-zA-Z0-9_-]{1,64}$`。工具执行出错、参数不合法或工具未注册时，错误会以 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复，不会中断本次运行。
+工具参数校验支持 JSON Schema 子集：`type`（含类型数组如 `['string', 'null']`）、`properties`、`required`、`items`、`enum`、`anyOf` / `oneOf` / `allOf`、`not`、`const`、`$ref`（本地 `$defs` / `definitions`）、`additionalProperties` 及常用数值 / 字符串约束。工具名需满足 `^[a-zA-Z0-9_-]{1,64}$`。工具执行出错、参数不合法或工具未注册时，错误会以 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复，不会中断本次运行。
+
+参数校验前，对所有已注册工具统一做标量字符串归一化：当 schema 只接受 `integer` / `number` / `boolean` 时，把模型误传的 `"201"`、`"true"` 转换为对应类型（含多余前导零的 `"007"`、`"01.5"` 不转换）；`anyOf` / `oneOf` / `allOf` 与 `additionalProperties` 子 schema 不做归一化。该行为是全局的，工具可通过 `ToolDefinition.coerceArguments: false` 关闭；归一化后的入参同时用于会话记录、事件流与实际执行。
 
 ## 核心 API
 

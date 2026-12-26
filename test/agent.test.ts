@@ -262,9 +262,66 @@ test('模型把 integer / boolean 参数传入为字符串时按 schema 转换�
   ]);
   const agent = createAgent({ provider, tools: registry });
 
-  await collect(agent.run('继续读'));
+  const events = await collect(agent.run('继续读'));
 
   assert.deepEqual(received, [{ offset: 201, limit: 50, replaceAll: true }]);
+  assert.deepEqual(agent.session.messages[1], {
+    role: 'assistant',
+    content: [
+      {
+        type: 'tool_use',
+        id: 'c1',
+        name: 'read_slice',
+        input: { offset: 201, limit: 50, replaceAll: true },
+      },
+    ],
+  });
+  const toolStart = events.find((event) => event.type === 'tool_start');
+  if (toolStart === undefined || toolStart.type !== 'tool_start') {
+    throw new Error('tool_start event missing');
+  }
+  assert.deepEqual(toolStart.call.input, { offset: 201, limit: 50, replaceAll: true });
+});
+
+test('工具设置 coerceArguments:false 时关闭入参归一化并保持严格校验', async () => {
+  let received: unknown;
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'strict_int',
+    description: '严格整数',
+    coerceArguments: false,
+    inputSchema: {
+      type: 'object',
+      properties: { n: { type: 'integer' } },
+      required: ['n'],
+    },
+    execute: (input) => {
+      received = input;
+      return 'ok';
+    },
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'c1', name: 'strict_int', input: { n: '1' } } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+
+  await collect(agent.run('测试'));
+
+  assert.equal(received, undefined);
+  const resultMessage = agent.session.messages[2];
+  const block = resultMessage?.content[0];
+  if (block === undefined || block.type !== 'tool_result') {
+    throw new Error('tool_result block missing');
+  }
+  assert.equal(block.isError, true);
+  assert.match(String(block.content), /expected integer, got string/);
 });
 
 test('工具错误（未知工具、参数非法、执行抛错）回填为 isError 结果', async () => {

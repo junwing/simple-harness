@@ -65,7 +65,7 @@ test('coerceToolArguments：按 schema 把数字与布尔字符串转为对应�
     nested: { limit: 50 },
     items: [1, 2],
   });
-  // 不修改原始入参，避免影响会话历史中记录的模型原始调用。
+  // 不修改原始入参对象，便于调用方保留模型原始输出。
   assert.equal(input.offset, '201');
   assert.equal(input.overwrite, 'true');
   assert.deepEqual(validateValue(schema, output).errors, []);
@@ -79,6 +79,18 @@ test('coerceToolArguments：按 schema 把数字与布尔字符串转为对应�
   });
   assert.deepEqual(invalid, { offset: '2.5', scale: 'NaN', overwrite: 'yes', items: ['bad'] });
   assert.equal(validateValue(schema, invalid).valid, false);
+
+  // 前导零等格式敏感值不被静默改写，仍按严格校验拒绝。
+  const leadingZeroSchema: JsonSchema = {
+    type: 'object',
+    properties: { code: { type: 'integer' }, ratio: { type: 'number' } },
+  };
+  const leadingZero = coerceToolArguments(leadingZeroSchema, {
+    code: '007',
+    ratio: '01.5',
+  });
+  assert.deepEqual(leadingZero, { code: '007', ratio: '01.5' });
+  assert.equal(validateValue(leadingZeroSchema, leadingZero).valid, false);
 });
 
 test('校验对象的 required 与嵌套 properties', () => {

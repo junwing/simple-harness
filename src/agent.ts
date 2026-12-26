@@ -81,13 +81,15 @@ class AgentRuntime implements Agent {
       const stepOutput = yield* this.streamModelTurn(signal);
       signal?.throwIfAborted();
       totalUsage = mergeUsage(totalUsage, stepOutput.usage);
+      // 在写入会话与产出事件前统一归一化，保证记录下来的入参与实际执行一致。
+      const toolCalls = this.normalizeToolCalls(stepOutput.toolCalls);
 
       this.session.append({
         role: 'assistant',
-        content: buildAssistantContent(stepOutput.text, stepOutput.toolCalls),
+        content: buildAssistantContent(stepOutput.text, toolCalls),
       });
 
-      if (stepOutput.toolCalls.length === 0) {
+      if (toolCalls.length === 0) {
         yield { type: 'step_end', step };
         yield finishEvent('completed', totalUsage);
         return;
@@ -95,7 +97,7 @@ class AgentRuntime implements Agent {
 
       const results: ToolResult[] = [];
       try {
-        for (const call of stepOutput.toolCalls) {
+        for (const call of toolCalls) {
           signal?.throwIfAborted();
           yield { type: 'tool_start', call };
           const result = await this.executeTool(call, signal);
@@ -108,7 +110,7 @@ class AgentRuntime implements Agent {
           throw error;
         }
         // 取消发生在工具执行期间：为尚未回填的工具补 isError 结果，避免会话留下悬空 tool_use。
-        for (const call of stepOutput.toolCalls.slice(results.length)) {
+        for (const call of toolCalls.slice(results.length)) {
           results.push({ callId: call.id, content: 'Tool call cancelled', isError: true });
         }
         this.session.append({ role: 'user', content: toToolResultBlocks(results) });
@@ -166,6 +168,26 @@ class AgentRuntime implements Agent {
     return request;
   }
 
+  /**
+   * 部分模型会把数字 / 布尔参数序列化为字符串（如 {"offset": "201"}、{"overwrite": "true"}），
+   * 按工具 schema 归一化后用于会话记录、事件与实际执行；工具可通过 coerceArguments: false 关闭。
+   */
+  private normalizeToolCalls(calls: readonly ToolCall[]): ToolCall[] {
+    return calls.map((call) => {
+      const tool = this.tools?.get(call.name);
+      if (tool === undefined || tool.coerceArguments === false) {
+        return call;
+      }
+      try {
+        const input = coerceToolArguments(tool.inputSchema, call.input);
+        return input === call.input ? call : { ...call, input };
+      } catch {
+        // schema 形态异常时保持原始入参，交给 executeTool 的校验异常处理。
+        return call;
+      }
+    });
+  }
+
   private async executeTool(call: ToolCall, signal: AbortSignal | undefined): Promise<ToolResult> {
     signal?.throwIfAborted();
     const tool = this.tools?.get(call.name);
@@ -173,8 +195,7 @@ class AgentRuntime implements Agent {
       return { callId: call.id, content: `Tool "${call.name}" is not registered`, isError: true };
     }
 
-    // 部分模型会把数字 / 布尔参数序列化为字符串（如 {"offset": "201"}、{"overwrite": "true"}），校验前先按 schema 归一化。
-    const input = coerceToolArguments(tool.inputSchema, call.input);
+    const input = call.input;
     let validation: ValidationResult;
     try {
       validation = validateValue(tool.inputSchema, input);

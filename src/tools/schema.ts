@@ -136,6 +136,9 @@ function checkSchemaNode(
 /**
  * 校验前把模型以字符串形式传入的标量参数按 schema 归一化（如 `{"offset": "201"}`、`{"overwrite": "true"}`）。
  * 仅在 schema 本身不接受字符串时生效，不修改入参对象；`validateValue` 仍保持严格类型校验。
+ * 只处理带明确 type 的标量以及 properties / items / $ref；anyOf / oneOf / allOf 与
+ * additionalProperties 子 schema 不做归一化，仍由 validateValue 按严格类型校验；
+ * 数字字符串拒绝多余前导零（如 "007"），避免把编号类值静默改写为 7。
  */
 export function coerceToolArguments(
   schema: JsonSchema,
@@ -194,8 +197,8 @@ function coerceValueBySchema(
   return value;
 }
 
-const INTEGER_STRING_PATTERN = /^-?\d+$/;
-const NUMBER_STRING_PATTERN = /^-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const INTEGER_STRING_PATTERN = /^-?(?:0|[1-9]\d*)$/;
+const NUMBER_STRING_PATTERN = /^-?(?:(?:0|[1-9]\d*)(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
 function parseScalarString(
   value: string,

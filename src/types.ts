@@ -61,6 +61,8 @@ export interface ToolContext {
 
 /** 可注册到 `ToolRegistry` 的工具定义。 */
 export interface ToolDefinition<Input = unknown, Output = unknown> extends ToolSpec {
+  /** 是否在参数校验前按 schema 归一化模型传入的标量字符串；默认 true，设为 false 可保持严格类型语义。 */
+  coerceArguments?: boolean;
   execute(input: Input, context: ToolContext): Promise<Output> | Output;
 }
 

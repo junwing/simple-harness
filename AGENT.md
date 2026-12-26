@@ -200,7 +200,7 @@ export class ToolRegistry {
 - 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
-- 工具入参校验前先按 schema 做标量字符串归一化（`coerceToolArguments`）：当目标 schema 只接受 `integer` / `number` / `boolean` 时，把模型传入的数字字符串（如 `{"offset": "201"}`）或布尔字符串（`"true"` / `"false"`）转为对应类型；schema 接受 `string` 或字符串无法安全转换时保持原样，由 `validateValue` 严格报错。该转换仅作用于工具入参，不影响配置层校验。
+- 工具入参校验前先按 schema 做标量字符串归一化（`coerceToolArguments`）：当目标 schema 只接受 `integer` / `number` / `boolean` 时，把模型传入的数字字符串（如 `{"offset": "201"}`）或布尔字符串（`"true"` / `"false"`）转为对应类型；schema 接受 `string`、字符串无法安全转换或数字含多余前导零（如 `"007"`）时保持原样，由 `validateValue` 严格报错。归一化在写入会话与产出事件前完成，因此 `tool_use.input`、`tool_start`/`tool_end` 与实际执行入参一致；该机制对所有已注册工具生效，工具可通过 `ToolDefinition.coerceArguments: false` 显式关闭。仅处理带明确 `type` 的标量及 `properties` / `items` / `$ref`，`anyOf` / `oneOf` / `allOf` 与 `additionalProperties` 子 schema 仍按严格类型校验。该转换仅作用于工具入参，不影响配置层校验。
 - 工具失败不是致命错误：未知工具、参数校验失败、`validateValue` 自身异常（schema 形态异常）、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
 - 取消发生在工具执行期间时，为所有未回填的 `tool_use` 补 `isError: true` 的 `tool_result`（content 为 `Tool call cancelled`），保证会话历史始终成对；`buildRequest` 还会为回放/异常中断产生的悬空 `tool_use` 临时补合成结果（不修改会话历史）。
 
