@@ -18,8 +18,6 @@ import {
 
 /** 编辑文件允许载入内存的上限；超过后提示模型改用 write_file。 */
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
-/** 二进制嗅探只检查文件开头，避免为识别类型额外读取大文件。 */
-const BINARY_SNIFF_BYTES = 8 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 /** diff 摘要的总行数上限（含 [diff truncated] 标记行）。 */
 const MAX_DIFF_LINES = 20;
@@ -150,7 +148,7 @@ function createReadFileTool(
   return {
     name: 'read_file',
     description:
-      `Read a UTF-8 text file from the workspace and return it with 1-based line numbers. Empty files return an empty string. Supports offset/limit (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}); long output is truncated at a byte limit with a next-offset hint. Binary files are rejected.`,
+      `Read a UTF-8 text file from the workspace and return it with 1-based line numbers. Empty files return an empty string. Supports offset/limit (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}); long output is truncated at a byte limit with a next-offset hint. NUL bytes in the read data are rejected as binary.`,
     inputSchema: READ_FILE_SCHEMA,
     async execute(input, context) {
       context.signal?.throwIfAborted();
@@ -301,7 +299,6 @@ async function streamFileLines(
   const state = createReadState(limits);
   let position = 0;
   let pending = '';
-  let sniffedBytes = 0;
 
   for (;;) {
     let bytesRead: number;
@@ -312,15 +309,12 @@ async function streamFileLines(
       throw mapFsError(error, relative);
     }
     if (bytesRead === 0) break;
-    if (sniffedBytes < BINARY_SNIFF_BYTES) {
-      const checkLength = Math.min(bytesRead, BINARY_SNIFF_BYTES - sniffedBytes);
-      if (buffer.subarray(0, checkLength).includes(0)) {
-        throw new HarnessError(`Cannot read binary file (contains NUL bytes): ${relative}`, {
-          code: 'TOOL_BINARY_FILE',
-        });
-      }
+    // 逐块检查 NUL 而不是只嗅探开头 8 KiB，与 edit_file 的全文 NUL 检查口径一致。
+    if (buffer.subarray(0, bytesRead).includes(0)) {
+      throw new HarnessError(`Cannot read binary file (contains NUL bytes): ${relative}`, {
+        code: 'TOOL_BINARY_FILE',
+      });
     }
-    sniffedBytes += bytesRead;
     position += bytesRead;
 
     pending += decodeUtf8(decoder, buffer.subarray(0, bytesRead), true, relative);

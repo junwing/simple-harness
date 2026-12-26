@@ -342,7 +342,7 @@ Agent loop 约定：
 - 内置工具位于 `src/tools/builtin/`，由 `createBuiltinTools(options)` 创建，公共入口 `src/index.ts` 导出 `createBuiltinTools`、`BUILTIN_TOOL_NAMES` 与选项类型。
 - 工具固定为 `read_file`、`write_file`、`edit_file`、`delete_file`、`run_shell`。前四个默认启用；`run_shell` 默认关闭，需在 `tools.builtin.shell.enabled: true` 显式开启。
 - 工作区根目录取 `tools.builtin.workspaceRoot`（配置层解析为绝对路径），缺省取 `deps.cwd ?? process.cwd()`；启动时校验目录存在并做 `realpath`。文件工具只能操作工作区内路径，通过真实路径比较拒绝 `../`、兄弟前缀目录与符号链接逃逸；写入 / 编辑 / 删除拒绝符号链接，删除只允许普通文件且不递归目录。路径围栏只防越界，不防工作区内改写：未信任仓库中四个文件工具仍默认启用且可写可删（`delete_file` 不可恢复），信任闸门只约束仓库配置权限、不代表内容可信；敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行。
-- 工作区围栏不是 Shell 沙箱：`run_shell` 可在当前用户权限下执行任意命令，默认只透传基础环境变量（`inheritEnv: true` 才继承完整 `process.env`），并在超时或取消时终止整个进程组。工具失败抛 `HarnessError` 由 agent 回填 `isError`；取消抛 `AbortError`。
+- 工作区围栏不是 Shell 沙箱：`run_shell` 可在当前用户权限下执行任意命令，默认只透传基础环境变量（`inheritEnv: true` 才继承完整 `process.env`），POSIX 下仅在 `SHELL` 为已知 POSIX shell（sh/bash/zsh/dash/ksh/mksh/ash）时采用、否则回退 `/bin/sh`，超时或取消时终止整个进程组；同组后台进程重定向 stdio 后工具立即返回并在输出附残留进程 note。工具失败抛 `HarnessError` 由 agent 回填 `isError`；取消抛 `AbortError`。
 - `tools.builtin` 配置参与信任闸门：未信任的项目 / 本地层整段忽略并告警。可信层超上限时截断并告警：`maxReadBytes` 默认 262144 / 上限 4194304，`readDefaultLimit` 默认 1000 / 上限 2000（`read_file` 未传 `limit` 时的默认读取行数），`maxOutputBytes` 默认 131072 / 上限 1048576，`shell.timeoutMs` 默认 120000 / 上限 600000。
 - 注册顺序：自定义注入工具（`deps.tools`）与内置工具先进入注册表，随后是 Skills、MCP；内置工具与已有工具同名时启动期抛 `TOOL_ALREADY_REGISTERED`，提示通过 `tools.builtin.enabled: false` 关闭内置工具，不静默覆盖。
 - 详细契约、错误码与测试要求见 [docs/builtin-tools-design.md](docs/builtin-tools-design.md)。

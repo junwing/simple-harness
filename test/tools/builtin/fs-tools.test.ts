@@ -240,6 +240,20 @@ test('read_file：NUL 与非法 UTF-8 均报 TOOL_BINARY_FILE', async (t) => {
   await expectHarnessError(call('read_file', { path: 'late-bad.bin' }), 'TOOL_BINARY_FILE');
 });
 
+test('read_file 与 edit_file 对 8 KiB 之后的 NUL 判定一致', async (t) => {
+  const { root, call } = await setup(t);
+  await writeFile(
+    path.join(root, 'late-nul.bin'),
+    Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0x00]), Buffer.from('tail\n')]),
+  );
+
+  await expectHarnessError(call('read_file', { path: 'late-nul.bin' }), 'TOOL_BINARY_FILE');
+  await expectHarnessError(
+    call('edit_file', { path: 'late-nul.bin', oldString: 'a', newString: 'b' }),
+    'TOOL_BINARY_FILE',
+  );
+});
+
 test('read_file：目录与工作区根目录报 TOOL_NOT_FILE', async (t) => {
   const { root, call } = await setup(t);
   await mkdir(path.join(root, 'dir'));

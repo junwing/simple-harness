@@ -367,6 +367,42 @@ test('run_shell：同组后台子进程超时后终止进程组且不会静默�
   await waitForProcessExit(pid);
 });
 
+test('run_shell：同组后台进程关闭 stdio 后立即返回并追加残留提示', { skip: process.platform === 'win32' }, async (t) => {
+  const { dir, tool } = await createTool(t, { timeoutMs: 10_000 });
+  t.after(async () => {
+    try {
+      const content = await readFile(path.join(dir, 'bg.pid'), 'utf8');
+      const pid = Number(content.trim());
+      if (Number.isInteger(pid) && pid > 0) process.kill(pid, 'SIGKILL');
+    } catch {
+      // 后台进程未启动或已退出时无需清理。
+    }
+  });
+  const started = Date.now();
+  const output = await invoke(tool, 
+    { command: `sleep 10 >/dev/null 2>&1 & echo $! > bg.pid; echo main` },
+    createContext(),
+  );
+
+  assert.ok(Date.now() - started < 2000);
+  assert.ok(output.includes('exit_code: 0'));
+  assert.ok(output.includes('stdout:\nmain'));
+  assert.ok(output.includes('note: process group still has running process(es)'));
+  const pid = await waitForPidFile(path.join(dir, 'bg.pid'));
+  process.kill(pid, 0);
+});
+
+test('run_shell：SHELL 为非 POSIX shell 时回退 /bin/sh', { skip: process.platform === 'win32' }, async (t) => {
+  const { tool } = await createTool(t, {
+    env: { PATH: process.env.PATH, SHELL: '/nonexistent/csh' },
+    inheritEnv: false,
+  });
+
+  const output = await invoke(tool, { command: `x=1; echo $x` }, createContext());
+  assert.ok(output.includes('exit_code: 0'));
+  assert.ok(output.includes('stdout:\n1'));
+});
+
 test('run_shell：输入 timeoutMs 受配置上限钳制', async (t) => {
   const { tool } = await createTool(t, { timeoutMs: 150 });
   const started = Date.now();
@@ -400,7 +436,7 @@ test('run_shell：输入 timeoutMs 受配置上限钳制', async (t) => {
 test('run_shell：Shell 无法启动时抛 TOOL_SHELL_FAILED', async (t) => {
   const dir = await makeTempDir(t);
   const workspace = await createWorkspaceContext(dir);
-  const missingShell = path.join(dir, 'no-such-shell');
+  const missingShell = path.join(dir, process.platform === 'win32' ? 'no-such-shell' : 'sh');
   const tool = createShellTool(workspace, {
     timeoutMs: 5_000,
     maxOutputBytes: 131_072,

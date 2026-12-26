@@ -186,7 +186,7 @@ export type {
 **行为**：
 
 1. 路径围栏解析后确认目标是普通文件（读取允许指向工作区内的符号链接，其真实目标必须仍在工作区内）。
-2. 先读取文件开头最多 8192 字节：包含 NUL 视为二进制，直接报 `TOOL_BINARY_FILE`。
+2. 按块读取并在每个已读块中检查 NUL：包含 NUL 视为二进制，直接报 `TOOL_BINARY_FILE`（与 `edit_file` 的 NUL 检查口径一致，不再只嗅探开头 8 KiB）。
 3. 按块读取并用流式 UTF-8 解码器解码；遇到非法 UTF-8 序列同样报 `TOOL_BINARY_FILE`，不静默替换。
 4. 从 `offset` 行开始输出，未传 `limit` 时默认读 1000 行（由 `tools.builtin.readDefaultLimit` 配置，默认 1000、上限 2000）；每行格式为 6 位右对齐行号 + 制表符 + 内容。
 5. 累计输出达到 `maxReadBytes`（默认 256 KiB）或已读取 `limit` 行时停止，不把整个大文件载入内存。若因行数限制或字节限制提前结束，在末尾追加一行：
@@ -317,15 +317,16 @@ export type {
 1. 工具是否注册由配置 `tools.builtin.shell.enabled` 决定，默认关闭；关闭时模型看不到该工具。
 2. `cwd` 经路径围栏解析并确认是目录，默认工作区根目录；`timeoutMs` 为本次请求上限，实际超时取 `min(输入 timeoutMs ?? 配置 timeoutMs, 配置 timeoutMs)`。
 3. 使用显式 Shell 执行，不经过 `shell: true`：
-   - POSIX：`${process.env.SHELL ?? '/bin/sh'} -c <command>`；
+   - POSIX：若 `SHELL` 为已知 POSIX shell（`sh` / `bash` / `zsh` / `dash` / `ksh` / `mksh` / `ash`）则采用，否则回退 `/bin/sh -c <command>`，避免登录 shell 为 csh / fish 时模型生成的 POSIX 命令失败；
    - Windows：`cmd.exe /d /s /c <command>`。
 4. 环境变量默认只透传白名单（`PATH`、`HOME`、`USER`、`LOGNAME`、`SHELL`、`LANG`、`LC_*`、`TERM`、`TMPDIR` 等；Windows 补充 `SystemRoot`、`PATHEXT`、`COMSPEC`、`USERPROFILE`、`TEMP` 等），避免 `HARNESS_API_KEY` 等模型凭据泄露给命令；配置 `inheritEnv: true` 时才继承完整 `process.env`，文档需明确风险。
 5. 进程组与终止：
    - POSIX 使用 `detached: true` 建立新进程组，超时或取消时先 `kill(-pid, 'SIGTERM')`，2 秒宽限后 `kill(-pid, 'SIGKILL')`；
    - Windows 使用 `taskkill /pid <pid> /T /F`，失败再调用 `child.kill()`；
    - 正常完成等待 `close` 以收齐输出；主进程 `exit` 后检测进程组：POSIX 下若同组仍有存活后台进程，则保留超时计时器继续等待 `close`（后台结束后收齐输出，过长则超时终止整个进程组），避免静默截断同组后台输出或留下孤儿进程；
+   - 若同组后台进程自行关闭或重定向 stdio 导致 `close` 提前触发，工具按主进程退出码返回，并在输出追加 `note: process group still has running process(es); they were not waited for or terminated`；这类进程不会被等待或终止；
    - 仅当进程组已无存活成员但 stdout/stderr 仍被逃逸后代持有（或 Windows 无法检测时），给 stdio 短暂排空窗口（200 ms），到期仍未 `close` 时主动销毁管道、在输出追加 `note: output pipes remained open after process exit; remaining output was discarded` 并结算；
-   - 超时或取消在 `SIGKILL` 宽限后再设 500 ms 最终硬截止（纯防御分支）：到期仍未结算则销毁管道并按已捕获输出 reject，确保工具调用不会无限等待。
+   - 超时或取消在 `SIGKILL` 宽限后再设 500 ms 最终硬截止（纯防御分支）：到期仍未结算则销毁管道、补齐同样的输出丢弃 note 并按已捕获输出 reject，确保工具调用不会无限等待。
 6. 输出采集：stdout 与 stderr 分别保留头部与尾部，合计上限为 `maxOutputBytes`（默认 128 KiB），超出部分记录省略字节数并插入截断标记；不向模型流式发送中间输出。
 7. 返回格式（成功，退出码 0）：
 
@@ -377,7 +378,7 @@ stderr:
 - Windows 盘符、大小写不敏感、保留文件名等差异首版仅做条件分支与基础测试，主要验收平台为 macOS / Linux。
 - 路径围栏只约束文件工具；`run_shell` 允许任意命令，不能靠路径规则限制，因此默认关闭。
 - 通过 `setsid` / 守护化等方式逃出进程组的后代进程无法仅靠进程组信号可靠杀死；实现保证超时、取消与正常结算不会因子进程持有管道而永久挂起，但这类后代可能残留，其退出后继续输出的内容会在 200 ms 排空窗口后丢弃并附 note 提示，后续如需强约束需引入 OS 沙箱或 cgroups。
-- 普通同组后台进程（`{ ... } &` 等）不属于逃逸后代：主进程退出后其输出会被继续等待至结束或超时，不会被固定排空窗口截断；Windows 不支持 POSIX 进程组检测，沿用排空窗口策略。
+- 普通同组后台进程（`{ ... } &` 等）不属于逃逸后代：保持 stdout/stderr 打开时其输出会被继续等待至结束或超时，不会被固定排空窗口截断；若其自行关闭/重定向 stdio，工具会立即返回并在输出附 note 提示进程组仍有存活进程，不会等待或终止它们；Windows 不支持 POSIX 进程组检测，沿用排空窗口策略。
 
 ## 5. 配置设计
 
@@ -519,8 +520,8 @@ export interface ResolvedToolsConfig {
 | 测试文件 | 覆盖内容 |
 | --- | --- |
 | `test/tools/builtin/workspace.test.ts` | 相对/绝对路径解析；`../` 穿越；兄弟前缀目录；绝对路径越界；工作区内符号链接读取；工作区外符号链接拒绝；新建文件经符号链接父目录逃逸；`lstat` 拒绝写/删符号链接；根目录为文件时报 `TOOL_WORKSPACE_INVALID` |
-| `test/tools/builtin/fs-tools.test.ts` | `read_file` 行号、offset/limit、字节截断与 next offset、offset 越界、空文件、二进制 NUL/非法 UTF-8、目录；`write_file` 创建父目录、未覆盖拒绝、覆盖成功、保留权限、内容字节与行数、NUL 拒绝；`edit_file` 唯一替换、未命中、歧义（含行号）、`replaceAll`、CRLF/BOM 保留、大文件拒绝、diff 截断；`delete_file` 成功、不存在、目录、符号链接 |
-| `test/tools/builtin/shell.test.ts` | 退出码 0 与输出格式；非零退出抛 `TOOL_SHELL_FAILED` 且含 stdout/stderr；超时终止并抛 `TOOL_SHELL_TIMEOUT`；`AbortSignal` 取消终止进程组并抛 `AbortError`；`cwd` 围栏与不存在；环境变量白名单不含 `HARNESS_API_KEY`；`inheritEnv: true`；输出截断保留头尾；输入 `timeoutMs` 被配置上限钳制 |
+| `test/tools/builtin/fs-tools.test.ts` | `read_file` 行号、offset/limit、字节截断与 next offset、offset 越界、空文件、二进制 NUL（含 8 KiB 之后与 `edit_file` 判定一致）/非法 UTF-8、目录；`write_file` 创建父目录、未覆盖拒绝、覆盖成功、保留权限、内容字节与行数、NUL 拒绝；`edit_file` 唯一替换、未命中、歧义（含行号）、`replaceAll`、CRLF/BOM 保留、大文件拒绝、diff 截断；`delete_file` 成功、不存在、目录、符号链接 |
+| `test/tools/builtin/shell.test.ts` | 退出码 0 与输出格式；非零退出抛 `TOOL_SHELL_FAILED` 且含 stdout/stderr；超时终止并抛 `TOOL_SHELL_TIMEOUT`；`AbortSignal` 取消终止进程组并抛 `AbortError`；`cwd` 围栏与不存在；环境变量白名单不含 `HARNESS_API_KEY`；`inheritEnv: true`；输出截断保留头尾且 UTF-8 边界不产生替换字符；同组后台输出等待、同组后台超时清理、重定向 stdio 后台残留提示；非 POSIX `SHELL` 回退 `/bin/sh`；输入 `timeoutMs` 被配置上限钳制 |
 | `test/config/tools.test.ts` | `tools` 段归一化与类型错误；默认值；`workspaceRoot` 相对解析与 `~` 展开；合并与 profile 不允许 `tools`；上限截断告警；未信任项目/本地层 `tools` 整段忽略并告警；受信任层与 `--config` 生效 |
 
 Shell 测试只使用本地命令（如 `node -e`、`printf`、`sleep`），不联网；进程组终止测试通过标记文件或子进程存活检查确认没有残留进程，设置足够短的超时避免测试卡住。
@@ -729,7 +730,7 @@ pnpm build
 | --- | --- | --- |
 | Prompt 注入诱导 Shell 执行危险命令 | 数据损坏、凭据泄露 | `run_shell` 默认关闭；默认最小环境变量；文档明确高权限本质；后续再引入审批或沙箱 |
 | Prompt 注入诱导写 / 删工作区文件 | 工作区内文件被改写或删除（`delete_file` 不可恢复） | 四个文件工具默认启用且不受信任闸门降权；信任闸门只限制仓库配置权限、不代表内容可信；路径围栏只防越界不防工作区内修改；文档明确边界，敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行；后续可评估只读模式与审批 |
-| 取消或超时后残留子进程或挂起 | 后台进程继续写文件、占用资源或工具调用卡死 | 独立进程组、`SIGTERM` 后 `SIGKILL`、Windows 树杀；同组后台进程退出后继续等待输出直到结束或超时，仅对无同组存活成员的逃逸后代使用 200 ms 排空窗口并附 note；最终硬截止销毁管道兜底；测试覆盖同组后台输出等待、后台超时清理与逃逸后代场景，并记录无法可靠杀死逃逸进程的边界 |
+| 取消或超时后残留子进程或挂起 | 后台进程继续写文件、占用资源或工具调用卡死 | 独立进程组、`SIGTERM` 后 `SIGKILL`、Windows 树杀；同组后台进程退出后继续等待输出直到结束或超时，重定向 stdio 的残留进程附 note 提示，仅对无同组存活成员的逃逸后代使用 200 ms 排空窗口并附 note；最终硬截止销毁管道时同样补齐 note 兜底；测试覆盖同组后台输出等待、后台超时清理、重定向后台残留提示与逃逸后代场景，并记录无法可靠杀死逃逸进程的边界 |
 | 大文件或超长输出撑爆内存/上下文 | 运行时卡顿、token 超限 | 读取流式提前停止；字节上限；写/改/删只返回元数据；Shell 头尾截断并标注 |
 | 符号链接或路径构造逃逸工作区 | 读写工作区外文件 | 统一 `realpath` + `path.relative` 围栏；写/改/删拒绝符号链接；新建文件校验最近祖先 |
 | 编辑匹配歧义或换行差异 | 改错内容或反复失败 | 字面量唯一匹配；歧义错误列出匹配行号；保留原始换行；失败提示先读取核对 |

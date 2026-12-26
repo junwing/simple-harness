@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { stat } from 'node:fs/promises';
+import path from 'node:path';
 import { HarnessError } from '../../errors.ts';
 import type { ToolContext, ToolDefinition } from '../../types.ts';
 import { DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_SHELL_TIMEOUT_MS } from './types.ts';
@@ -64,7 +65,7 @@ export function createShellTool(
   return {
     name: 'run_shell',
     description:
-      'Run a shell command with the workspace as default working directory and return exit code, stdout, and stderr. Stdin is closed; only minimal environment variables are passed unless configured otherwise. Background processes in the same process group are awaited until their output closes or the timeout fires; output from detached descendants may be discarded with a note after the main process exits. Non-zero exits, timeouts, and cancellation return errors.',
+      'Run a shell command with the workspace as default working directory and return exit code, stdout, and stderr. Stdin is closed; only minimal environment variables are passed unless configured otherwise. Same-process-group background processes may be awaited; running processes or discarded detached output are reported as an output note. Non-zero exits, timeouts, and cancellation return errors.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -170,6 +171,16 @@ async function executeShell(
     ): void => {
       const stdout = stdoutCapture.render('stdout');
       const stderr = stderrCapture.render('stderr');
+      if (
+        terminationCause === undefined &&
+        drainNote === undefined &&
+        hasLiveProcessGroupMembers(child.pid)
+      ) {
+        // 同组后台进程已关闭/重定向 stdio 导致 close 提前触发：按主进程退出码返回，
+        // 但显式提示仍有残留进程，避免模型误以为命令已完全结束。
+        drainNote =
+          'note: process group still has running process(es); they were not waited for or terminated';
+      }
       const baseOutput = formatOutput(code, terminationSignal, stdout, stderr);
       const output = drainNote === undefined ? baseOutput : `${baseOutput}\n${drainNote}`;
 
@@ -256,6 +267,8 @@ async function executeShell(
             signalPosixGroup(pid, 'SIGKILL', child);
           }
         }
+        drainNote ??=
+          'note: output pipes remained open after process exit; remaining output was discarded';
         child.stdout?.destroy();
         child.stderr?.destroy();
         settleWithStatus(exitedCode ?? null, exitedSignal ?? null);
@@ -420,6 +433,9 @@ function buildShellEnv(options: ShellToolOptions): NodeJS.ProcessEnv {
   return env;
 }
 
+/** 模型生成的命令按 POSIX 语法书写，仅采用已知兼容的登录 shell，其余回退 /bin/sh。 */
+const POSIX_SHELL_NAMES = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'mksh', 'ash']);
+
 function resolveShell(
   env: NodeJS.ProcessEnv,
   command: string,
@@ -427,7 +443,12 @@ function resolveShell(
   if (process.platform === 'win32') {
     return { file: env.ComSpec ?? 'cmd.exe', args: ['/d', '/s', '/c', command] };
   }
-  return { file: env.SHELL ?? '/bin/sh', args: ['-c', command] };
+  const configured = env.SHELL;
+  const file =
+    configured !== undefined && POSIX_SHELL_NAMES.has(path.basename(configured).toLowerCase())
+      ? configured
+      : '/bin/sh';
+  return { file, args: ['-c', command] };
 }
 
 /** 按流分别保留头部与尾部，保证截断后总保留字节不超过分配预算。 */
