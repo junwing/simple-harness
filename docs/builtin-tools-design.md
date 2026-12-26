@@ -189,7 +189,7 @@ export type {
 3. 按块读取并用流式 UTF-8 解码器解码；遇到非法 UTF-8 序列同样报 `TOOL_BINARY_FILE`，不静默替换。
 4. 从 `offset` 行开始输出，未传 `limit` 时默认读 1000 行（由 `tools.builtin.readDefaultLimit` 配置，默认 1000、上限 2000）；每行格式为 6 位右对齐行号 + 制表符 + 内容。
 5. 累计输出达到 `maxReadBytes`（默认 256 KiB）或已读取 `limit` 行时停止，不把整个大文件载入内存。若因行数限制或字节限制提前结束，在末尾追加一行：
-   `[truncated: showing lines 1-1000; next offset=1001]`；仅字节截断时给出 `[truncated: output limit reached; next offset=N]`。
+   `[truncated: showing lines 1-1000; next offset=1001]`；后续行因预算不足未展示时给出 `[truncated: output limit reached; next offset=N]`；首行本身超长被截断时给出 `[truncated: line N exceeds output limit; remainder of this line omitted and cannot be read via offset; next offset=N+1 if the file has more lines]`，明确行内剩余内容无法通过行式 offset 续读。
 6. 文件在 `offset` 之前无内容或 `offset` 超过总行数时报 `TOOL_OFFSET_OUT_OF_RANGE`，错误消息给出文件总行数（流式读到文件尾即可）。
 
 **示例输出**：

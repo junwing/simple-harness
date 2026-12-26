@@ -226,7 +226,7 @@ interface ReadState extends ReadLimits {
   lastEmittedLine: number;
   totalLines: number;
   stopped: boolean;
-  truncation: 'none' | 'lines' | 'bytes';
+  truncation: 'none' | 'lines' | 'bytes' | 'line-truncated';
   nextOffset: number;
 }
 
@@ -404,16 +404,17 @@ function consumeReadLine(state: ReadState, rawLine: string, terminatedByNewline:
 }
 
 function appendTruncatedLine(state: ReadState, lineNo: number, formatted: string): void {
-  state.truncation = 'bytes';
   if (state.emittedCount === 0) {
     // 首行就超出预算时输出截断后的前缀，并用 next offset 跳过该行，
     // 否则模型按同一 offset 重试仍拿不到内容。
+    state.truncation = 'line-truncated';
     state.output += decodeUtf8Prefix(Buffer.from(formatted, 'utf8'), state.maxReadBytes);
     state.firstEmittedLine = lineNo;
     state.lastEmittedLine = lineNo;
     state.emittedCount = 1;
     state.nextOffset = lineNo + 1;
   } else {
+    state.truncation = 'bytes';
     state.nextOffset = lineNo;
   }
   state.stopped = true;
@@ -421,10 +422,15 @@ function appendTruncatedLine(state: ReadState, lineNo: number, formatted: string
 
 function finalizeReadOutput(state: ReadState): string {
   if (state.truncation === 'none') return state.output;
-  const marker =
-    state.truncation === 'lines'
-      ? `[truncated: showing lines ${state.firstEmittedLine}-${state.lastEmittedLine}; next offset=${state.nextOffset}]`
-      : `[truncated: output limit reached; next offset=${state.nextOffset}]`;
+  let marker: string;
+  if (state.truncation === 'lines') {
+    marker = `[truncated: showing lines ${state.firstEmittedLine}-${state.lastEmittedLine}; next offset=${state.nextOffset}]`;
+  } else if (state.truncation === 'line-truncated') {
+    // 行式 offset 无法定位到行内位置，明确告知剩余部分不可续读，避免模型反复重试。
+    marker = `[truncated: line ${state.firstEmittedLine} exceeds output limit; remainder of this line omitted and cannot be read via offset; next offset=${state.nextOffset} if the file has more lines]`;
+  } else {
+    marker = `[truncated: output limit reached; next offset=${state.nextOffset}]`;
+  }
   const separator = state.output === '' || state.output.endsWith('\n') ? '' : '\n';
   return `${state.output}${separator}${marker}`;
 }

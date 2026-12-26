@@ -170,18 +170,21 @@ test('read_file：按 maxReadBytes 截断并给出 next offset', async (t) => {
   );
 });
 
-test('read_file：首行或末行超长时截断该行并跳过', async (t) => {
+test('read_file：首行超长时截断该行并明确说明无法按 offset 续读', async (t) => {
   const { root, call } = await setup(t, { maxReadBytes: 20 });
+  const expected = (content: string): string =>
+    `     1\t${content}\n[truncated: line 1 exceeds output limit; remainder of this line omitted and cannot be read via offset; next offset=2 if the file has more lines]`;
+
   await writeFile(path.join(root, 'long-line.txt'), `${'x'.repeat(100)}\n`);
   assert.equal(
     (await call('read_file', { path: 'long-line.txt' })) as string,
-    `     1\t${'x'.repeat(13)}\n[truncated: output limit reached; next offset=2]`,
+    expected('x'.repeat(13)),
   );
 
   await writeFile(path.join(root, 'long-tail.txt'), 'y'.repeat(100));
   assert.equal(
     (await call('read_file', { path: 'long-tail.txt' })) as string,
-    `     1\t${'y'.repeat(13)}\n[truncated: output limit reached; next offset=2]`,
+    expected('y'.repeat(13)),
   );
 });
 
