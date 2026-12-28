@@ -1,0 +1,11 @@
+{
+  "users": [
+    {
+      "id": "alice",
+      "username": "alice",
+      "displayName": "Alice",
+      "role": "member",
+      "passwordHash": "scrypt$16384$8$1$<saltBase64>$<hashBase64>"
+    }
+  ]
+}
