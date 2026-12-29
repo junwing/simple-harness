@@ -43,7 +43,9 @@ session:
   storage: memory
   dir: .harness/sessions
 
-# Skills 能力：扫描 dirs 下的 <skill>/SKILL.md 与可选 tools.mjs
+# Skills 能力：按官方 Agent Skills 规范扫描 dirs 下的 <skill>/SKILL.md
+# system prompt 只注入按名称排序的索引卡，正文与资源通过 skill__use / skill__read_file / skill__run_script 按需获取
+# 不再加载 tools.mjs 或任何 Skill 侧模块（检测到只告警忽略）
 # enabled 为空表示不限制；disabled 优先于 enabled
 skills:
   dirs:
@@ -51,6 +53,17 @@ skills:
     - .harness/skills
   enabled: []
   disabled: []
+  indexMaxBytes: 16384         # 索引卡总量上限，最大 65536
+  scripts:
+    enabled: false             # 是否允许 skill__run_script；默认关闭
+    timeoutMs: 120000          # 默认 120000，最大 600000
+    maxOutputBytes: 131072     # stdout + stderr 合计上限，最大 1048576
+    interpreters:              # 其他扩展名需登记解释器；.js/.mjs/.sh 内置且不可覆盖
+      .py: python3
+    envPassthrough: []         # 按变量名额外透传，不要写明文密钥
+  files:
+    maxReadBytes: 262144       # 单文件读取上限，最大 4194304
+    defaultLimit: 1000         # 未传 limit 时的默认行数，最大 2000
 
 # MCP 服务：enabled 为 true 时在装配阶段连接
 # required 为 true 时连接失败会终止启动；headersEnv 将请求头映射到环境变量
