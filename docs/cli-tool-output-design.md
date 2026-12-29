@@ -115,7 +115,7 @@ AgentEvent 流
 | 位置 | 前缀 | 说明 |
 |------|------|------|
 | 调用头 | `[i] ` | `[序号] 工具名 完成|失败 耗时`，单行；无配对 `tool_start` 时省略耗时 |
-| 入参行 | 4 空格缩进 | `run_shell` / `skill__run_script` 首行以 `$ ` 开头；其余工具以 `key=value` 对展示；多行时后续行再缩进 4 空格 |
+| 入参行 | 4 空格缩进 | `run_shell` / `skill__run_script` 首行以 `$ ` 开头；其余工具以 `key=value` 对展示；多行时后续行再缩进 2 空格（共 6 空格） |
 | 成功结果 | 4 空格 + `→ ` | 单行摘要 |
 | 失败结果 | 4 空格 + `! ` | 首行 `! `，后续行再缩进 2 空格；最多 3 行 |
 
@@ -125,7 +125,7 @@ AgentEvent 流
 
 | 工具 | 入参展示 | 截断规则（清洗后码点数） |
 |------|----------|----------|
-| `run_shell` | `$ {command}`；显式传入 `cwd` 时追加 `cwd={cwd}`；`timeoutMs` 不展示 | 命令最多 6 行；命令部分总字符数 ≤ 500（不计 `$ ` 前缀与缩进）；超出在末尾单独一行追加 `…（已省略 N 字符）` |
+| `run_shell` | `$ {command}`；显式传入 `cwd` 时追加 `cwd={cwd}`；`timeoutMs` 不展示 | 命令最多 6 行；命令部分总字符数 ≤ 500（不计 `$ ` 前缀、缩进与省略行）；超出在末尾单独一行追加 `…（已省略 N 字符）`，该省略行不计入 6 行与 500 字符预算（即最多 6 行命令 + 1 行省略） |
 | `read_file` | `path={path}`；显式传入时追加 `offset={offset}` `limit={limit}` | 单行 ≤ 200 字符 |
 | `write_file` | `path={path}`；内容不展示全文，展示 `content={N} 行/{M} 字节`；`overwrite=true` 时追加 | 单行 ≤ 200 字符 |
 | `edit_file` | `path={path}`；`oldString` / `newString` 各取首个非空行并带引号；`replaceAll=true` 时追加。两个上限生效顺序：先各自截断至 80 码点，再组装整行并按 200 码点兜底截断 | 单行 ≤ 200 字符 |
@@ -145,7 +145,7 @@ AgentEvent 流
 - **`maskSensitiveText` 规则（best-effort）**：仅作用于参数与结果文本，按下列模式把值替换为 `***`，保留键名与分隔符；值匹配支持三种形态——双引号 `"[^"]*"`、单引号 `'[^']*'`、无空格 `\S+`（带引号的值含空格时整体掩码，如 `--password "my secret"` → `--password ***`）：
   - `Authorization: Bearer <value>` / `Bearer <value>` → `Bearer ***`
   - `(password|passwd|pwd|token|secret|api[_-]?key)\s*[=:]\s*<value>` → 值替换为 `***`
-  - `--?(password|token|secret|api-key)[=\s]+<value>` → 值替换为 `***`
+  - `--?(password|passwd|pwd|token|secret|api[_-]?key)[=\s]+<value>` → 值替换为 `***`（键名与上一条对齐）
   - 大小写不敏感；未加引号且值本身含空格（如 `--password my secret`）只能掩码首段，其他自定义密钥格式不保证识别。
 - 未知工具不猜测语义，统一走通用键值摘要。
 
@@ -159,19 +159,22 @@ AgentEvent 流
 |------|----------|------|
 | `run_shell` / `skill__run_script` | 输出文本 | 首个非空行，截断至 120 字符；无输出展示 `（无输出）` |
 | `read_file` / `skill__read_file` | 带行号文本（行格式 `${lineNo 右对齐 6 位}\t${content}`） | 见下方专门规则 |
-| `write_file` | JSON `{path, bytes, lines, created}` | `写入 N 行（M 字节）`；`created=true` 时前缀 `新建 ` |
+| `write_file` | JSON `{path, bytes, lines, created}` | `created=true` 时 `新建并写入 N 行（M 字节）`，否则 `写入 N 行（M 字节）` |
 | `edit_file` | JSON `{path, replacements, lines, diff}` | 见下方专门规则 |
 | `delete_file` | JSON `{path, deleted}` | `已删除 {path}` |
 | `skill__use` | SKILL.md 正文与元数据，首行固定为 `# Skill: {name}` | 取首个非空行原样展示（保留 `# ` 前缀），截断至 120 字符 |
 | `mcp__*` / 其他 | 任意文本 | 首个非空行，截断至 120 字符；空字符串展示 `（无输出）` |
 | JSON 解析失败时 | — | 回退为“首个非空行截断至 120 字符”，不得抛错 |
 
+成功摘要截断格式：表中「截断至 120 字符」等超长场景统一在末尾追加 `…（已省略 N 字符）`（N 为截断前清洗后文本被省略的码点数，与 5.3 一致），不使用裸 `…`；失败摘要同理。
+
 **`read_file` / `skill__read_file` 专门规则**：
 
 - `content === ''`（空文件）：展示 `空文件（0 行）`。
-- 否则匹配带行号前缀的行（`^\s*(\d+)\t`）：取首行行号 A 与末行行号 L（O(1)，无需全量扫描），展示 `第 A–L 行`（A === L 时展示 `第 L 行`）。
-- 若结果包含截断标记（任一行以 `[truncated:` 开头，对应 `finalizeReadOutput` 的三种标记）：末尾追加 `（已截断）`。
-- 若内容不符合行号格式（异常情况）：回退为“首个非空行截断至 120 字符”。
+- 截断标记恒为独立末行（`finalizeReadOutput` 以 `[truncated:` 开头追加）：判定截断只看末行是否以 `[truncated:` 开头（O(1)，无需全量扫描）。
+- 排除末尾截断标记行后，匹配带行号前缀的行（`^\s*(\d+)\t`）：取首个与最后一个带行号前缀的行行号 A、L，展示 `第 A–L 行`（A === L 时展示 `第 L 行`）；若末行为截断标记则追加 `（已截断）`。
+- 若存在截断标记但没有任何行号前缀行（如首行即超出预算、`output === ''` 仅有标记行）：展示 `无内容（已截断）`。
+- 若内容不符合行号格式且非上述情形（异常情况）：回退为“首个非空行截断至 120 字符”。
 
 **`edit_file` 专门规则**：
 
@@ -180,7 +183,7 @@ AgentEvent 流
 
 **失败（`isError === true`）**：
 
-- 统一展示 `result.content` 的前 3 个非空行，总字符数 ≤ 300（清洗后码点），超出追加 `…`。
+- 统一展示 `result.content` 的前 3 个非空行，总字符数 ≤ 300（清洗后码点），超出在末尾追加 `…（已省略 N 字符）`（N 定义同 5.3），不使用裸 `…`。
 - 首行前缀 `! `，后续行缩进 2 空格；每行依次 `maskSensitiveText` → `escapeControlChars` → 截断。
 - 不按工具定制失败摘要，不展示错误码；真实消息示例：`File or directory does not exist: skills/weread/SKILL.md`、`oldString matched 2 times in src/a.ts (lines 3, 7); provide more context to make it unique or set replaceAll: true`、`Shell command failed (exit code 7)`。
 
@@ -358,8 +361,8 @@ AgentEvent 流
 
 1. `run_shell` 成功：多行命令按实际换行展示、结果首行摘要、耗时格式正确。
 2. `run_shell` 失败：展示错误前 3 行与 `! ` 前缀；`Shell command failed (exit code 7)` 原样展示。
-3. `read_file`：`path` 与显式 `offset`/`limit` 展示；首末行号解析为 `第 A–L 行`；含 `[truncated:` 标记时追加 `（已截断）`；空文件展示 `空文件（0 行）`。
-4. `write_file` / `edit_file` / `delete_file`：JSON 结果摘要解析正确（含 `created`、`replacements`、去重 `lines`）；`replaceAll` 同行多次命中时展示 `替换 K 处（第 L 行）`；`lines.length > 3` 时展示省略形式。
+3. `read_file`：`path` 与显式 `offset`/`limit` 展示；首末行号解析为 `第 A–L 行`；末行为 `[truncated:` 标记时仍正确解析 L 并追加 `（已截断）`；仅有标记行无行号时展示 `无内容（已截断）`；空文件展示 `空文件（0 行）`。
+4. `write_file` / `edit_file` / `delete_file`：JSON 结果摘要解析正确（`created=true` 展示 `新建并写入 N 行（M 字节）`，否则 `写入 N 行（M 字节）`；`replacements`、去重 `lines`）；`replaceAll` 同行多次命中时展示 `替换 K 处（第 L 行）`；`lines.length > 3` 时展示省略形式。
 5. `skill__use` / `skill__read_file` / `skill__run_script`：参数与结果摘要正确；`skill__use` 首行展示 `# Skill: {name}`。
 6. MCP 工具（`mcp__server__tool`）与未知工具：通用键值摘要、200 字符截断、`（无参数）`。
 7. 空结果展示 `（无输出）`。
@@ -367,8 +370,9 @@ AgentEvent 流
 9. `run_end.reason === 'max_steps'` 时，块之后仍输出 `[agent] 已达到最大步数，提前停止`。
 10. 耗时边界：0ms → `0.00s`，999ms → `1.00s`，1000ms → `1.0s`，59950ms → `60.0s`，60000ms → `1m00s`，119999ms → `1m59s`（不产生 `1m60s`）；负值、`NaN`、`Infinity` → `0.00s`。
 11. 输出流约定：`text_delta` 仍只进 stdout；工具块只进 stderr；stdout 无 ANSI、无 `\r`；文本未换行时补一次 `\n`（`你好` → `你好\n`，不重复补）；文本已以 `\n` 结尾时不追加空行；空 `text_delta` 不改变 `pendingLineBreak`。
-12. 安全与转义：单行字段中的 `\n`、`\r`、`\x1b`、`\u007f`、`\t` 转义为 `\uXXXX`；多行命令按 `\r\n` / `\n` 切行、孤立 `\r` 转义；截断边界不切断 `\uXXXX` 序列；无法伪造 `[tool]` 行或注入终端序列。
-13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx` 以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；工具名不受影响；失败摘要同样掩码。
+12. 安全与转义：单行字段中的 `\n`、`\r`、`\x1b`、`\u007f`、`\t` 转义为 `\uXXXX`；多行命令按 `\r\n` / `\n` 切行、孤立 `\r` 转义；截断边界不切断 `\uXXXX` 序列；无法伪造调用头 `[i] ...` 行或 step 头 `── Step n ──`，无法注入终端序列。
+13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx`、`--pwd xxx`、`--passwd xxx`、`--api_key xxx`、`--apikey xxx` 以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；工具名不受影响；失败摘要同样掩码。
+14. 摘要截断标记统一：参数、成功摘要、失败摘要超长时均追加 `…（已省略 N 字符）`，不出现裸 `…`；命令块省略行不计入 6 行与 500 字符预算；多行入参续行缩进 6 空格。
 
 ### 9.2 TTY（动态状态行，注入假写入器、假时钟与假环境）
 
@@ -415,7 +419,7 @@ AgentEvent 流
 ### 11.1 注意事项
 
 - **先切行再清洗，先清洗再截断**：`escapeControlChars` 会把控制字符展开为多字符 `\uXXXX`；单行字段先转义再按输出码点截断，多行字段先按 `\r\n`/`\n` 切行再逐行处理，否则真实换行会被转义；截断边界不得切断 `\uXXXX` 序列（回退到序列起点前）。`edit_file` 先对 `oldString` / `newString` 各截断至 80 码点，再组装整行按 200 码点兜底截断。
-- **长度预算独立于 `sanitizeLogField`**：单行 ≤ 200、命令块 ≤ 6 行且 ≤ 500、失败摘要 ≤ 3 行且 ≤ 300，均按清洗后输出码点计数；省略计数 N 为截断前（清洗后）被省略的码点数。
+- **长度预算独立于 `sanitizeLogField`**：单行 ≤ 200、命令块 ≤ 6 行且 ≤ 500（省略行不计入 6 行与 500 字符预算）、失败摘要 ≤ 3 行且 ≤ 300，均按清洗后输出码点计数；省略计数 N 为截断前（清洗后）被省略的码点数；参数、成功摘要、失败摘要的截断标记统一为 `…（已省略 N 字符）`，不使用裸 `…`。
 - **代理对与组合字符**：所有按码点或显示宽度的截断都要避免把高位代理与低位代理拆开；宽度函数只覆盖第 6.2 节限定范围，不对 emoji / ZWJ / 变体选择符做承诺。
 - **耗时档位**：先按未取整毫秒判定档位再在档位内取整；`< 60s` 四舍五入允许 `999ms → 1.00s`、`59.95s → 60.0s` 跨档展示，`≥ 60s` 按整秒向下取整避免 `1m60s`（`119999ms → 1m59s`）；负值 / `NaN` / `Infinity` 统一展示 `0.00s`。
 - **不暂停 readline**：`rl.pause()` 会让 raw 模式下的 Ctrl+C 失效，默认不调用；接受用户输入回显与动态行的短暂混排，由 200ms 整行重绘自愈。
@@ -445,7 +449,7 @@ AgentEvent 流
 - [ ] 非 TTY 输出格式确定，不含 ANSI 与 `\r`（耗时在注入时钟的测试中固定）。
 - [ ] TTY 下工具结束后无动态行残留、光标可见；`process.on('exit')` 兜底生效，光标隐藏标记跨 `streamTurn` 共享且 `dispose()` 后清除。
 - [ ] `tool_end` 顺序严格为：停定时器 → 清行 → 恢复光标 → 输出调用块。
-- [ ] 所有模型/工具可控字段经 `maskSensitiveText` → `escapeControlChars` → 显式截断；单行字段 ≤ 200 字符，命令块 ≤ 6 行且 ≤ 500 字符，失败摘要 ≤ 3 行且 ≤ 300 字符；多行字段按 `\r\n`/`\n` 切行后逐行处理；截断不切断 `\uXXXX` 序列；`edit_file` 先 80 码点再整行 200 码点兜底。
+- [ ] 所有模型/工具可控字段经 `maskSensitiveText` → `escapeControlChars` → 显式截断；单行字段 ≤ 200 字符，命令块 ≤ 6 行且 ≤ 500 字符（省略行不计入），失败摘要 ≤ 3 行且 ≤ 300 字符；成功/失败/参数摘要截断统一追加 `…（已省略 N 字符）`；多行字段按 `\r\n`/`\n` 切行后逐行处理、续行缩进 6 空格；截断不切断 `\uXXXX` 序列；`edit_file` 先 80 码点再整行 200 码点兜底。
 - [ ] 耗时口径：`< 60s` 档位内四舍五入，`≥ 60s` 按整秒向下取整（`119999ms → 1m59s`），负值 / `NaN` / `Infinity` → `0.00s`。
 - [ ] 纯文本 step 不输出 step 头；每 step 调用序号从 1 开始；空行按「本轮是否已输出过调用块」判定；缺失 `step_start` / `step_end` / 配对 `tool_end` 时按 5.1 容错（未配对 `tool_end` 仍展示参数与结果摘要）。
 - [ ] 输出 step 头、状态行或调用块前若 stdout 有未换行文本，先补 `\n` 且不重复补换行；空 `text_delta` 不改变 `pendingLineBreak`。
