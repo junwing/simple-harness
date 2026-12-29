@@ -11,7 +11,7 @@ import {
 } from '../tools/builtin/process.ts';
 import { decodeUtf8Prefix, normalizeReadPositiveInteger, readTextFileLines } from '../tools/builtin/text-read.ts';
 import { MAX_READ_LIMIT } from '../tools/builtin/types.ts';
-import { resolveWorkspacePath } from '../tools/builtin/workspace.ts';
+import { isPathInside, resolveWorkspacePath } from '../tools/builtin/workspace.ts';
 import type { ResolvedWorkspacePath, WorkspaceContext } from '../tools/builtin/workspace.ts';
 import type { JsonSchema, ToolDefinition } from '../types.ts';
 import { listSkillResources } from './resources.ts';
@@ -175,7 +175,7 @@ function createSkillRunScriptTool(
       }
       const scriptsDir = path.join(contextRoot.root, 'scripts');
       const realScriptsDir = await resolveScriptsDirectory(scriptsDir, contextRoot.root);
-      if (!isInsideDirectory(realScriptsDir, resolved.absolute)) {
+      if (!isPathInside(realScriptsDir, resolved.absolute)) {
         throw new HarnessError(`Script escapes the skill scripts/ directory: ${input.script}`, {
           code: 'SKILL_PATH_ESCAPE',
         });
@@ -357,7 +357,7 @@ async function resolveScriptsDirectory(scriptsDir: string, skillRoot: string): P
       code: 'SKILL_SCRIPT_NOT_FOUND',
     });
   }
-  if (!isInsideDirectory(skillRoot, real)) {
+  if (!isPathInside(skillRoot, real)) {
     throw new HarnessError('Skill scripts/ directory escapes the skill root', {
       code: 'SKILL_PATH_ESCAPE',
     });
@@ -445,12 +445,4 @@ function formatSkillUse(
     );
   }
   return lines.join('\n');
-}
-
-function isInsideDirectory(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }

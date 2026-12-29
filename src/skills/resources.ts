@@ -2,6 +2,7 @@ import type { Dirent } from 'node:fs';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
+import { isPathInside } from '../tools/builtin/workspace.ts';
 
 /** 官方约定的资源目录；根目录下的直接子项会单独列出。 */
 const CONVENTION_DIRS = ['scripts', 'references', 'assets'] as const;
@@ -92,7 +93,7 @@ async function safeStatInside(
     // 不存在、坏链接或无法解析的真实路径都按不存在处理。
     return undefined;
   }
-  if (!isInside(skillDir, real)) {
+  if (!isPathInside(skillDir, real)) {
     return undefined;
   }
   try {
@@ -137,12 +138,4 @@ export async function containsNulBytes(absolute: string): Promise<boolean> {
   } finally {
     await handle?.close().catch(() => {});
   }
-}
-
-function isInside(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }

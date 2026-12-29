@@ -13,7 +13,7 @@ import path from 'node:path';
 import type { ResolvedSkillsConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
 import { decodeUtf8Prefix } from '../tools/builtin/text-read.ts';
-import { createWorkspaceContext } from '../tools/builtin/workspace.ts';
+import { createWorkspaceContext, isPathInside } from '../tools/builtin/workspace.ts';
 import type { WorkspaceContext } from '../tools/builtin/workspace.ts';
 import type { ToolDefinition } from '../types.ts';
 import { parseSkillMarkdown } from './parse.ts';
@@ -89,7 +89,7 @@ export class SkillRegistry {
           // 与 skill__read_file 口径一致：SKILL.md 经符号链接逃逸出 Skill 目录时不读取。
           const realSkillDir = realpathSync(skillDir);
           const realSkillFile = realpathSync(skillFile);
-          if (!isInsideDirectory(realSkillDir, realSkillFile)) {
+          if (!isPathInside(realSkillDir, realSkillFile)) {
             warn(`[SKILL_PATH_ESCAPE] SKILL.md 指向 Skill 目录之外，已跳过：${skillFile}`);
             continue;
           }
@@ -236,14 +236,6 @@ function pointsToDirectory(absolute: string): boolean {
     // 坏链接或目标不可访问时按普通文件忽略，不额外告警。
     return false;
   }
-}
-
-function isInsideDirectory(root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return (
-    relative === '' ||
-    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
-  );
 }
 
 /** 只输出按名称排序的索引卡（name + description），正文通过 skill__use 按需获取。 */

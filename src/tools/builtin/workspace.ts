@@ -224,14 +224,17 @@ export function isErrno(error: unknown, code: string): boolean {
   );
 }
 
-function assertPathInside(root: string, candidate: string, inputPath: string): void {
+/** 判断 candidate 是否位于 root 内（含 root 自身）；路径围栏判定统一引用这一份实现。 */
+export function isPathInside(root: string, candidate: string): boolean {
   const relative = path.relative(root, candidate);
-  const inside =
+  return (
     relative === '' ||
-    (relative !== '..' &&
-      !relative.startsWith(`..${path.sep}`) &&
-      !path.isAbsolute(relative));
-  if (!inside) {
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+}
+
+function assertPathInside(root: string, candidate: string, inputPath: string): void {
+  if (!isPathInside(root, candidate)) {
     throw new HarnessError(`Path is outside the workspace root: ${inputPath}`, {
       code: 'TOOL_PATH_OUTSIDE_WORKSPACE',
     });
