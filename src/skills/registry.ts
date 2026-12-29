@@ -20,6 +20,8 @@ const INDEX_FOOTER =
   'Call `skill__use` with a skill name to load its full instructions before using it.';
 const INDEX_TRUNCATION_NOTE =
   '[skill index truncated: additional skills omitted due to skills.indexMaxBytes]';
+/** 与 parseYamlConfig 的 1 MB 保护保持一致，避免异常大的 SKILL.md 占满内存。 */
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 
 /**
  * 扫描 `skills.dirs` 下的 `<skill>/SKILL.md`，按官方规范严格解析与过滤，
@@ -50,6 +52,12 @@ export class SkillRegistry {
     const contexts = new Map<string, WorkspaceContext>();
     const seenNames = new Map<string, string>();
     const untrustedDirs = new Set(config.untrustedDirs ?? []);
+    const pending: Array<{
+      name: string;
+      metadata: SkillDefinition['metadata'];
+      body: string;
+      skillDir: string;
+    }> = [];
 
     for (const rootDir of config.dirs ?? []) {
       if (untrustedDirs.has(rootDir)) {
@@ -69,6 +77,13 @@ export class SkillRegistry {
         }
         let text: string;
         try {
+          // SKILL.md 需要完整读入以保留正文给 skill__use，因此先做大小上限保护再读。
+          if (statSync(skillFile).size > MAX_SKILL_FILE_BYTES) {
+            warn(
+              `[SKILL_FRONTMATTER_INVALID] ${skillFile} 超过 ${MAX_SKILL_FILE_BYTES} 字节上限，已跳过`,
+            );
+            continue;
+          }
           text = readFileSync(skillFile, 'utf8');
         } catch (cause) {
           warn(
@@ -101,15 +116,30 @@ export class SkillRegistry {
           );
         }
         seenNames.set(name, skillFile);
-        const workspace = await createWorkspaceContext(skillDir);
-        contexts.set(name, workspace);
-        skills.push({
+        pending.push({
           name,
           metadata: parsed.skill.metadata,
           body: parsed.skill.body,
-          dir: workspace.root,
+          skillDir,
         });
       }
+    }
+
+    // 各 Skill 的工作区上下文互相独立，并发解析后再按原顺序写入结果。
+    const resolved = await Promise.all(
+      pending.map(async (item) => ({
+        item,
+        workspace: await createWorkspaceContext(item.skillDir),
+      })),
+    );
+    for (const { item, workspace } of resolved) {
+      contexts.set(item.name, workspace);
+      skills.push({
+        name: item.name,
+        metadata: item.metadata,
+        body: item.body,
+        dir: workspace.root,
+      });
     }
 
     const tools: ToolDefinition[] =
@@ -147,10 +177,30 @@ function listSkillDirectories(rootDir: string, warn: (message: string) => void):
     warn(`读取 Skills 目录失败，已跳过：${rootDir}（${errorMessage(cause)}）`);
     return [];
   }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
+  const directories: string[] = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      directories.push(entry.name);
+      continue;
+    }
+    // 只接受真实目录；指向目录的符号链接明确告警，避免「Skill 没加载」无从排查。
+    if (entry.isSymbolicLink()) {
+      const absolute = path.join(rootDir, entry.name);
+      if (pointsToDirectory(absolute)) {
+        warn(`[SKILL_SYMLINK_SKIPPED] 符号链接 Skill 目录不受支持，已跳过：${absolute}`);
+      }
+    }
+  }
+  return directories.sort();
+}
+
+function pointsToDirectory(absolute: string): boolean {
+  try {
+    return statSync(absolute).isDirectory();
+  } catch {
+    // 坏链接或目标不可访问时按普通文件忽略，不额外告警。
+    return false;
+  }
 }
 
 /** 只输出按名称排序的索引卡（name + description），正文通过 skill__use 按需获取。 */

@@ -1,7 +1,7 @@
 # 原生支持官方 Agent Skills：轻量核心实现 + 独立外挂演进（v3）
 
-> 状态：方案设计，暂未修改任何代码。
-> 本文合并了 `agent-skills-native-design-v2.md` 的工程决策与 `agent-skills-native-design.md` 的大白话表达；原文档保留作为决策记录。
+> 状态：方案设计，已按本文在 `feature/native-agent-skills` 分支完成第一段实现。
+> 本文合并了 `docs/decisions/agent-skills-native-design-v2.md` 的工程决策与 `docs/decisions/agent-skills-native-design.md` 的大白话表达；原文档已归档到 `docs/decisions/` 作为决策记录。
 > 与 v2 的关键差异：**彻底不加载 `tools.mjs` 或任何 Skill 侧模块**（检测到只告警并给出通用迁移方向），不设 `skills.code.enabled`；同时补齐费曼式讲解、实现级配置、错误码、破坏性变更、测试与实施步骤。
 > 参考规范：[Agent Skills Specification](https://agentskills.io/specification)。
 > 硬约束（沿用 `AGENT.md`）：不引入 Agent / Harness 框架；核心库运行时只依赖 `yaml`；纯 ESM + 原生 TS（仅可擦除语法）；公共 API 从 `src/index.ts` 导出；测试不访问真实网络与真实模型；工具失败转成 `isError` 结果交还模型，不中断对话；项目 / 本地层的 Skill 目录与安全配置默认不被信任，需显式授权。
@@ -150,7 +150,7 @@ skill-name/
 
 **位置**：新增 `src/skills/parse.ts`，导出纯函数（输入 `SKILL.md` 内容与目录名，不直接做 IO，便于离线单测），由 `src/skills/registry.ts` 负责读文件后调用。**解析层需从 `src/index.ts` 导出**，供第二段独立包复用（见 4.4）。
 
-**读取策略**：索引阶段只需要 frontmatter；实现上读取到闭合分隔符 `---` 即停止解析 frontmatter，避免为大量 Skill 一次性读入全部正文。
+**读取策略**：`SKILL.md` 整份读入内存（正文要保留给 `skill__use`），但解析时只处理开头的 frontmatter 到闭合 `---` 即停止，正文原样放入 `body` 不参与 YAML 解析；读取前先做 1 MB 大小上限保护（与 `parseYamlConfig` 一致），超限告警并跳过该 Skill。
 
 **校验流程**（每个 Skill 独立，失败只跳过自身，不影响其他 Skill、不阻断启动）：
 
@@ -208,7 +208,7 @@ Call `skill__use` with a skill name to load its full instructions before using i
 | --- | --- |
 | 入参 | `{ name: string }`（必填） |
 | 返回 | `SKILL.md` 正文 + 元数据（`description` / `license` / `compatibility` / `metadata`）+ 资源清单 + `allowed-tools` 声明（如有） |
-| 资源清单 | 列出 Skill 根目录直接子项（`SKILL.md` 自身除外）以及 `scripts/` `references/` `assets/` 下的直接文件：相对路径、类型（文件 / 目录）、字节数；二进制文件标注 `binary` |
+| 资源清单 | 列出 Skill 根目录直接子项（`SKILL.md` 自身除外）以及 `scripts/` `references/` `assets/` 下的直接文件：相对路径、类型（文件 / 目录）、字节数；二进制文件标注 `binary`（超过 8 MB 的文件跳过 NUL 扫描直接标注，避免清单扫描开销随资源总大小线性增长） |
 | 正文超长 | 超过 `skills.files.maxReadBytes` 时截断并提示「正文过长，请用 `skill__read_file` 分段读取」 |
 | 错误 | 未知 Skill → `SKILL_NOT_FOUND`；未启用脚本时**仍可正常调用**（纯知识型 Skill 不受脚本开关影响） |
 
@@ -218,7 +218,7 @@ Call `skill__use` with a skill name to load its full instructions before using i
 | --- | --- |
 | 入参 | `{ name: string, path: string, offset?: integer, limit?: integer }` |
 | 路径解析 | 相对 Skill 根目录；拒绝绝对路径、`..` 段、越出 Skill 目录的符号链接、兄弟前缀目录（按 realpath 比较）；允许读取 `SKILL.md` 自身以支持分段阅读 |
-| 拒绝项 | 目录 → 错误；二进制 → 只给提示不塞内容；超 `skills.files.maxReadBytes` → 只给提示 |
+| 拒绝项 | 目录 → 错误；二进制 → 只给提示不塞内容；超 `skills.files.maxReadBytes` → 只给提示（`SKILL.md` 除外：豁免大小校验，保证 `skill__use` 截断后按 `offset` / `limit` 回读不会撞 `SKILL_FILE_TOO_LARGE`） |
 | 二进制判定 | 沿用项目统一规则：**流式全量 NUL 字节检查**（与 `read_file` / `edit_file` 对齐）；不只凭扩展名判定 |
 | 行区间 | 未传 `limit` 时用 `skills.files.defaultLimit`（默认 1000，上限 2000），与 `read_file` 一致；行号与输出格式与 `read_file` 对齐，必要时抽取共享工具函数，禁止复制两份格式规则 |
 | 错误 | `SKILL_FILE_NOT_FOUND` / `SKILL_PATH_ESCAPE` / `SKILL_FILE_BINARY` / `SKILL_FILE_TOO_LARGE` |
@@ -322,6 +322,7 @@ skills:
 | `SKILL_FIELD_INVALID` | `description` / `license` / `compatibility` / `metadata` / `allowed-tools` 不合规 | 告警 + 跳过 |
 | `SKILL_INDEX_TRUNCATED` | 索引卡超总量上限被截断 | 告警 + 保留截断说明 |
 | `SKILL_LEGACY_MODULE_IGNORED` | 检测到 `tools.mjs` 等旧模块文件，已忽略 | 告警，不阻断 |
+| `SKILL_SYMLINK_SKIPPED` | Skills 目录下指向目录的符号链接条目 | 告警并跳过（只接受真实目录） |
 
 **运行期错误**（统一 `HarnessError` 稳定错误码，失败回填 `isError`）：
 
@@ -507,4 +508,4 @@ mcp:
 | 启动出现 `SKILL_LEGACY_MODULE_IGNORED` | Skill 目录里有旧式模块文件 | 按通用迁移方向改为官方 `scripts/`（配合脚本开关）或做成 MCP 服务 |
 | 索引卡被截断 | 启用 Skill 太多或 `description` 过长 | 精简描述、禁用不用的 Skill，或在可信层调高 `skills.indexMaxBytes`（不超过上限） |
 | 脚本输出被截断 / 超时 | 输出超过 `skills.scripts.maxOutputBytes` 或超过 `timeoutMs` | 让脚本减少输出或拆分执行；必要时在可信层调整上限，注意上下文预算 |
-| `SKILL_PATH_ESCAPE` / `SKILL_FILE_TOO_LARGE` | 路径试图越出 Skill 目录，或文件超过读取上限 | 使用 Skill 根目录相对路径；用 `offset` / `limit` 分段读取或调整可信配置上限 |
+| `SKILL_PATH_ESCAPE` / `SKILL_FILE_TOO_LARGE` | 路径试图越出 Skill 目录，或非 `SKILL.md` 资源文件超过 `skills.files.maxReadBytes` | 使用 Skill 根目录相对路径；在可信配置调高 `skills.files.maxReadBytes` 上限；`SKILL.md` 豁免该上限，可始终用 `offset` / `limit` 分段读取 |

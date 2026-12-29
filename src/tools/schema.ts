@@ -6,7 +6,7 @@ export interface ValidationResult {
 }
 
 /**
- * 按 JSON Schema 子集校验值：type、properties、required、items、enum、anyOf、oneOf、allOf、not、const、
+ * 按 JSON Schema 子集校验值：type、properties、required、items、maxItems、enum、anyOf、oneOf、allOf、not、const、
  * $ref（本地 $defs / definitions 指针）、additionalProperties，以及常用数值 / 字符串约束。
  * 错误路径以 `$` 表示根值；未列出的关键字（如 format）按规范作为注解忽略。
  * 无法解析 / 成环的 `$ref`、元组 `items` 与非法 `pattern` 按校验失败处理，不静默放行。
@@ -89,6 +89,13 @@ function checkSchemaNode(
 
   if (schema.enum !== undefined && !Array.isArray(schema.enum)) {
     errors.push(`${path}.enum: must be an array`);
+  }
+
+  if (schema.maxItems !== undefined) {
+    const maxItems: unknown = schema.maxItems;
+    if (typeof maxItems !== 'number' || !Number.isInteger(maxItems) || maxItems < 0) {
+      errors.push(`${path}.maxItems: must be a non-negative integer`);
+    }
   }
 
   if (schema.properties !== undefined) {
@@ -345,6 +352,10 @@ function validateNode(
     }
   }
 
+  if (Array.isArray(value) && schema.maxItems !== undefined && value.length > schema.maxItems) {
+    errors.push(`${path}: array has more than maxItems ${schema.maxItems} items`);
+  }
+
   if (typeof value === 'number') {
     if (schema.minimum !== undefined && value < schema.minimum) {
       errors.push(`${path}: number is less than minimum ${schema.minimum}`);
@@ -449,6 +460,7 @@ const SCHEMA_KEYWORDS = new Set<string>([
   'properties',
   'required',
   'items',
+  'maxItems',
   'enum',
   'anyOf',
   'oneOf',

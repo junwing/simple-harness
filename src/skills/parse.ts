@@ -113,6 +113,8 @@ export function parseSkillMarkdown(content: string, directoryName: string): Pars
     });
   }
 
+  // name / description 为 undefined 时 validateName / validateDescription 必然已记录 error；
+  // 显式判断用于让 TypeScript 收窄为 string。
   if (errors.length > 0 || name === undefined || description === undefined) {
     return { ok: false, errors, warnings };
   }

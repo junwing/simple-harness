@@ -427,6 +427,26 @@ test('validateSchema 检查 required / enum / properties / additionalProperties 
   );
 });
 
+test('maxItems 参与数组长度校验与注册期形态检查', () => {
+  const schema: JsonSchema = {
+    type: 'array',
+    items: { type: 'string', maxLength: 3 },
+    maxItems: 2,
+  };
+  assert.equal(validateValue(schema, ['a', 'ab']).valid, true);
+  assert.deepEqual(validateValue(schema, ['a', 'b', 'c']).errors, [
+    '$: array has more than maxItems 2 items',
+  ]);
+  assert.deepEqual(validateValue(schema, ['abcd']).errors, [
+    '$[0]: string is longer than maxLength 3',
+  ]);
+  assert.deepEqual(validateSchema(schema), []);
+  assert.equal(
+    validateSchema({ type: 'array', maxItems: -1 }).some((error) => error.includes('maxItems')),
+    true,
+  );
+});
+
 test('additionalProperties、oneOf、not 与字符串约束参与校验', () => {
   const schema: JsonSchema = {
     type: 'object',

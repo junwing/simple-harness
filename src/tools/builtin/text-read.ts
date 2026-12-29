@@ -53,6 +53,10 @@ export async function readTextFileLines(options: ReadTextFileOptions): Promise<s
   }
 }
 
+/**
+ * 行式读取 offset / limit 归一化：仅接受正整数，undefined、小数等一律回退 fallback。
+ * 与 process.ts 的 normalizePositiveInteger（会对任意有限正数 floor）语义不同。
+ */
 export function normalizeReadPositiveInteger(
   value: number | undefined,
   fallback: number,

@@ -404,6 +404,10 @@ export function resolveProcessTimeout(
   return Math.min(Math.max(1, Math.floor(requestedMs)), limit);
 }
 
+/**
+ * 进程超时 / 输出预算归一化：接受任意有限正数并向下取整，非有限值或 < 1 回退 fallback。
+ * 与 text-read.ts 的 normalizeReadPositiveInteger（仅接受整数）语义不同，勿混用。
+ */
 export function normalizePositiveInteger(value: number, fallback: number): number {
   if (!Number.isFinite(value) || value < 1) {
     return fallback;

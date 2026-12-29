@@ -24,6 +24,8 @@ export type JsonSchema = {
   properties?: Record<string, JsonSchema | boolean>;
   required?: string[];
   items?: JsonSchema | boolean;
+  /** 数组元素个数上限。 */
+  maxItems?: number;
   enum?: unknown[];
   /** 值匹配任一子 schema 即可。 */
   anyOf?: (JsonSchema | boolean)[];

@@ -1,5 +1,5 @@
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -229,6 +229,40 @@ test('SkillRegistry 索引卡超过 indexMaxBytes 时按名称顺序截断并告
   assert.equal(contributions.systemPrompt.includes('skill index truncated'), true);
   assert.equal(
     warnings.some((message) => message.includes('SKILL_INDEX_TRUNCATED')),
+    true,
+  );
+});
+
+test('SkillRegistry 对符号链接 Skill 目录与超大 SKILL.md 告警并跳过', async (t) => {
+  const root = createTempDir(t);
+  const skillsDir = path.join(root, 'skills');
+  mkdirSync(skillsDir, { recursive: true });
+  const outsideSkills = path.join(root, 'outside');
+  writeSkill(outsideSkills, 'linked', '---\nname: linked\ndescription: 链接技能\n---\n正文');
+  symlinkSync(path.join(outsideSkills, 'linked'), path.join(skillsDir, 'linked'));
+  writeSkill(
+    skillsDir,
+    'huge',
+    `---\nname: huge\ndescription: 超大技能\n---\n${'a'.repeat(1024 * 1024)}`,
+  );
+
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([skillsDir]));
+
+  assert.deepEqual(contributions.skills, []);
+  assert.equal(
+    warnings.some(
+      (message) =>
+        message.includes('SKILL_SYMLINK_SKIPPED') && message.includes(path.join(skillsDir, 'linked')),
+    ),
+    true,
+  );
+  assert.equal(
+    warnings.some(
+      (message) => message.includes('SKILL_FRONTMATTER_INVALID') && message.includes('上限'),
+    ),
     true,
   );
 });

@@ -137,15 +137,25 @@ description: 演示技能，说明做什么与何时使用
 
   | 工具 | 说明 |
   | --- | --- |
-  | `skill__use` | 返回 `SKILL.md` 正文、元数据、`allowed-tools` 与资源清单（根目录直接子项 + `scripts/` `references/` `assets/` 直接文件，二进制标注）；正文过长截断并提示分段读取 |
-  | `skill__read_file` | 按 Skill 根目录相对路径读取文本文件（支持 `offset` / `limit`，未传 limit 用 `skills.files.defaultLimit`）；拒绝 `..`、绝对路径、符号链接逃逸、兄弟前缀目录、目录、二进制与超限文件 |
+  | `skill__use` | 返回 `SKILL.md` 正文、元数据、`allowed-tools` 与资源清单（根目录直接子项 + `scripts/` `references/` `assets/` 直接文件，二进制标注，超过 8 MB 的文件跳过扫描直接标注）；正文过长截断并提示分段读取 |
+  | `skill__read_file` | 按 Skill 根目录相对路径读取文本文件（支持 `offset` / `limit`，未传 limit 用 `skills.files.defaultLimit`）；拒绝 `..`、绝对路径、符号链接逃逸、兄弟前缀目录、目录、二进制与超限文件；`SKILL.md` 豁免大小上限，保证 `skill__use` 截断后的分段回读可用 |
   | `skill__run_script` | 执行 `scripts/` 下的相对脚本；默认关闭，需在可信配置启用 `skills.scripts.enabled: true`；argv 直传不经 Shell，cwd 为 Skill 根目录，stdin 关闭，环境变量基础白名单 + `envPassthrough` 变量名，超时与取消终止整个进程组 |
 
 - **脚本解释器**：`.js` / `.mjs` 使用当前 Node，`.sh` 使用 POSIX shell（与 `run_shell` 相同规则）；其他扩展名必须在可信配置 `skills.scripts.interpreters` 登记（如 `.py: python3`），未登记报 `SKILL_INTERPRETER_NOT_REGISTERED`；内置扩展名不可覆盖。
 - **不再加载任何 Skill 侧模块**：`tools.mjs` 已彻底移除，检测到只输出 `SKILL_LEGACY_MODULE_IGNORED` 告警并忽略；需要执行能力请迁到 `scripts/`（配合脚本开关），需要强类型工具或远程能力请做成 MCP 服务通过 `mcp.servers` 接入。
 - `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 在装配阶段报 `SKILL_NAME_CONFLICT`。
 - 仓库内 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目 / 本地层配置的 `skills.dirs`）未显式信任时整体跳过加载；`skills.indexMaxBytes` / `skills.scripts` / `skills.files` 同样只在可信层生效，未信任层忽略并告警，但 `enabled` / `disabled` 过滤仍生效。用户目录、显式 `--config` 与信任后的项目层不受限制。
-- 目录不存在会静默跳过；`SKILL.md` 缺失或解析失败以告警方式跳过该项。脚本不是安全沙箱，权限等同当前用户，请只在明确信任的 Skill 中开启脚本执行。
+- 目录不存在会静默跳过；`SKILL.md` 缺失或解析失败以告警方式跳过该项；根目录下指向目录的符号链接跳过并告警 `SKILL_SYMLINK_SKIPPED`。脚本不是安全沙箱，权限等同当前用户，请只在明确信任的 Skill 中开启脚本执行。
+
+### 从 0.4 升级到 0.5
+
+0.5.0 将 Skills 切换为官方 Agent Skills 规范实现，包含以下破坏性变更：
+
+- **`skill__<name>__<tool>` 命名空间工具移除**：不再加载 Skill 目录下的 `tools.mjs`（检测到只输出 `SKILL_LEGACY_MODULE_IGNORED` 告警并忽略）。需要执行能力的 Skill 请迁到官方 `scripts/` 目录，通过 `skill__run_script` 调用（在可信配置开启 `skills.scripts.enabled: true` 并按需登记解释器）；需要强类型工具或远程能力请改为 MCP 服务，通过 `mcp.servers` 接入。
+- **`SkillDefinition` 结构变更**：由 `{ name, description?, prompt, dir }` 改为 `{ name, metadata, body, dir }`；system prompt 不再注入 `SKILL.md` 正文，改为索引卡 + `skill__use` 渐进披露。
+- **解析规则收紧**：frontmatter 必填 `name`（须等于父目录名，仅小写字母 / 数字 / 单连字符）与 `description`；原先可加载的无 frontmatter、大写 / 下划线名称、名称与目录不符的 Skill 现在会被告警并跳过，请按官方规范修正。
+- **新增保留工具名**：`skill__use` / `skill__read_file` / `skill__run_script`，自定义工具与之重名会在启动时报 `TOOL_ALREADY_REGISTERED`。
+- **新增 `skills.*` 可选配置**：旧配置无需修改即可加载；`skills.indexMaxBytes` / `skills.scripts` / `skills.files` 仅在可信配置层（用户级、显式 `--config`、`--trust-project` 后的项目层）生效。
 
 ### MCP
 

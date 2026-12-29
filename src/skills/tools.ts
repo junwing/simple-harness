@@ -52,7 +52,7 @@ const RUN_SCRIPT_SCHEMA: JsonSchema = {
   properties: {
     name: { type: 'string', minLength: 1 },
     script: { type: 'string', minLength: 1 },
-    args: { type: 'array', items: { type: 'string' } },
+    args: { type: 'array', items: { type: 'string', maxLength: 4096 }, maxItems: 64 },
     timeoutMs: { type: 'integer', minimum: 1 },
   },
   required: ['name', 'script'],
@@ -109,7 +109,7 @@ function createSkillReadFileTool(options: SkillToolsOptions): ToolDefinition<Rea
   return {
     name: 'skill__read_file',
     description:
-      `Read a UTF-8 text file from a skill directory by a path relative to its root, with 1-based line numbers (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}). Rejects absolute paths, ".." segments, symlink escapes, directories, binary files, and files larger than the configured limit. Long output is truncated with a next-offset hint.`,
+      `Read a UTF-8 text file from a skill directory by a path relative to its root, with 1-based line numbers (default ${defaultLimit} lines, max ${MAX_READ_LIMIT}). Rejects absolute paths, ".." segments, symlink escapes, directories, binary files, and files larger than the configured limit (SKILL.md is exempt so offset/limit paging always works). Long output is truncated with a next-offset hint.`,
     inputSchema: READ_FILE_SCHEMA,
     async execute(input, context) {
       context.signal?.throwIfAborted();
@@ -118,7 +118,10 @@ function createSkillReadFileTool(options: SkillToolsOptions): ToolDefinition<Rea
       validateRelativeInputPath(input.path);
       const resolved = await resolveSkillFile(contextRoot, input.path, 'SKILL_FILE_NOT_FOUND');
       const size = await requireRegularSkillFile(resolved, input.path, 'SKILL_FILE_NOT_FOUND');
-      if (size > options.files.maxReadBytes) {
+      // SKILL.md 允许按 offset/limit 分段读取：skill__use 正文截断后会引导模型回读它，
+      // 若同样被 maxReadBytes 拒绝会形成死循环。
+      const isSkillMarkdown = resolved.relative === 'SKILL.md';
+      if (!isSkillMarkdown && size > options.files.maxReadBytes) {
         throw new HarnessError(
           `Skill file is too large (${size} bytes exceeds ${options.files.maxReadBytes} bytes): ${resolved.relative}`,
           { code: 'SKILL_FILE_TOO_LARGE' },

@@ -1,7 +1,7 @@
 # 原生支持官方 Agent Skills 的实施方案（v2）
 
 > 状态：方案设计，暂未修改任何代码。
-> 本文替代 `docs/agent-skills-native-design.md` 的「三方案并列」结构；原文保留作为决策过程记录。
+> 本文替代 `docs/decisions/agent-skills-native-design.md` 的「三方案并列」结构；原文保留作为决策过程记录。
 > 参考规范：[Agent Skills Specification](https://agentskills.io/specification)。
 > 硬约束（沿用 `AGENT.md` 第 2 节）：不引入 Agent / Harness 框架；核心库运行时只依赖 `yaml`；纯 ESM + 原生 TS（仅可擦除语法）；公共 API 从 `src/index.ts` 导出；测试不访问真实网络与真实模型；工具失败转成 `isError` 结果交还模型，不中断对话；项目 / 本地层的 Skill 目录默认不被信任，需显式授权。
 

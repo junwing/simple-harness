@@ -15,6 +15,7 @@ import type { TestContext } from 'node:test';
 import type { ResolvedSkillsConfig } from '../../src/config/types.ts';
 import { HarnessError } from '../../src/errors.ts';
 import { SkillRegistry } from '../../src/skills/index.ts';
+import { validateValue } from '../../src/tools/schema.ts';
 import { isErrno } from '../../src/tools/builtin/workspace.ts';
 import type { ToolDefinition } from '../../src/types.ts';
 
@@ -215,15 +216,25 @@ test('skill__use 返回元数据、allowed-tools、资源清单与正文', async
   await rejectCode(invoke(tools, 'skill__use', { name: 'missing' }), 'SKILL_NOT_FOUND');
 });
 
-test('skill__use 正文超过 files.maxReadBytes 时截断并提示分段读取', async (t) => {
+test('skill__use 正文超过 files.maxReadBytes 时截断，提示的回读路径可用', async (t) => {
   const fixture = createFixture(t);
   const tools = await loadTools(fixture, {
-    files: { maxReadBytes: 30, defaultLimit: 1000 },
+    files: { maxReadBytes: 40, defaultLimit: 1000 },
   });
   const output = (await invoke(tools, 'skill__use', { name: 'demo' })) as string;
-  assert.equal(output.includes('truncated at 30 bytes'), true);
+  assert.equal(output.includes('truncated at 40 bytes'), true);
   assert.equal(output.includes('skill__read_file'), true);
   assert.equal(output.includes('这是正文第二行。'), false);
+
+  // SKILL.md 豁免单项大小上限：按提示用 offset/limit 回读必须成功而不是 SKILL_FILE_TOO_LARGE。
+  const rest = (await invoke(tools, 'skill__read_file', {
+    name: 'demo',
+    path: 'SKILL.md',
+    offset: 10,
+    limit: 1,
+  })) as string;
+  assert.equal(rest.includes('    10\t这是正文第一行。'), true);
+  assert.equal(rest.includes('next offset=11'), true);
 });
 
 test('skill__read_file 按行号返回并支持 offset/limit 与读取 SKILL.md 分段', async (t) => {
@@ -333,6 +344,49 @@ test('skill__read_file 未传 limit 时使用 files.defaultLimit', async (t) => 
   assert.equal(
     output,
     '     1\tline one\n     2\tline two\n[truncated: showing lines 1-2; next offset=3]',
+  );
+});
+
+test('skill__use 对超过 8 MB 的资源跳过 NUL 扫描并直接标注 binary', async (t) => {
+  const fixture = createFixture(t);
+  const largeBytes = 8 * 1024 * 1024 + 1;
+  writeFileSync(path.join(fixture.skillDir, 'assets', 'large.txt'), Buffer.alloc(largeBytes, 0x61));
+  const tools = await loadTools(fixture);
+  const output = (await invoke(tools, 'skill__use', { name: 'demo' })) as string;
+  assert.equal(
+    output.includes(`- assets/large.txt (file, ${largeBytes} bytes, binary)`),
+    true,
+  );
+});
+
+test('skill__run_script 限制 args 数量与单项长度', async (t) => {
+  const fixture = createFixture(t);
+  const tools = await loadTools(fixture);
+  const tool = tools.get('skill__run_script');
+  assert.ok(tool);
+  assert.equal(
+    validateValue(tool.inputSchema, {
+      name: 'demo',
+      script: 'scripts/hello.mjs',
+      args: new Array(65).fill('a'),
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateValue(tool.inputSchema, {
+      name: 'demo',
+      script: 'scripts/hello.mjs',
+      args: ['x'.repeat(4097)],
+    }).valid,
+    false,
+  );
+  assert.equal(
+    validateValue(tool.inputSchema, {
+      name: 'demo',
+      script: 'scripts/hello.mjs',
+      args: new Array(64).fill('a'),
+    }).valid,
+    true,
   );
 });
 

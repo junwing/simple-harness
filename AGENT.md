@@ -206,7 +206,7 @@ export class ToolRegistry {
 }
 ```
 
-- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`，并支持布尔子 schema（`true` 不约束、`false` 恒拒绝）；`format` 等未列出的注解关键字忽略。无法解析或成环的 `$ref`、元组 `items`、非法 `pattern`、非法 `type` 按校验失败报错，不静默放行。
+- 校验器实现上述 schema 子集：`type`、`properties`、`required`、`items`、`maxItems`、`enum`、`anyOf`、`oneOf`、`allOf`、`not`、`const`、本地 `$ref`（`#/$defs/...` / `#/definitions/...`，带环检测）、`additionalProperties`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern`，并支持布尔子 schema（`true` 不约束、`false` 恒拒绝）；`format` 等未列出的注解关键字忽略。无法解析或成环的 `$ref`、元组 `items`、非法 `pattern`、非法 `type` 按校验失败报错，不静默放行。
 - 注册期静态检查（`validateSchema`）：检查元组 `items`、无法解析 / 成环的 `$ref`、非法 `pattern`、非法 `type`（须为已知 `SchemaType` 或其非空数组）、`not` 恒失败形态（`not: {}` / `not: true`），以及 `required`（非空字符串数组）、`enum`（数组）、`properties`（对象）、`additionalProperties`（布尔或对象）、`anyOf` / `oneOf` / `allOf`（数组）等形态；合法布尔子 schema 正常放行。`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID`，Skills / MCP 适配层告警跳过该工具，避免注册成功后每次调用必然失败。
 - 工具名必须满足 `^[a-zA-Z0-9_-]{1,64}$`（模型侧函数名约束）；不满足时 `ToolRegistry.register` 报 `TOOL_NAME_INVALID`，Skills / MCP 适配层需先告警跳过。
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
@@ -333,7 +333,7 @@ Agent loop 约定：
 - `HarnessError extends Error`：基类，带 `code`。
 - `ProviderError extends HarnessError`：HTTP / 流解析等 Provider 层错误，附 `status` 等上下文。
 - `ConfigError extends HarnessError`：配置读取、解析、校验与引用解析错误，带稳定错误码与来源定位。
-- Skills / MCP 错误同样使用 `HarnessError` 稳定错误码：Skills 加载期诊断 `SKILL_FRONTMATTER_INVALID`、`SKILL_NAME_INVALID`、`SKILL_NAME_DIR_MISMATCH`、`SKILL_FIELD_INVALID`、`SKILL_INDEX_TRUNCATED`、`SKILL_LEGACY_MODULE_IGNORED`；运行期错误 `SKILL_NAME_CONFLICT`、`SKILL_NOT_FOUND`、`SKILL_FILE_NOT_FOUND`、`SKILL_PATH_ESCAPE`、`SKILL_FILE_BINARY`、`SKILL_FILE_TOO_LARGE`、`SKILL_SCRIPT_NOT_ALLOWED`、`SKILL_SCRIPT_NOT_FOUND`、`SKILL_INTERPRETER_NOT_REGISTERED`、`SKILL_SCRIPT_FAILED`；MCP 错误 `MCP_SERVER_REQUIRED_FAILED`、`MCP_RPC_ERROR`、`MCP_TIMEOUT`、`MCP_TRANSPORT_CLOSED`、`MCP_TOOL_ERROR` 等。
+- Skills / MCP 错误同样使用 `HarnessError` 稳定错误码：Skills 加载期诊断 `SKILL_FRONTMATTER_INVALID`、`SKILL_NAME_INVALID`、`SKILL_NAME_DIR_MISMATCH`、`SKILL_FIELD_INVALID`、`SKILL_INDEX_TRUNCATED`、`SKILL_LEGACY_MODULE_IGNORED`、`SKILL_SYMLINK_SKIPPED`；运行期错误 `SKILL_NAME_CONFLICT`、`SKILL_NOT_FOUND`、`SKILL_FILE_NOT_FOUND`、`SKILL_PATH_ESCAPE`、`SKILL_FILE_BINARY`、`SKILL_FILE_TOO_LARGE`、`SKILL_SCRIPT_NOT_ALLOWED`、`SKILL_SCRIPT_NOT_FOUND`、`SKILL_INTERPRETER_NOT_REGISTERED`、`SKILL_SCRIPT_FAILED`；MCP 错误 `MCP_SERVER_REQUIRED_FAILED`、`MCP_RPC_ERROR`、`MCP_TIMEOUT`、`MCP_TRANSPORT_CLOSED`、`MCP_TOOL_ERROR` 等。
 
 错误信息应包含足够定位上下文，但绝不泄露密钥或完整凭据。
 
@@ -361,9 +361,9 @@ Agent loop 约定：
 ### 4.9 Skills（原生 Agent Skills）
 
 - 目录结构遵循官方规范：`<skill>/SKILL.md` 必需，`scripts/`、`references/`、`assets/` 为约定目录而非强制，允许任意附加文件；**不再加载 `tools.mjs` 或任何 Skill 侧模块**，检测到旧模块只告警 `SKILL_LEGACY_MODULE_IGNORED` 并提示迁移到 `scripts/` 或 MCP。
-- 解析层 `src/skills/parse.ts` 为纯函数并从 `src/index.ts` 导出：`name` 必须匹配 `^[a-z0-9]+(-[a-z0-9]+)*$`、1–64 字符且等于父目录名；`description` 必填 1–1024 字符；`license` / `compatibility` / `metadata` / `allowed-tools` 严格校验类型与长度；规范外字段仅告警；frontmatter 缺失 / 非法 / `name` 或字段违规一律告警并跳过该 Skill，不做降级加载。
+- 解析层 `src/skills/parse.ts` 为纯函数并从 `src/index.ts` 导出：`name` 必须匹配 `^[a-z0-9]+(-[a-z0-9]+)*$`、1–64 字符且等于父目录名；`description` 必填 1–1024 字符；`license` / `compatibility` / `metadata` / `allowed-tools` 严格校验类型与长度；规范外字段仅告警；frontmatter 缺失 / 非法 / `name` 或字段违规一律告警并跳过该 Skill，不做降级加载。`SKILL.md` 整份读入（正文保留给 `skill__use`）前有 1 MB 上限保护，超限告警跳过；Skills 根目录下指向目录的符号链接跳过并告警 `SKILL_SYMLINK_SKIPPED`。
 - 渐进披露：`system prompt` 只注入按名称排序的索引卡（`name` + `description`），总量受 `skills.indexMaxBytes` 限制（默认 16384，上限 65536），超限按名称截断并告警 `SKILL_INDEX_TRUNCATED`；正文与资源通过工具按需获取。
-- 至少加载 1 个 Skill 时注册三个全局工具（名称恒定，不随 Skill 数量增长）：`skill__use`（正文 + 元数据 + `allowed-tools` 展示 + 资源清单，正文超 `skills.files.maxReadBytes` 截断）、`skill__read_file`（复用工作区路径围栏与 `text-read.ts` 行式读取，拒绝 `..` / 绝对路径 / 符号链接逃逸 / 兄弟前缀目录 / 目录 / 二进制 / 超限）、`skill__run_script`（默认关闭；仅允许 `scripts/` 下相对路径；`.js`/`.mjs` 用当前 Node、`.sh` 用 POSIX shell，其他扩展名须在可信配置 `skills.scripts.interpreters` 登记；argv 直传不经 Shell，cwd 为 Skill 根目录，stdin 关闭，环境变量基础白名单 + `envPassthrough` 变量名，超时与取消终止整个进程组，输出双流预算截断）。三个工具名视为保留名，与用户工具重名按 `TOOL_ALREADY_REGISTERED` 报错。
+- 至少加载 1 个 Skill 时注册三个全局工具（名称恒定，不随 Skill 数量增长）：`skill__use`（正文 + 元数据 + `allowed-tools` 展示 + 资源清单，正文超 `skills.files.maxReadBytes` 截断；资源清单超过 8 MB 的文件跳过 NUL 扫描直接标 `binary`）、`skill__read_file`（复用工作区路径围栏与 `text-read.ts` 行式读取，拒绝 `..` / 绝对路径 / 符号链接逃逸 / 兄弟前缀目录 / 目录 / 二进制 / 超限；`SKILL.md` 豁免大小上限以支持截断后分段回读）、`skill__run_script`（默认关闭；仅允许 `scripts/` 下相对路径；`.js`/`.mjs` 用当前 Node、`.sh` 用 POSIX shell，其他扩展名须在可信配置 `skills.scripts.interpreters` 登记；argv 直传不经 Shell，cwd 为 Skill 根目录，stdin 关闭，环境变量基础白名单 + `envPassthrough` 变量名，超时与取消终止整个进程组，输出双流预算截断；`args` 上限 64 项、单项 4096 字符）。三个工具名视为保留名，与用户工具重名按 `TOOL_ALREADY_REGISTERED` 报错。
 - 配置新增 `skills.indexMaxBytes`、`skills.scripts.{enabled,timeoutMs,maxOutputBytes,interpreters,envPassthrough}` 与 `skills.files.{maxReadBytes,defaultLimit}`，遵循可信层生效、超限截断告警（`CONFIG_VALUE_CLAMPED`）与未信任项目 / 本地层忽略告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`）；`interpreters` 不可覆盖内置扩展名。
 - 安全边界：脚本与 `run_shell` 一样不是沙箱，权限等同当前用户；共享进程内核在 `src/tools/builtin/process.ts`，只做通用生命周期管理，不包含 Skill 分支。
 - 完整设计与契约见 [docs/agent-skills-native-design-v3.md](docs/agent-skills-native-design-v3.md)。

@@ -2,11 +2,15 @@ import type { Dirent } from 'node:fs';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
 import path from 'node:path';
-import { isErrno } from '../tools/builtin/workspace.ts';
 
 /** 官方约定的资源目录；根目录下的直接子项会单独列出。 */
 const CONVENTION_DIRS = ['scripts', 'references', 'assets'] as const;
 const BINARY_CHECK_CHUNK_BYTES = 64 * 1024;
+/**
+ * 资源清单的 NUL 扫描上限：超过该大小的文件直接标为 binary，跳过全量扫描，
+ * 避免每次 skill__use 都为超大素材付出 O(字节数) 的 IO（该尺寸也远超可配置的单文件读取上限）。
+ */
+const MAX_BINARY_SCAN_BYTES = 8 * 1024 * 1024;
 
 export interface SkillResourceEntry {
   /** 相对 Skill 根目录的 POSIX 风格路径。 */
@@ -71,7 +75,7 @@ async function describeFile(
     path: relativePath,
     type: 'file',
     bytes: size,
-    binary: await containsNulBytes(absolute),
+    binary: size > MAX_BINARY_SCAN_BYTES ? true : await containsNulBytes(absolute),
   };
 }
 
@@ -83,10 +87,8 @@ async function safeStatInside(
   let real: string;
   try {
     real = await realpath(absolute);
-  } catch (error) {
-    if (isErrno(error, 'ENOENT') || isErrno(error, 'ENOTDIR')) {
-      return undefined;
-    }
+  } catch {
+    // 不存在、坏链接或无法解析的真实路径都按不存在处理。
     return undefined;
   }
   if (!isInside(skillDir, real)) {
