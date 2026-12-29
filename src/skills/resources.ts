@@ -7,7 +7,7 @@ import path from 'node:path';
 const CONVENTION_DIRS = ['scripts', 'references', 'assets'] as const;
 const BINARY_CHECK_CHUNK_BYTES = 64 * 1024;
 /**
- * 资源清单的 NUL 扫描上限：超过该大小的文件直接标为 binary，跳过全量扫描，
+ * 资源清单的 NUL 扫描上限：超过该大小的文件跳过全量扫描并标记为 unscanned（按二进制对待），
  * 避免每次 skill__use 都为超大素材付出 O(字节数) 的 IO（该尺寸也远超可配置的单文件读取上限）。
  */
 const MAX_BINARY_SCAN_BYTES = 8 * 1024 * 1024;
@@ -17,7 +17,8 @@ export interface SkillResourceEntry {
   path: string;
   type: 'file' | 'directory';
   bytes?: number;
-  binary?: boolean;
+  /** true 表示含 NUL；false 表示已扫描为文本；'unscanned' 表示文件过大跳过扫描，按二进制对待。 */
+  binary?: boolean | 'unscanned';
 }
 
 /** 列出 Skill 根目录直接子项与约定目录下的直接文件，按路径排序稳定输出。 */
@@ -75,7 +76,7 @@ async function describeFile(
     path: relativePath,
     type: 'file',
     bytes: size,
-    binary: size > MAX_BINARY_SCAN_BYTES ? true : await containsNulBytes(absolute),
+    binary: size > MAX_BINARY_SCAN_BYTES ? 'unscanned' : await containsNulBytes(absolute),
   };
 }
 

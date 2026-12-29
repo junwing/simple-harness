@@ -1,4 +1,13 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import type { ResolvedSkillsConfig } from '../config/types.ts';
@@ -77,14 +86,31 @@ export class SkillRegistry {
         }
         let text: string;
         try {
-          // SKILL.md 需要完整读入以保留正文给 skill__use，因此先做大小上限保护再读。
-          if (statSync(skillFile).size > MAX_SKILL_FILE_BYTES) {
-            warn(
-              `[SKILL_FRONTMATTER_INVALID] ${skillFile} 超过 ${MAX_SKILL_FILE_BYTES} 字节上限，已跳过`,
-            );
+          // 与 skill__read_file 口径一致：SKILL.md 经符号链接逃逸出 Skill 目录时不读取。
+          const realSkillDir = realpathSync(skillDir);
+          const realSkillFile = realpathSync(skillFile);
+          if (!isInsideDirectory(realSkillDir, realSkillFile)) {
+            warn(`[SKILL_PATH_ESCAPE] SKILL.md 指向 Skill 目录之外，已跳过：${skillFile}`);
             continue;
           }
-          text = readFileSync(skillFile, 'utf8');
+          // SKILL.md 需要完整读入以保留正文给 skill__use；在同一 fd 上完成类型 / 大小判定与读取，避免 stat→read TOCTOU。
+          const fd = openSync(realSkillFile, 'r');
+          try {
+            const info = fstatSync(fd);
+            if (!info.isFile()) {
+              warn(`[SKILL_FRONTMATTER_INVALID] ${skillFile} 不是常规文件，已跳过`);
+              continue;
+            }
+            if (info.size > MAX_SKILL_FILE_BYTES) {
+              warn(
+                `[SKILL_FRONTMATTER_INVALID] ${skillFile} 超过 ${MAX_SKILL_FILE_BYTES} 字节上限，已跳过`,
+              );
+              continue;
+            }
+            text = readFileSync(fd, 'utf8');
+          } finally {
+            closeSync(fd);
+          }
         } catch (cause) {
           warn(
             `[SKILL_FRONTMATTER_INVALID] 无法读取 ${skillFile}，已跳过（${errorMessage(cause)}）`,
@@ -125,13 +151,22 @@ export class SkillRegistry {
       }
     }
 
-    // 各 Skill 的工作区上下文互相独立，并发解析后再按原顺序写入结果。
-    const resolved = await Promise.all(
-      pending.map(async (item) => ({
-        item,
-        workspace: await createWorkspaceContext(item.skillDir),
-      })),
-    );
+    // 各 Skill 的工作区上下文互相独立，并发解析后再按原顺序写入结果；
+    // 单个目录初始化失败只告警并跳过该 Skill，不阻断其余加载。
+    const resolved = (
+      await Promise.all(
+        pending.map(async (item) => {
+          try {
+            return { item, workspace: await createWorkspaceContext(item.skillDir) };
+          } catch (cause) {
+            warn(
+              `[SKILL_WORKSPACE_INVALID] ${item.skillDir} 工作区初始化失败，已跳过（${errorMessage(cause)}）`,
+            );
+            return undefined;
+          }
+        }),
+      )
+    ).filter((entry) => entry !== undefined);
     for (const { item, workspace } of resolved) {
       contexts.set(item.name, workspace);
       skills.push({
@@ -201,6 +236,14 @@ function pointsToDirectory(absolute: string): boolean {
     // 坏链接或目标不可访问时按普通文件忽略，不额外告警。
     return false;
   }
+}
+
+function isInsideDirectory(root: string, candidate: string): boolean {
+  const relative = path.relative(root, candidate);
+  return (
+    relative === '' ||
+    (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
 }
 
 /** 只输出按名称排序的索引卡（name + description），正文通过 skill__use 按需获取。 */

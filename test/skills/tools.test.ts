@@ -347,14 +347,14 @@ test('skill__read_file 未传 limit 时使用 files.defaultLimit', async (t) => 
   );
 });
 
-test('skill__use 对超过 8 MB 的资源跳过 NUL 扫描并直接标注 binary', async (t) => {
+test('skill__use 对超过 8 MB 的资源跳过 NUL 扫描并标注 binary 与 unscanned', async (t) => {
   const fixture = createFixture(t);
   const largeBytes = 8 * 1024 * 1024 + 1;
   writeFileSync(path.join(fixture.skillDir, 'assets', 'large.txt'), Buffer.alloc(largeBytes, 0x61));
   const tools = await loadTools(fixture);
   const output = (await invoke(tools, 'skill__use', { name: 'demo' })) as string;
   assert.equal(
-    output.includes(`- assets/large.txt (file, ${largeBytes} bytes, binary)`),
+    output.includes(`- assets/large.txt (file, ${largeBytes} bytes, binary, unscanned)`),
     true,
   );
 });

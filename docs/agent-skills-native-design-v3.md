@@ -150,7 +150,7 @@ skill-name/
 
 **位置**：新增 `src/skills/parse.ts`，导出纯函数（输入 `SKILL.md` 内容与目录名，不直接做 IO，便于离线单测），由 `src/skills/registry.ts` 负责读文件后调用。**解析层需从 `src/index.ts` 导出**，供第二段独立包复用（见 4.4）。
 
-**读取策略**：`SKILL.md` 整份读入内存（正文要保留给 `skill__use`），但解析时只处理开头的 frontmatter 到闭合 `---` 即停止，正文原样放入 `body` 不参与 YAML 解析；读取前先做 1 MB 大小上限保护（与 `parseYamlConfig` 一致），超限告警并跳过该 Skill。
+**读取策略**：`SKILL.md` 整份读入内存（正文要保留给 `skill__use`），但解析时只处理开头的 frontmatter 到闭合 `---` 即停止，正文原样放入 `body` 不参与 YAML 解析；读取前先对 `SKILL.md` 做 realpath 包含性校验（与 `skill__read_file` / 资源清单口径一致），符号链接逃逸出 Skill 目录则告警 `SKILL_PATH_ESCAPE` 并跳过；大小判定（1 MB 上限，与 `parseYamlConfig` 一致）与读取在同一个 fd 上完成（`openSync` + `fstatSync`），避免 stat→read TOCTOU，超限告警并跳过该 Skill。
 
 **校验流程**（每个 Skill 独立，失败只跳过自身，不影响其他 Skill、不阻断启动）：
 
@@ -208,7 +208,7 @@ Call `skill__use` with a skill name to load its full instructions before using i
 | --- | --- |
 | 入参 | `{ name: string }`（必填） |
 | 返回 | `SKILL.md` 正文 + 元数据（`description` / `license` / `compatibility` / `metadata`）+ 资源清单 + `allowed-tools` 声明（如有） |
-| 资源清单 | 列出 Skill 根目录直接子项（`SKILL.md` 自身除外）以及 `scripts/` `references/` `assets/` 下的直接文件：相对路径、类型（文件 / 目录）、字节数；二进制文件标注 `binary`（超过 8 MB 的文件跳过 NUL 扫描直接标注，避免清单扫描开销随资源总大小线性增长） |
+| 资源清单 | 列出 Skill 根目录直接子项（`SKILL.md` 自身除外）以及 `scripts/` `references/` `assets/` 下的直接文件：相对路径、类型（文件 / 目录）、字节数；二进制文件标注 `binary`（超过 8 MB 的文件跳过 NUL 扫描，标注 `binary` + `unscanned`，按二进制对待而非伪装为已确认含 NUL，避免扫描开销随资源总大小线性增长） |
 | 正文超长 | 超过 `skills.files.maxReadBytes` 时截断并提示「正文过长，请用 `skill__read_file` 分段读取」 |
 | 错误 | 未知 Skill → `SKILL_NOT_FOUND`；未启用脚本时**仍可正常调用**（纯知识型 Skill 不受脚本开关影响） |
 
@@ -323,6 +323,8 @@ skills:
 | `SKILL_INDEX_TRUNCATED` | 索引卡超总量上限被截断 | 告警 + 保留截断说明 |
 | `SKILL_LEGACY_MODULE_IGNORED` | 检测到 `tools.mjs` 等旧模块文件，已忽略 | 告警，不阻断 |
 | `SKILL_SYMLINK_SKIPPED` | Skills 目录下指向目录的符号链接条目 | 告警并跳过（只接受真实目录） |
+| `SKILL_PATH_ESCAPE` | `SKILL.md` 经符号链接指向 Skill 目录之外 | 告警 + 跳过 |
+| `SKILL_WORKSPACE_INVALID` | Skill 目录工作区上下文初始化失败 | 告警 + 跳过该 Skill，不阻断其余加载 |
 
 **运行期错误**（统一 `HarnessError` 稳定错误码，失败回填 `isError`）：
 

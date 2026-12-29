@@ -233,6 +233,30 @@ test('SkillRegistry 索引卡超过 indexMaxBytes 时按名称顺序截断并告
   );
 });
 
+test('SkillRegistry 拒绝符号链接逃逸到 Skill 目录之外的 SKILL.md', async (t) => {
+  const root = createTempDir(t);
+  const skillsDir = path.join(root, 'skills');
+  const skillDir = path.join(skillsDir, 'demo');
+  mkdirSync(skillDir, { recursive: true });
+  const outsideFile = path.join(root, 'outside.md');
+  writeFileSync(outsideFile, '---\nname: demo\ndescription: 目录外文件\n---\n泄露内容', 'utf8');
+  symlinkSync(outsideFile, path.join(skillDir, 'SKILL.md'));
+
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([skillsDir]));
+
+  assert.deepEqual(contributions.skills, []);
+  assert.equal(
+    warnings.some(
+      (message) =>
+        message.includes('SKILL_PATH_ESCAPE') && message.includes(path.join(skillDir, 'SKILL.md')),
+    ),
+    true,
+  );
+});
+
 test('SkillRegistry 对符号链接 Skill 目录与超大 SKILL.md 告警并跳过', async (t) => {
   const root = createTempDir(t);
   const skillsDir = path.join(root, 'skills');

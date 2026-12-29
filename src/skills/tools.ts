@@ -424,6 +424,9 @@ function formatSkillUse(
       const tags = ['file', `${entry.bytes ?? 0} bytes`];
       if (entry.binary === true) {
         tags.push('binary');
+      } else if (entry.binary === 'unscanned') {
+        // 超大文件未做 NUL 扫描，按 binary 对待并显式说明未扫描，不伪装成已确认二进制。
+        tags.push('binary', 'unscanned');
       }
       lines.push(`- ${entry.path} (${tags.join(', ')})`);
     }
