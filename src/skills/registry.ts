@@ -1,35 +1,44 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import type { Dirent } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { parseYamlConfig } from '../config/parser.ts';
 import type { ResolvedSkillsConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
-import { isValidToolName } from '../tools/registry.ts';
-import { validateSchema } from '../tools/schema.ts';
-import type { JsonSchema, ToolContext, ToolDefinition } from '../types.ts';
+import { decodeUtf8Prefix } from '../tools/builtin/text-read.ts';
+import { createWorkspaceContext, isPathInside } from '../tools/builtin/workspace.ts';
+import type { WorkspaceContext } from '../tools/builtin/workspace.ts';
+import type { ToolDefinition } from '../types.ts';
+import { parseSkillMarkdown } from './parse.ts';
+import { createSkillTools } from './tools.ts';
 import type {
   SkillContributions,
   SkillDefinition,
   SkillRegistryOptions,
 } from './types.ts';
 
-// Skill 名会进入工具名（skill__<name>__<tool>），收敛为 ASCII 以兼容模型侧函数名约束。
-const SKILL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-const TOOL_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
-
-interface ParsedSkillFile {
-  name: string;
-  description?: string;
-  prompt: string;
-}
+const INDEX_TITLE = '## Available skills';
+const INDEX_FOOTER =
+  'Call `skill__use` with a skill name to load its full instructions before using it.';
+const INDEX_TRUNCATION_NOTE =
+  '[skill index truncated: additional skills omitted due to skills.indexMaxBytes]';
+/** 与 parseYamlConfig 的 1 MB 保护保持一致，避免异常大的 SKILL.md 占满内存。 */
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 
 /**
- * 扫描 `skills.dirs` 下的 `<skill>/SKILL.md`，按 enabled / disabled 过滤，
- * 产出提示词片段与命名空间工具。
+ * 扫描 `skills.dirs` 下的 `<skill>/SKILL.md`，按官方规范严格解析与过滤，
+ * 产出索引卡提示词与三个全局通用工具。
  */
 export class SkillRegistry {
   private readonly warn: (message: string) => void;
+  private readonly env: NodeJS.ProcessEnv | undefined;
 
   constructor(options: SkillRegistryOptions = {}) {
     this.warn =
@@ -37,6 +46,7 @@ export class SkillRegistry {
       ((message) => {
         console.warn(`[skills] ${message}`);
       });
+    this.env = options.env;
   }
 
   async load(config: ResolvedSkillsConfig): Promise<SkillContributions> {
@@ -48,8 +58,15 @@ export class SkillRegistry {
     const enabled = config.enabled ?? [];
     const disabled = new Set(config.disabled ?? []);
     const skills: SkillDefinition[] = [];
+    const contexts = new Map<string, WorkspaceContext>();
     const seenNames = new Map<string, string>();
     const untrustedDirs = new Set(config.untrustedDirs ?? []);
+    const pending: Array<{
+      name: string;
+      metadata: SkillDefinition['metadata'];
+      body: string;
+      skillDir: string;
+    }> = [];
 
     for (const rootDir of config.dirs ?? []) {
       if (untrustedDirs.has(rootDir)) {
@@ -62,44 +79,118 @@ export class SkillRegistry {
         if (!existsSync(skillFile)) {
           continue;
         }
-        let parsed: ParsedSkillFile;
+        if (existsSync(path.join(skillDir, 'tools.mjs'))) {
+          warn(
+            `[SKILL_LEGACY_MODULE_IGNORED] 检测到 tools.mjs，本版本不再加载主进程模块，已忽略；如需执行能力请使用官方 scripts/ 或通过 MCP 服务接入：${path.join(skillDir, 'tools.mjs')}`,
+          );
+        }
+        let text: string;
         try {
-          parsed = parseSkillFile(skillFile, entryName);
+          // 与 skill__read_file 口径一致：SKILL.md 经符号链接逃逸出 Skill 目录时不读取。
+          const realSkillDir = realpathSync(skillDir);
+          const realSkillFile = realpathSync(skillFile);
+          if (!isPathInside(realSkillDir, realSkillFile)) {
+            warn(`[SKILL_PATH_ESCAPE] SKILL.md 指向 Skill 目录之外，已跳过：${skillFile}`);
+            continue;
+          }
+          // SKILL.md 需要完整读入以保留正文给 skill__use；在同一 fd 上完成类型 / 大小判定与读取，避免 stat→read TOCTOU。
+          const fd = openSync(realSkillFile, 'r');
+          try {
+            const info = fstatSync(fd);
+            if (!info.isFile()) {
+              warn(`[SKILL_FRONTMATTER_INVALID] ${skillFile} 不是常规文件，已跳过`);
+              continue;
+            }
+            if (info.size > MAX_SKILL_FILE_BYTES) {
+              warn(
+                `[SKILL_FRONTMATTER_INVALID] ${skillFile} 超过 ${MAX_SKILL_FILE_BYTES} 字节上限，已跳过`,
+              );
+              continue;
+            }
+            text = readFileSync(fd, 'utf8');
+          } finally {
+            closeSync(fd);
+          }
         } catch (cause) {
-          warn(`加载 Skill 失败，已跳过：${skillFile}（${errorMessage(cause)}）`);
+          warn(
+            `[SKILL_FRONTMATTER_INVALID] 无法读取 ${skillFile}，已跳过（${errorMessage(cause)}）`,
+          );
           continue;
         }
-        if (disabled.has(parsed.name)) {
+        const parsed = parseSkillMarkdown(text, entryName);
+        for (const diagnostic of parsed.warnings) {
+          warn(`[${diagnostic.code}] ${diagnostic.message}（${skillFile}）`);
+        }
+        if (!parsed.ok) {
+          for (const diagnostic of parsed.errors) {
+            warn(`[${diagnostic.code}] ${diagnostic.message}（${skillFile}）`);
+          }
           continue;
         }
-        if (enabled.length > 0 && !enabled.includes(parsed.name)) {
+        const name = parsed.skill.metadata.name;
+        if (disabled.has(name)) {
           continue;
         }
-        const existing = seenNames.get(parsed.name);
+        if (enabled.length > 0 && !enabled.includes(name)) {
+          continue;
+        }
+        const existing = seenNames.get(name);
         if (existing !== undefined) {
           throw new HarnessError(
-            `Skill 名称 "${parsed.name}" 冲突：${existing} 与 ${skillFile}`,
+            `Skill 名称 "${name}" 冲突：${existing} 与 ${skillFile}`,
             { code: 'SKILL_NAME_CONFLICT' },
           );
         }
-        seenNames.set(parsed.name, skillFile);
-        skills.push({
-          name: parsed.name,
-          ...(parsed.description !== undefined ? { description: parsed.description } : {}),
-          prompt: parsed.prompt,
-          dir: skillDir,
+        seenNames.set(name, skillFile);
+        pending.push({
+          name,
+          metadata: parsed.skill.metadata,
+          body: parsed.skill.body,
+          skillDir,
         });
       }
     }
 
-    const tools: ToolDefinition[] = [];
-    for (const skill of skills) {
-      tools.push(...(await loadSkillTools(skill, warn)));
+    // 各 Skill 的工作区上下文互相独立，并发解析后再按原顺序写入结果；
+    // 单个目录初始化失败只告警并跳过该 Skill，不阻断其余加载。
+    const resolved = (
+      await Promise.all(
+        pending.map(async (item) => {
+          try {
+            return { item, workspace: await createWorkspaceContext(item.skillDir) };
+          } catch (cause) {
+            warn(
+              `[SKILL_WORKSPACE_INVALID] ${item.skillDir} 工作区初始化失败，已跳过（${errorMessage(cause)}）`,
+            );
+            return undefined;
+          }
+        }),
+      )
+    ).filter((entry) => entry !== undefined);
+    for (const { item, workspace } of resolved) {
+      contexts.set(item.name, workspace);
+      skills.push({
+        name: item.name,
+        metadata: item.metadata,
+        body: item.body,
+        dir: workspace.root,
+      });
     }
+
+    const tools: ToolDefinition[] =
+      skills.length === 0
+        ? []
+        : createSkillTools({
+            skills: new Map(skills.map((skill) => [skill.name, skill])),
+            contexts,
+            scripts: config.scripts,
+            files: config.files,
+            ...(this.env !== undefined ? { env: this.env } : {}),
+          });
     return {
       skills,
       tools,
-      systemPrompt: buildSystemPrompt(skills),
+      systemPrompt: buildSystemPrompt(skills, config.indexMaxBytes, warn),
       warnings,
     };
   }
@@ -121,169 +212,86 @@ function listSkillDirectories(rootDir: string, warn: (message: string) => void):
     warn(`读取 Skills 目录失败，已跳过：${rootDir}（${errorMessage(cause)}）`);
     return [];
   }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => entry.name)
-    .sort();
-}
-
-function parseSkillFile(skillFile: string, fallbackName: string): ParsedSkillFile {
-  const text = readFileSync(skillFile, 'utf8');
-  const { frontmatter, body } = splitFrontmatter(text);
-  let metadata: Record<string, unknown> = {};
-  if (frontmatter !== undefined && frontmatter.trim() !== '') {
-    const parsed = parseYamlConfig(frontmatter, skillFile);
-    if (!isRecord(parsed)) {
-      throw new Error('frontmatter 必须是对象');
-    }
-    metadata = parsed;
-  }
-
-  let name = fallbackName;
-  if (metadata.name !== undefined) {
-    if (typeof metadata.name !== 'string' || metadata.name.trim() === '') {
-      throw new Error('frontmatter.name 必须是非空字符串');
-    }
-    name = metadata.name.trim();
-  }
-  if (!SKILL_NAME_PATTERN.test(name)) {
-    throw new Error(`Skill 名称不合法：${name}`);
-  }
-
-  let description: string | undefined;
-  if (metadata.description !== undefined) {
-    if (typeof metadata.description !== 'string') {
-      throw new Error('frontmatter.description 必须是字符串');
-    }
-    const trimmed = metadata.description.trim();
-    if (trimmed !== '') {
-      description = trimmed;
-    }
-  }
-  return {
-    name,
-    ...(description !== undefined ? { description } : {}),
-    prompt: body.trim(),
-  };
-}
-
-function splitFrontmatter(text: string): { frontmatter?: string; body: string } {
-  const normalized = text.replace(/^\uFEFF/, '');
-  const lines = normalized.split(/\r?\n/);
-  if (lines[0]?.trim() !== '---') {
-    return { body: normalized };
-  }
-  const endIndex = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
-  if (endIndex === -1) {
-    throw new Error('frontmatter 未闭合');
-  }
-  return {
-    frontmatter: lines.slice(1, endIndex).join('\n'),
-    body: lines.slice(endIndex + 1).join('\n'),
-  };
-}
-
-async function loadSkillTools(
-  skill: SkillDefinition,
-  warn: (message: string) => void,
-): Promise<ToolDefinition[]> {
-  const toolsPath = path.join(skill.dir, 'tools.mjs');
-  if (!existsSync(toolsPath)) {
-    return [];
-  }
-  let module: Record<string, unknown>;
-  try {
-    module = (await import(pathToFileURL(toolsPath).href)) as unknown as Record<string, unknown>;
-  } catch (cause) {
-    warn(`加载 Skill 工具失败，已跳过：${toolsPath}（${errorMessage(cause)}）`);
-    return [];
-  }
-  const exported = module.tools ?? module.default;
-  if (!Array.isArray(exported)) {
-    warn(`Skill 工具模块必须导出数组（tools 或 default）：${toolsPath}`);
-    return [];
-  }
-  const tools: ToolDefinition[] = [];
-  const names = new Set<string>();
-  for (const [index, rawTool] of exported.entries()) {
-    const tool = adaptSkillTool(skill, rawTool, toolsPath, index, warn);
-    if (tool === undefined) {
+  const directories: string[] = [];
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      directories.push(entry.name);
       continue;
     }
-    if (names.has(tool.name)) {
-      throw new HarnessError(`Skill "${skill.name}" 中工具名 "${tool.name}" 重复`, {
-        code: 'SKILL_TOOL_CONFLICT',
-      });
+    // 只接受真实目录；指向目录的符号链接明确告警，避免「Skill 没加载」无从排查。
+    if (entry.isSymbolicLink()) {
+      const absolute = path.join(rootDir, entry.name);
+      if (pointsToDirectory(absolute)) {
+        warn(`[SKILL_SYMLINK_SKIPPED] 符号链接 Skill 目录不受支持，已跳过：${absolute}`);
+      }
     }
-    names.add(tool.name);
-    tools.push(tool);
   }
-  return tools;
+  return directories.sort();
 }
 
-function adaptSkillTool(
-  skill: SkillDefinition,
-  rawTool: unknown,
-  toolsPath: string,
-  index: number,
+function pointsToDirectory(absolute: string): boolean {
+  try {
+    return statSync(absolute).isDirectory();
+  } catch {
+    // 坏链接或目标不可访问时按普通文件忽略，不额外告警。
+    return false;
+  }
+}
+
+/** 只输出按名称排序的索引卡（name + description），正文通过 skill__use 按需获取。 */
+function buildSystemPrompt(
+  skills: SkillDefinition[],
+  indexMaxBytes: number,
   warn: (message: string) => void,
-): ToolDefinition | undefined {
-  if (!isRecord(rawTool)) {
-    warn(`Skill 工具第 ${index + 1} 项无效，已跳过：${toolsPath}`);
-    return undefined;
+): string {
+  if (skills.length === 0) {
+    return '';
   }
-  if (typeof rawTool.name !== 'string' || !TOOL_NAME_PATTERN.test(rawTool.name)) {
-    warn(`Skill 工具名无效（第 ${index + 1} 项），已跳过：${toolsPath}`);
-    return undefined;
-  }
-  if (typeof rawTool.execute !== 'function') {
-    warn(`Skill 工具 "${rawTool.name}" 缺少 execute 函数，已跳过：${toolsPath}`);
-    return undefined;
-  }
-  if (rawTool.inputSchema !== undefined && !isRecord(rawTool.inputSchema)) {
-    warn(`Skill 工具 "${rawTool.name}" 的 inputSchema 必须是对象，已跳过：${toolsPath}`);
-    return undefined;
-  }
-  const inputSchema = (rawTool.inputSchema ?? { type: 'object' }) as JsonSchema;
-  const schemaErrors = validateSchema(inputSchema);
-  if (schemaErrors.length > 0) {
-    warn(
-      `Skill 工具 "${rawTool.name}" 的 inputSchema 无效（${schemaErrors[0]}），已跳过：${toolsPath}`,
-    );
-    return undefined;
-  }
-  const execute = rawTool.execute as (
-    input: unknown,
-    context: ToolContext,
-  ) => Promise<unknown> | unknown;
-  const fullName = `skill__${skill.name}__${rawTool.name}`;
-  if (!isValidToolName(fullName)) {
-    warn(
-      `Skill 工具名 "${fullName}" 不符合模型要求（仅允许 1-64 位字母、数字、下划线与连字符），已跳过：${toolsPath}`,
-    );
-    return undefined;
-  }
-  return {
-    name: fullName,
-    description: typeof rawTool.description === 'string' ? rawTool.description : '',
-    inputSchema,
-    execute: (input, context) => execute.call(rawTool, input, context),
-  };
-}
+  const sorted = [...skills].sort((left, right) =>
+    left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
+  );
+  const entries = sorted.map(
+    (skill) => `- ${skill.name}: ${skill.metadata.description}`,
+  );
+  const prefix = `${INDEX_TITLE}\n\n`;
+  const footer = `\n\n${INDEX_FOOTER}`;
+  const kept: string[] = [];
+  let truncated = false;
 
-function buildSystemPrompt(skills: SkillDefinition[]): string {
-  return skills
-    .map((skill) => {
-      const lines = [`## ${skill.name}`];
-      if (skill.description !== undefined) {
-        lines.push(skill.description);
-      }
-      if (skill.prompt !== '') {
-        lines.push('', skill.prompt);
-      }
-      return lines.join('\n');
-    })
-    .join('\n\n');
+  for (const entry of entries) {
+    const candidate = `${prefix}${[...kept, entry].join('\n')}${footer}`;
+    if (Buffer.byteLength(candidate, 'utf8') <= indexMaxBytes) {
+      kept.push(entry);
+    } else {
+      truncated = true;
+      break;
+    }
+  }
+
+  let suffix = footer;
+  if (truncated) {
+    suffix = `\n${INDEX_TRUNCATION_NOTE}${footer}`;
+    while (
+      kept.length > 0 &&
+      Buffer.byteLength(`${prefix}${kept.join('\n')}${suffix}`, 'utf8') > indexMaxBytes
+    ) {
+      kept.pop();
+    }
+  }
+  let prompt =
+    kept.length === 0
+      ? `${prefix.trimEnd()}${suffix}`
+      : `${prefix}${kept.join('\n')}${suffix}`;
+  if (Buffer.byteLength(prompt, 'utf8') > indexMaxBytes) {
+    // 极端情况下预算小于标题与截断说明本身，按字节安全前缀尽量保留说明。
+    prompt = decodeUtf8Prefix(Buffer.from(prompt, 'utf8'), indexMaxBytes);
+  }
+  if (truncated) {
+    warn(
+      `[SKILL_INDEX_TRUNCATED] Skill 索引卡超过 skills.indexMaxBytes=${indexMaxBytes}，已按名称排序截断`,
+    );
+  }
+  return prompt;
 }
 
 function errorCode(cause: unknown): string | undefined {
@@ -296,8 +304,4 @@ function errorCode(cause: unknown): string | undefined {
 
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

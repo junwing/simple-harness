@@ -19,7 +19,11 @@ import {
   MAX_READ_LIMIT,
   MAX_SHELL_TIMEOUT_MS,
 } from '../tools/builtin/types.ts';
-import { resolveConfig, validateMcpServerShape } from './validate.ts';
+import {
+  MAX_SKILLS_INDEX_MAX_BYTES,
+  resolveConfig,
+  validateMcpServerShape,
+} from './validate.ts';
 import type {
   ConfigLayer,
   ConfigSourceInfo,
@@ -31,6 +35,7 @@ import type {
   NormalizedConfig,
   ProfileConfig,
   ResolvedConfig,
+  SkillsConfig,
   ToolsConfig,
 } from './types.ts';
 
@@ -75,10 +80,14 @@ export type {
   ResolvedSessionConfig,
   ResolvedShellToolsConfig,
   ResolvedSkillsConfig,
+  ResolvedSkillsFilesConfig,
+  ResolvedSkillsScriptsConfig,
   ResolvedToolsConfig,
   SessionConfig,
   ShellToolsConfig,
   SkillsConfig,
+  SkillsFilesConfig,
+  SkillsScriptsConfig,
   ToolsConfig,
 } from './types.ts';
 
@@ -188,22 +197,56 @@ function stripUntrustedLayerFields(
       delete config.agent;
     }
   }
+  if (config.skills !== undefined) {
+    stripUntrustedSkillsFields(config.skills, 'skills', warnings, ignoredFields);
+    if (Object.keys(config.skills).length === 0) {
+      delete config.skills;
+    }
+  }
   if (config.profiles === undefined) {
     return;
   }
   for (const [name, profile] of Object.entries(config.profiles)) {
-    if (profile.agent === undefined) {
+    if (profile.agent !== undefined) {
+      stripUntrustedAgentSystem(
+        profile.agent,
+        `profiles.${name}.agent.system`,
+        warnings,
+        ignoredFields,
+      );
+      if (Object.keys(profile.agent).length === 0) {
+        delete profile.agent;
+      }
+    }
+    if (profile.skills !== undefined) {
+      stripUntrustedSkillsFields(
+        profile.skills,
+        `profiles.${name}.skills`,
+        warnings,
+        ignoredFields,
+      );
+      if (Object.keys(profile.skills).length === 0) {
+        delete profile.skills;
+      }
+    }
+  }
+}
+
+const UNTRUSTED_SKILLS_FIELDS = ['indexMaxBytes', 'scripts', 'files'] as const;
+
+/** 未信任层不能改变索引预算、脚本执行或文件读取上限等安全相关 Skills 配置。 */
+function stripUntrustedSkillsFields(
+  skills: SkillsConfig,
+  fieldPath: string,
+  warnings: ConfigWarning[],
+  ignoredFields: Set<string>,
+): void {
+  for (const field of UNTRUSTED_SKILLS_FIELDS) {
+    if (skills[field] === undefined) {
       continue;
     }
-    stripUntrustedAgentSystem(
-      profile.agent,
-      `profiles.${name}.agent.system`,
-      warnings,
-      ignoredFields,
-    );
-    if (Object.keys(profile.agent).length === 0) {
-      delete profile.agent;
-    }
+    delete skills[field];
+    recordIgnoredField(`${fieldPath}.${field}`, warnings, ignoredFields);
   }
 }
 
@@ -400,10 +443,12 @@ function applyLayerLimits(
         }
       }
       applyMcpLimits(profile.mcp, `profiles.${name}.mcp`, context);
+      applySkillsLimits(profile.skills, `profiles.${name}.skills`, context);
     }
   }
   applyMcpLimits(config.mcp, 'mcp', context);
   applyToolsLimits(config.tools, 'tools', context);
+  applySkillsLimits(config.skills, 'skills', context);
   if (config.models === undefined) {
     return;
   }
@@ -523,6 +568,72 @@ function applyToolsLimits(
     delete builtin.shell.timeoutMs;
   } else {
     builtin.shell.timeoutMs = timeoutMs;
+  }
+}
+
+function applySkillsLimits(
+  skills: SkillsConfig | undefined,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  if (skills === undefined) {
+    return;
+  }
+  const indexMaxBytes = limitValue(
+    skills.indexMaxBytes,
+    MAX_SKILLS_INDEX_MAX_BYTES,
+    `${fieldPath}.indexMaxBytes`,
+    context,
+  );
+  if (indexMaxBytes === undefined) {
+    delete skills.indexMaxBytes;
+  } else {
+    skills.indexMaxBytes = indexMaxBytes;
+  }
+  const scripts = skills.scripts;
+  if (scripts !== undefined) {
+    applySkillsFieldLimit(scripts, 'timeoutMs', MAX_SHELL_TIMEOUT_MS, `${fieldPath}.scripts.timeoutMs`, context);
+    applySkillsFieldLimit(
+      scripts,
+      'maxOutputBytes',
+      MAX_OUTPUT_BYTES_LIMIT,
+      `${fieldPath}.scripts.maxOutputBytes`,
+      context,
+    );
+  }
+  const files = skills.files;
+  if (files !== undefined) {
+    applySkillsFieldLimit(
+      files,
+      'maxReadBytes',
+      MAX_READ_BYTES_LIMIT,
+      `${fieldPath}.files.maxReadBytes`,
+      context,
+    );
+    applySkillsFieldLimit(
+      files,
+      'defaultLimit',
+      MAX_READ_LIMIT,
+      `${fieldPath}.files.defaultLimit`,
+      context,
+    );
+  }
+}
+
+function applySkillsFieldLimit<
+  T extends { timeoutMs?: number; maxOutputBytes?: number; maxReadBytes?: number; defaultLimit?: number },
+>(
+  holder: T,
+  field: 'timeoutMs' | 'maxOutputBytes' | 'maxReadBytes' | 'defaultLimit',
+  maximum: number,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  const limited = limitValue(holder[field], maximum, fieldPath, context);
+  if (limited === undefined) {
+    delete holder[field];
+  } else {
+    holder[field] = limited;
   }
 }
 

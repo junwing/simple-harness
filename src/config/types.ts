@@ -58,10 +58,26 @@ export interface SessionConfig {
   dir?: string;
 }
 
+export interface SkillsScriptsConfig {
+  enabled?: boolean;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+  interpreters?: Record<string, string>;
+  envPassthrough?: string[];
+}
+
+export interface SkillsFilesConfig {
+  maxReadBytes?: number;
+  defaultLimit?: number;
+}
+
 export interface SkillsConfig {
   dirs?: string[];
   enabled?: string[];
   disabled?: string[];
+  indexMaxBytes?: number;
+  scripts?: SkillsScriptsConfig;
+  files?: SkillsFilesConfig;
 }
 
 export interface McpServerConfig {
@@ -151,12 +167,29 @@ export interface ResolvedSessionConfig {
   dir: string;
 }
 
+export interface ResolvedSkillsScriptsConfig {
+  enabled: boolean;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  interpreters: Record<string, string>;
+  envPassthrough: string[];
+}
+
+export interface ResolvedSkillsFilesConfig {
+  maxReadBytes: number;
+  defaultLimit: number;
+}
+
 export interface ResolvedSkillsConfig {
   dirs: string[];
   enabled: string[];
   disabled: string[];
-  /** 来自未信任仓库内配置的目录：整体跳过加载，不注入提示词也不导入 tools.mjs。 */
+  /** 来自未信任仓库内配置的目录：整体跳过加载，不注入提示词也不注册技能工具。 */
   untrustedDirs?: string[];
+  /** 索引卡总量上限（字节）；默认 16384，上限 65536。 */
+  indexMaxBytes: number;
+  scripts: ResolvedSkillsScriptsConfig;
+  files: ResolvedSkillsFilesConfig;
 }
 
 export interface ResolvedMcpServerConfig {

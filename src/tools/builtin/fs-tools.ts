@@ -6,6 +6,7 @@ import path from 'node:path';
 import { TextDecoder } from 'node:util';
 import { HarnessError } from '../../errors.ts';
 import type { JsonSchema, ToolDefinition } from '../../types.ts';
+import { normalizeReadPositiveInteger, readTextFileLines } from './text-read.ts';
 import { DEFAULT_READ_LIMIT, MAX_READ_LIMIT } from './types.ts';
 import {
   assertNotWorkspaceRoot,
@@ -18,7 +19,6 @@ import {
 
 /** 编辑文件允许载入内存的上限；超过后提示模型改用 write_file。 */
 const MAX_EDIT_BYTES = 2 * 1024 * 1024;
-const READ_CHUNK_BYTES = 64 * 1024;
 /** diff 摘要的总行数上限（含 [diff truncated] 标记行）。 */
 const MAX_DIFF_LINES = 20;
 /** 单行 diff 保留的原始字符数上限；超长行首尾保留、中间标注省略。 */
@@ -142,7 +142,7 @@ function createReadFileTool(
   options: FileToolsOptions,
 ): ToolDefinition<ReadFileInput, string> {
   const defaultLimit = Math.min(
-    normalizePositiveInteger(options.readDefaultLimit, DEFAULT_READ_LIMIT),
+    normalizeReadPositiveInteger(options.readDefaultLimit, DEFAULT_READ_LIMIT),
     MAX_READ_LIMIT,
   );
   return {
@@ -152,11 +152,18 @@ function createReadFileTool(
     inputSchema: READ_FILE_SCHEMA,
     async execute(input, context) {
       context.signal?.throwIfAborted();
-      const offset = normalizePositiveInteger(input.offset, 1);
-      const limit = Math.min(normalizePositiveInteger(input.limit, defaultLimit), MAX_READ_LIMIT);
+      const offset = normalizeReadPositiveInteger(input.offset, 1);
+      const limit = Math.min(normalizeReadPositiveInteger(input.limit, defaultLimit), MAX_READ_LIMIT);
       const resolved = await resolveWorkspacePath(workspace, input.path);
       await assertReadableFile(resolved, input.path);
-      return readTextFile(resolved, { offset, limit, maxReadBytes: options.maxReadBytes });
+      return readTextFileLines({
+        absolute: resolved.absolute,
+        displayPath: resolved.relative,
+        offset,
+        limit,
+        maxReadBytes: options.maxReadBytes,
+        errorCodes: READ_ERROR_CODES,
+      });
     },
   };
 }
@@ -210,41 +217,10 @@ function createDeleteFileTool(
 // read_file
 // ---------------------------------------------------------------------------
 
-interface ReadLimits {
-  offset: number;
-  limit: number;
-  maxReadBytes: number;
-}
-
-interface ReadState extends ReadLimits {
-  output: string;
-  outputBytes: number;
-  emittedCount: number;
-  firstEmittedLine: number;
-  lastEmittedLine: number;
-  totalLines: number;
-  /** offset 之前的未终止片段被流式丢弃时为 true，EOF 时需补计一次行数。 */
-  discardedUnterminated: boolean;
-  stopped: boolean;
-  truncation: 'none' | 'lines' | 'bytes' | 'line-truncated';
-  nextOffset: number;
-}
-
-function createReadState(limits: ReadLimits): ReadState {
-  return {
-    ...limits,
-    output: '',
-    outputBytes: 0,
-    emittedCount: 0,
-    firstEmittedLine: 0,
-    lastEmittedLine: 0,
-    totalLines: 0,
-    discardedUnterminated: false,
-    stopped: false,
-    truncation: 'none',
-    nextOffset: 0,
-  };
-}
+const READ_ERROR_CODES = {
+  binary: 'TOOL_BINARY_FILE',
+  offsetOutOfRange: 'TOOL_OFFSET_OUT_OF_RANGE',
+};
 
 async function assertReadableFile(
   resolved: ResolvedWorkspacePath,
@@ -266,202 +242,6 @@ async function assertReadableFile(
       code: 'TOOL_NOT_FILE',
     });
   }
-}
-
-async function readTextFile(
-  resolved: ResolvedWorkspacePath,
-  limits: ReadLimits,
-): Promise<string> {
-  let handle: FileHandle;
-  try {
-    handle = await open(resolved.absolute, 'r');
-  } catch (error) {
-    throw mapFsError(error, resolved.relative);
-  }
-  try {
-    return await streamFileLines(handle, resolved.relative, limits);
-  } finally {
-    await handle.close().catch(() => {});
-  }
-}
-
-/**
- * 按块读取并用严格 UTF-8 解码器流式拆行；只保留 offset 之后、limit 与字节预算内的行，
- * 避免把整个大文件载入内存。
- */
-async function streamFileLines(
-  handle: FileHandle,
-  relative: string,
-  limits: ReadLimits,
-): Promise<string> {
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  const buffer = Buffer.allocUnsafe(READ_CHUNK_BYTES);
-  const state = createReadState(limits);
-  let position = 0;
-  let pending = '';
-
-  for (;;) {
-    let bytesRead: number;
-    try {
-      const result = await handle.read(buffer, 0, READ_CHUNK_BYTES, position);
-      bytesRead = result.bytesRead;
-    } catch (error) {
-      throw mapFsError(error, relative);
-    }
-    if (bytesRead === 0) break;
-    // 逐块检查 NUL 而不是只嗅探开头 8 KiB，与 edit_file 的全文 NUL 检查口径一致。
-    if (buffer.subarray(0, bytesRead).includes(0)) {
-      throw new HarnessError(`Cannot read binary file (contains NUL bytes): ${relative}`, {
-        code: 'TOOL_BINARY_FILE',
-      });
-    }
-    position += bytesRead;
-
-    pending += decodeUtf8(decoder, buffer.subarray(0, bytesRead), true, relative);
-    let lineStart = 0;
-    let newlineIndex = pending.indexOf('\n', lineStart);
-    while (newlineIndex !== -1) {
-      consumeReadLine(state, pending.slice(lineStart, newlineIndex), true);
-      if (state.stopped) break;
-      lineStart = newlineIndex + 1;
-      newlineIndex = pending.indexOf('\n', lineStart);
-    }
-    if (state.stopped) break;
-    pending = keepPendingLeftover(state, pending.slice(lineStart));
-  }
-
-  if (!state.stopped) {
-    pending += decodeUtf8(decoder, undefined, false, relative);
-    if (pending !== '') {
-      consumeReadLine(state, pending, false);
-    } else if (state.discardedUnterminated) {
-      // 最后一行无尾换行且因位于 offset 之前被丢弃，EOF 时补计一次。
-      state.totalLines += 1;
-      state.discardedUnterminated = false;
-    }
-  }
-
-  if (state.totalLines < state.offset) {
-    if (state.totalLines === 0 && state.offset === 1) {
-      return '';
-    }
-    throw new HarnessError(
-      `Offset ${state.offset} is out of range: ${relative} has ${state.totalLines} line(s)`,
-      { code: 'TOOL_OFFSET_OUT_OF_RANGE' },
-    );
-  }
-  return finalizeReadOutput(state);
-}
-
-function decodeUtf8(
-  decoder: TextDecoder,
-  chunk: Uint8Array | undefined,
-  stream: boolean,
-  relative: string,
-): string {
-  try {
-    return decoder.decode(chunk, { stream });
-  } catch (cause) {
-    throw new HarnessError(`File is not valid UTF-8 text: ${relative}`, {
-      code: 'TOOL_BINARY_FILE',
-      cause,
-    });
-  }
-}
-
-/**
- * 处理块末尾尚未遇到换行的剩余片段：
- * offset 之前的行只用于计数，超长行提前截断，避免把整行读入内存。
- */
-function keepPendingLeftover(state: ReadState, leftover: string): string {
-  if (leftover === '') return '';
-  const lineNo = state.totalLines + 1;
-  if (lineNo < state.offset) {
-    state.discardedUnterminated = true;
-    return '';
-  }
-  if (leftover.length > state.maxReadBytes) {
-    consumeReadLine(state, leftover.slice(0, state.maxReadBytes), false);
-    return '';
-  }
-  return leftover;
-}
-
-function consumeReadLine(state: ReadState, rawLine: string, terminatedByNewline: boolean): void {
-  state.totalLines += 1;
-  state.discardedUnterminated = false;
-  const lineNo = state.totalLines;
-  if (lineNo < state.offset) return;
-  if (state.emittedCount >= state.limit) {
-    state.truncation = 'lines';
-    state.nextOffset = lineNo;
-    state.stopped = true;
-    return;
-  }
-  // 行尾的 \r 来自 CRLF，展示时去掉，避免污染输出。
-  const content = terminatedByNewline && rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine;
-  const formatted = `${String(lineNo).padStart(6)}\t${content}\n`;
-  const formattedBytes = Buffer.byteLength(formatted, 'utf8');
-  if (state.outputBytes + formattedBytes > state.maxReadBytes) {
-    appendTruncatedLine(state, lineNo, formatted);
-    return;
-  }
-  state.output += formatted;
-  state.outputBytes += formattedBytes;
-  if (state.emittedCount === 0) state.firstEmittedLine = lineNo;
-  state.lastEmittedLine = lineNo;
-  state.emittedCount += 1;
-}
-
-function appendTruncatedLine(state: ReadState, lineNo: number, formatted: string): void {
-  if (state.emittedCount === 0) {
-    // 首行就超出预算时输出截断后的前缀，并用 next offset 跳过该行，
-    // 否则模型按同一 offset 重试仍拿不到内容。
-    state.truncation = 'line-truncated';
-    state.output += decodeUtf8Prefix(Buffer.from(formatted, 'utf8'), state.maxReadBytes);
-    state.firstEmittedLine = lineNo;
-    state.lastEmittedLine = lineNo;
-    state.emittedCount = 1;
-    state.nextOffset = lineNo + 1;
-  } else {
-    state.truncation = 'bytes';
-    state.nextOffset = lineNo;
-  }
-  state.stopped = true;
-}
-
-function finalizeReadOutput(state: ReadState): string {
-  if (state.truncation === 'none') return state.output;
-  let marker: string;
-  if (state.truncation === 'lines') {
-    marker = `[truncated: showing lines ${state.firstEmittedLine}-${state.lastEmittedLine}; next offset=${state.nextOffset}]`;
-  } else if (state.truncation === 'line-truncated') {
-    // 行式 offset 无法定位到行内位置，明确告知剩余部分不可续读，避免模型反复重试。
-    marker = `[truncated: line ${state.firstEmittedLine} exceeds output limit; remainder of this line omitted and cannot be read via offset; next offset=${state.nextOffset} if the file has more lines]`;
-  } else {
-    marker = `[truncated: output limit reached; next offset=${state.nextOffset}]`;
-  }
-  const separator = state.output === '' || state.output.endsWith('\n') ? '' : '\n';
-  return `${state.output}${separator}${marker}`;
-}
-
-/** 在字节预算内解码前缀，回退到多字节字符边界，避免产生替换字符。 */
-function decodeUtf8Prefix(buffer: Buffer, maxBytes: number): string {
-  const limit = Math.min(maxBytes, buffer.length);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  for (let length = limit; length >= Math.max(0, limit - 3); length -= 1) {
-    try {
-      return decoder.decode(buffer.subarray(0, length));
-    } catch {
-      // 末尾可能是被截断的多字节字符，少取一个字节再试。
-    }
-  }
-  return '';
-}
-
-function normalizePositiveInteger(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isInteger(value) || value < 1) return fallback;
-  return value;
 }
 
 // ---------------------------------------------------------------------------

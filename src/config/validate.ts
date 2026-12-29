@@ -31,6 +31,8 @@ import type {
 } from './types.ts';
 
 const DEFAULT_MAX_STEPS = 16;
+export const DEFAULT_SKILLS_INDEX_MAX_BYTES = 16_384;
+export const MAX_SKILLS_INDEX_MAX_BYTES = 65_536;
 
 export interface ResolveContext {
   env: NodeJS.ProcessEnv;
@@ -326,11 +328,25 @@ function resolveSkills(data: NormalizedConfig, context: ResolveContext): Resolve
     ? []
     : resolveUntrustedSkillDirs(dirs, skillsData.dirs !== undefined, userSkillsDir, projectSkillsDir, context);
 
+  const scriptsData = skillsData.scripts ?? {};
+  const filesData = skillsData.files ?? {};
   return {
     dirs,
     enabled: skillsData.enabled ?? [],
     disabled: skillsData.disabled ?? [],
     untrustedDirs,
+    indexMaxBytes: skillsData.indexMaxBytes ?? DEFAULT_SKILLS_INDEX_MAX_BYTES,
+    scripts: {
+      enabled: scriptsData.enabled ?? false,
+      timeoutMs: scriptsData.timeoutMs ?? DEFAULT_SHELL_TIMEOUT_MS,
+      maxOutputBytes: scriptsData.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES,
+      interpreters: { ...(scriptsData.interpreters ?? {}) },
+      envPassthrough: [...(scriptsData.envPassthrough ?? [])],
+    },
+    files: {
+      maxReadBytes: filesData.maxReadBytes ?? DEFAULT_MAX_READ_BYTES,
+      defaultLimit: filesData.defaultLimit ?? DEFAULT_READ_LIMIT,
+    },
   };
 }
 

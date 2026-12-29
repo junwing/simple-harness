@@ -215,6 +215,18 @@ test('缺失可选配置时补齐内置默认值', (t) => {
     enabled: [],
     disabled: [],
     untrustedDirs: [path.join(ws.project, '.harness', 'skills')],
+    indexMaxBytes: 16_384,
+    scripts: {
+      enabled: false,
+      timeoutMs: 120_000,
+      maxOutputBytes: 131_072,
+      interpreters: {},
+      envPassthrough: [],
+    },
+    files: {
+      maxReadBytes: 262_144,
+      defaultLimit: 1000,
+    },
   });
   assert.equal(config.trustProject, false);
   assert.deepEqual(config.mcp, { servers: {} });

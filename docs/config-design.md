@@ -146,13 +146,25 @@ session:
   storage: memory        # memory | file（file 使用 JSONL 持久化）
   dir: .harness/sessions
 
-# Skills 能力：扫描目录下的 <skill>/SKILL.md 与可选 tools.mjs
+# Skills 能力：按官方 Agent Skills 规范扫描目录下的 <skill>/SKILL.md
+# system prompt 只注入索引卡，正文与 scripts 通过 skill__use / skill__read_file / skill__run_script 获取
 skills:
   dirs:
     - ~/.harness/skills
     - .harness/skills
   enabled: []            # 空数组 = 不启用白名单约束
   disabled: []
+  indexMaxBytes: 16384   # 索引卡总量上限，最大 65536
+  scripts:
+    enabled: false       # 是否允许 skill__run_script；默认 false
+    timeoutMs: 120000    # 默认 120000，最大 600000
+    maxOutputBytes: 131072 # 默认 131072，最大 1048576
+    interpreters:        # 扩展名 → 解释器；.js/.mjs/.sh 内置不可覆盖
+      .py: python3
+    envPassthrough: []   # 按变量名解析透传，不写明文密钥
+  files:
+    maxReadBytes: 262144 # 单文件读取上限，最大 4194304
+    defaultLimit: 1000   # 未传 limit 时的默认行数，最大 2000
 
 # MCP 服务：enabled 为 true 时在装配阶段连接
 mcp:
@@ -177,7 +189,7 @@ mcp:
 
 未知字段一律报 `CONFIG_UNKNOWN_KEY` 并给出字段路径（防止拼写错误被静默吞掉）；结构性错误在单层校验阶段报出，引用类错误在 Resolve 阶段报出。
 
-成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被静默钳成 1 ms）。可信层（用户级、显式 `--config`、受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`），均不阻断启动。
+成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被静默钳成 1 ms）；Skills 字段 `skills.indexMaxBytes` 65536、`skills.scripts.timeoutMs` 600000、`skills.scripts.maxOutputBytes` 1048576、`skills.files.maxReadBytes` 4194304、`skills.files.defaultLimit` 2000。可信层（用户级、显式 `--config`、受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`），均不阻断启动。
 
 ### 3.4 路径、密钥与归一化规则
 
@@ -199,7 +211,7 @@ mcp:
 2. 字面量 `apiKey` 仅允许出现在用户级与本地覆盖层；**受信任的项目级出现 `apiKey` 报 `CONFIG_SECRET_IN_PROJECT`**，从机制上防止误提交；未信任项目 / 本地层（包括仓库内的 `.harness/config.local.yaml`）虽在结构上允许字面量，但会在信任闸门阶段被剥离并告警，避免一行配置阻断启动或静默覆盖用户自身密钥。
 3. 解析顺序：字面量 `apiKey` > `apiKeyEnv` 指向的环境变量 > `HARNESS_API_KEY` 兜底（仅当模型条目未声明前两者时，避免破坏多模型各自密钥）；缺失时报 `CONFIG_SECRET_MISSING`（指明模型 id 与变量名）。
 4. 解析出的密钥仅保存在内存中的 `ResolvedConfig`；提供统一的脱敏序列化用于日志与错误输出，一律显示为 `***`，校验报错不回显该字段的值。
-5. 信任边界：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为仓库可以提交自己的 `config.local.yaml`）在未显式信任时：`models.*` 的 `baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs` 与 `agent.system`（含 profile 覆盖）在合并阶段被移除并告警（可通过 `--trust-project` 或 `HARNESS_TRUST_PROJECT=true` 信任）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；YAML 解析或结构校验失败时丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段：指向不存在 / 不完整模型的 `model` / `profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，均不阻断启动；`session.dir` 不得越出 `projectRoot`（按 `realpath` 比较，拒绝符号链接逃逸），越界回退默认目录并告警；仓库内 `skills.dirs` 整体跳过加载；来自这两层的 MCP 服务标记 `fromProject` 并需信任后才连接。
+5. 信任边界：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为仓库可以提交自己的 `config.local.yaml`）在未显式信任时：`models.*` 的 `baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs` 与 `agent.system`（含 profile 覆盖）在合并阶段被移除并告警（可通过 `--trust-project` 或 `HARNESS_TRUST_PROJECT=true` 信任）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；YAML 解析或结构校验失败时丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段：指向不存在 / 不完整模型的 `model` / `profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，均不阻断启动；`session.dir` 不得越出 `projectRoot`（按 `realpath` 比较，拒绝符号链接逃逸），越界回退默认目录并告警；仓库内 `skills.dirs` 整体跳过加载；`skills.indexMaxBytes`、`skills.scripts` 与 `skills.files`（含 profile 覆盖）在合并阶段被移除并告警，仅 `skills.enabled` / `skills.disabled` 过滤保留；来自这两层的 MCP 服务标记 `fromProject` 并需信任后才连接。
 
 **环境变量覆盖映射**（保持与现有 [cli.ts](../src/cli.ts) 用法兼容）：
 
@@ -253,7 +265,7 @@ src/
 ├── runtime/
 │   └── bootstrap.ts    # Composition Root：ResolvedConfig → Agent / 运行时对象（异步）
 ├── cli.ts              # 基于 node:util.parseArgs 的参数解析 + 调用 bootstrap
-├── skills/             # types.ts / registry.ts / index.ts
+├── skills/             # types.ts / parse.ts / registry.ts / resources.ts / tools.ts / index.ts
 ├── mcp/                # types.ts / protocol.ts / client.ts / stdio.ts / http.ts / manager.ts
 └── index.ts            # 统一导出
 ```
@@ -267,7 +279,7 @@ src/
 | `session/*` | 会话接口与存储实现 | `types.ts`、`errors.ts` |
 | `runtime/bootstrap.ts` | 把 `ResolvedConfig` 装配成 `Agent` 及运行时对象（异步），管理 MCP 生命周期 | 以上全部 |
 | `cli.ts` | 解析 CLI 参数、错误渲染、REPL | `config`、`runtime` |
-| `skills/*` / `mcp/*` | 扩展能力实现与配置消费 | `types.ts`、`tools/registry.ts`、`errors.ts`、`config/types.ts`（skills 额外复用 `config/parser.ts` 解析 frontmatter），不反向依赖 `config` 内部运行时逻辑 |
+| `skills/*` / `mcp/*` | 扩展能力实现与配置消费 | `types.ts`、`tools/registry.ts`、`tools/builtin/workspace.ts`、`tools/builtin/process.ts`、`tools/builtin/text-read.ts`、`errors.ts`、`config/types.ts`（skills 额外复用 `config/parser.ts` 解析 frontmatter），不反向依赖 `config` 内部运行时逻辑 |
 
 关键约束：`config` 模块只产出数据，不 import 任何 Provider / Session / Agent 的运行时代码，保证配置内核可独立单测、可被未来其他入口复用。
 
@@ -283,7 +295,20 @@ export interface ResolvedConfig {
   model: ResolvedModelConfig;       // 含解析后的 apiKey（仅内存）
   agent: ResolvedAgentConfig;       // system/maxSteps/maxTokens/temperature
   session: { storage: 'memory' | 'file'; dir: string }; // dir 已绝对化
-  skills: { dirs: string[]; enabled: string[]; disabled: string[] };
+  skills: {
+    dirs: string[];
+    enabled: string[];
+    disabled: string[];
+    indexMaxBytes: number;
+    scripts: {
+      enabled: boolean;
+      timeoutMs: number;
+      maxOutputBytes: number;
+      interpreters: Record<string, string>;
+      envPassthrough: string[];
+    };
+    files: { maxReadBytes: number; defaultLimit: number };
+  };
   mcp: { servers: Record<string, ResolvedMcpServer> };
   sources: ConfigSourceInfo[];      // 参与加载的文件路径与层级，便于诊断
   warnings: ConfigWarning[];
@@ -341,7 +366,7 @@ export async function createHarnessFromConfig(
 
 1. `ProviderRegistry.create(config.model, deps)` → `Provider`（内置 `openai-compatible` 与 `anthropic`）。
 2. `SessionFactory` 按 `session.storage` 创建 `Session`（`memory` → `InMemorySession`，`file` → `FileSession`）；传入 `sessionId` 时可回放已有文件会话。
-3. `SkillRegistry.load(config.skills)` → 注册 `skill__<name>__<tool>` 工具，并把提示词片段拼到 `agent.system` 之后。
+3. `SkillRegistry.load(config.skills)` → 按官方规范解析 `SKILL.md`，把索引卡提示词片段拼到 `agent.system` 之后，并在至少加载 1 个 Skill 时注册三个全局工具 `skill__use` / `skill__read_file` / `skill__run_script`（不再加载 `tools.mjs`）。
 4. `McpManager.start(config.mcp, tools)` → 按 `enabled` 连接 MCP 服务并注册 `mcp__<serverId>__<tool>`；`required: false` 的失败只告警跳过，`required: true` 失败中止装配并清理已连接服务。
 5. `createAgent({ provider, session, tools, ...config.agent })`。
 6. CLI 只做参数解析与事件渲染，`await` 装配、退出时 `await runtime.close()`（解除 [cli.ts](../src/cli.ts) 对具体 Provider 类的直接依赖）。
@@ -401,12 +426,14 @@ export interface ProviderFactory {
 
 ### 7.2 Skills 能力扩展
 
-- **配置层（已冻结）**：`skills.dirs`（多目录，按层路径规则归一化）、`skills.enabled`（白名单，空 = 不限制）、`skills.disabled`（黑名单，优先生效）。均为数组、遵循整体替换规则，项目层可覆盖用户层。
-- **运行时层**：`SkillRegistry` 扫描 `dirs` 下每个子目录的 `SKILL.md`（可选 YAML frontmatter `name` / `description` + 正文）与可选 `tools.mjs`，产出两类贡献：
-  1. 提示词片段 → 由 bootstrap 拼装进 `agent.system`（基础 system + 启用 skill 的说明）；
-  2. 工具定义 → 转为 `ToolDefinition` 注册到 `ToolRegistry`。
-- **命名与冲突**：skill 工具名统一命名空间 `skill__<name>__<tool>`，与 MCP、内置工具互不冲突；重名 Skill 报 `SKILL_NAME_CONFLICT`，同 Skill 工具重名报 `SKILL_TOOL_CONFLICT`，跨来源重复由 `ToolRegistry` 报错。
-- **隔离原则**：配置加载只校验字段类型与目录路径格式，不要求目录存在（避免换机即报错），目录不存在时静默跳过；读取、frontmatter 解析或 `tools.mjs` 加载失败为装配期告警并跳过该项。`config` 模块不引入 skills 逻辑，`skills` 模块消费 `ResolvedSkillsConfig`，仅复用 `config/parser.ts` 解析 frontmatter。
+- **配置层**：`skills.dirs`（多目录，按层路径规则归一化）、`skills.enabled`（白名单，空 = 不限制）、`skills.disabled`（黑名单，优先生效）遵循数组整体替换；新增 `skills.indexMaxBytes`、`skills.scripts.{enabled,timeoutMs,maxOutputBytes,interpreters,envPassthrough}`、`skills.files.{maxReadBytes,defaultLimit}`。安全与执行相关字段只在可信层（用户级、显式 `--config`、受信任的项目 / 本地层）生效，未信任项目 / 本地层忽略并告警；`interpreters` 键须以 `.` 开头且不得覆盖内置 `.js` / `.mjs` / `.sh`。
+- **解析层**：`src/skills/parse.ts` 纯函数严格按官方规范校验 frontmatter（`name` 为小写字母 / 数字 / 单个连字符分隔，1–64 字符且等于父目录名；`description` 1–1024 字符；`license` / `compatibility` / `metadata` / `allowed-tools` 类型与长度），规范外字段仅告警，违规 Skill 告警并跳过；从 `src/index.ts` 导出供独立包复用。
+- **运行时层**：`SkillRegistry` 扫描 `dirs` 下每个子目录的 `SKILL.md`，产出两类贡献：
+  1. 索引卡提示词片段 → 只含按名称排序的 `name` + `description`，受 `skills.indexMaxBytes` 限制，由 bootstrap 拼装进 `agent.system`；
+  2. 三个全局工具 `skill__use` / `skill__read_file` / `skill__run_script` → 至少加载 1 个 Skill 时一起注册，工具数量不随 Skill 增长。
+- **脚本与模块边界**：`scripts/` 通过共享进程内核（`tools/builtin/process.ts`）在子进程执行，默认关闭，argv 直传不经 Shell，cwd 为 Skill 根目录，stdin 关闭，环境变量白名单 + `envPassthrough`，超时与取消终止进程组；**不加载 `tools.mjs` 或任何 Skill 侧模块**，检测到旧模块只告警 `SKILL_LEGACY_MODULE_IGNORED` 并提示迁移到 `scripts/` 或 MCP。文件读取复用 `tools/builtin/workspace.ts` 路径围栏与 `tools/builtin/text-read.ts` 行式读取。
+- **命名与冲突**：三个工具名为保留名，重名 Skill 报 `SKILL_NAME_CONFLICT`，其余运行期错误使用 `SKILL_*` 稳定错误码；跨来源重复由 `ToolRegistry` 报错。
+- **隔离原则**：配置加载只校验字段类型与目录路径格式，不要求目录存在（避免换机即报错），目录不存在时静默跳过；读取、frontmatter 解析失败为装配期告警并跳过该项。`config` 模块不引入 skills 逻辑，`skills` 模块消费 `ResolvedSkillsConfig`，仅复用 `config/parser.ts` 解析 frontmatter。完整设计见 [agent-skills-native-design-v3.md](./agent-skills-native-design-v3.md)。
 
 ### 7.3 MCP 协议适配
 

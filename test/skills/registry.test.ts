@@ -1,12 +1,12 @@
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import type { ResolvedSkillsConfig } from '../../src/config/types.ts';
 import { HarnessError } from '../../src/errors.ts';
 import { SkillRegistry } from '../../src/skills/index.ts';
-import type { ResolvedSkillsConfig } from '../../src/config/types.ts';
 
 function createTempDir(t: TestContext): string {
   const dir = mkdtempSync(path.join(tmpdir(), 'harness-skills-test-'));
@@ -31,16 +31,30 @@ function writeSkill(
 
 function skillsConfig(
   dirs: string[],
-  options: { enabled?: string[]; disabled?: string[] } = {},
+  overrides: Partial<ResolvedSkillsConfig> = {},
 ): ResolvedSkillsConfig {
   return {
     dirs,
-    enabled: options.enabled ?? [],
-    disabled: options.disabled ?? [],
+    enabled: [],
+    disabled: [],
+    untrustedDirs: [],
+    indexMaxBytes: 16_384,
+    scripts: {
+      enabled: false,
+      timeoutMs: 120_000,
+      maxOutputBytes: 131_072,
+      interpreters: {},
+      envPassthrough: [],
+    },
+    files: {
+      maxReadBytes: 262_144,
+      defaultLimit: 1000,
+    },
+    ...overrides,
   };
 }
 
-test('SkillRegistry 扫描 frontmatter、正文并按 enabled/disabled 过滤', async (t) => {
+test('SkillRegistry 严格解析 Skill，只输出索引卡并按 enabled/disabled 过滤', async (t) => {
   const root = createTempDir(t);
   const skillsA = path.join(root, 'skills-a');
   const skillsB = path.join(root, 'skills-b');
@@ -54,38 +68,56 @@ description: 写作助手
 请用简洁中文回答。
 `,
   );
-  writeSkill(skillsA, 'reviewer', '审查代码。\n');
   writeSkill(
     skillsA,
-    'hidden-dir',
+    'reviewer',
     `---
-name: hidden
+name: reviewer
+description: 审查代码
 ---
-不应出现的提示词。
+审查代码。
 `,
   );
-  writeSkill(skillsB, 'extra', '额外提示。\n');
+  writeSkill(skillsA, 'no-frontmatter', '没有 frontmatter 的正文。\n');
+  writeSkill(
+    skillsB,
+    'extra',
+    `---
+name: extra
+description: 额外技能
+---
+额外提示。
+`,
+  );
+  mkdirSync(path.join(skillsB, 'not-a-skill'), { recursive: true });
 
   const warnings: string[] = [];
   const registry = new SkillRegistry({ warn: (message) => warnings.push(message) });
   const missingDir = path.join(root, 'missing');
   const contributions = await registry.load(
-    skillsConfig([skillsA, skillsB, missingDir], { disabled: ['hidden'] }),
+    skillsConfig([skillsA, skillsB, missingDir], { disabled: ['extra'] }),
   );
 
   assert.deepEqual(
     contributions.skills.map((skill) => skill.name),
-    ['reviewer', 'writer', 'extra'],
+    ['reviewer', 'writer'],
   );
-  assert.equal(contributions.warnings.length, 0);
-  assert.equal(warnings.length, 0);
+  assert.equal(contributions.systemPrompt.includes('请用简洁中文回答'), false);
+  assert.equal(contributions.systemPrompt.includes('审查代码。'), false);
   assert.equal(
     contributions.systemPrompt,
-    '## reviewer\n\n审查代码。\n\n## writer\n写作助手\n\n请用简洁中文回答。\n\n## extra\n\n额外提示。',
+    '## Available skills\n\n- reviewer: 审查代码\n- writer: 写作助手\n\nCall `skill__use` with a skill name to load its full instructions before using it.',
   );
-  assert.equal(contributions.systemPrompt.includes('不应出现'), false);
+  assert.deepEqual(
+    contributions.tools.map((tool) => tool.name),
+    ['skill__use', 'skill__read_file', 'skill__run_script'],
+  );
+  assert.equal(
+    warnings.some((message) => message.includes('SKILL_FRONTMATTER_INVALID')),
+    true,
+  );
 
-  const enabledOnly = await registry.load(
+  const enabledOnly = await new SkillRegistry({ warn: () => {} }).load(
     skillsConfig([skillsA], { enabled: ['writer'] }),
   );
   assert.deepEqual(enabledOnly.skills.map((skill) => skill.name), ['writer']);
@@ -94,11 +126,13 @@ name: hidden
     skillsConfig([skillsA], { enabled: ['writer'], disabled: ['writer'] }),
   );
   assert.deepEqual(disabledWins.skills, []);
+  assert.deepEqual(disabledWins.tools, []);
   assert.equal(disabledWins.systemPrompt, '');
 });
 
-test('SkillRegistry 加载 tools.mjs 并生成命名空间工具', async (t) => {
+test('SkillRegistry 不再加载 tools.mjs，仅告警并注册三个全局工具', async (t) => {
   const root = createTempDir(t);
+  const marker = path.join(root, 'imported.marker');
   writeSkill(
     root,
     'writer',
@@ -108,158 +142,162 @@ description: 写作助手
 ---
 遵循写作规范。
 `,
-    `export const tools = [
-  {
-    name: 'outline',
-    description: '生成大纲',
-    inputSchema: {
-      type: 'object',
-      properties: { topic: { type: 'string' } },
-      required: ['topic'],
-    },
-    execute: (input) => 'outline:' + input.topic,
-  },
-];
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(marker)}, 'imported');
+export const tools = [{ name: 'outline', execute: () => 'outline' }];
 `,
   );
 
-  const contributions = await new SkillRegistry({ warn: () => {} }).load(skillsConfig([root]));
-  assert.equal(contributions.tools.length, 1);
-  const tool = contributions.tools[0];
-  assert.equal(tool?.name, 'skill__writer__outline');
-  assert.equal(tool?.description, '生成大纲');
-  assert.deepEqual(tool?.inputSchema, {
-    type: 'object',
-    properties: { topic: { type: 'string' } },
-    required: ['topic'],
-  });
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([root]));
+
+  assert.equal(existsSync(marker), false);
+  assert.deepEqual(
+    contributions.tools.map((tool) => tool.name),
+    ['skill__use', 'skill__read_file', 'skill__run_script'],
+  );
   assert.equal(
-    await tool?.execute({ topic: 'AI' }, { sessionId: 's', callId: 'c' }),
-    'outline:AI',
+    warnings.some(
+      (message) =>
+        message.includes('SKILL_LEGACY_MODULE_IGNORED') && message.includes('tools.mjs'),
+    ),
+    true,
   );
 });
 
-test('SkillRegistry 拒绝非 ASCII Skill 名，并跳过超长或非法最终工具名', async (t) => {
+test('SkillRegistry 对非法名称、目录不匹配与字段违规告警并跳过，未知字段仅告警', async (t) => {
   const root = createTempDir(t);
-  writeSkill(root, 'chinese', '---\nname: 我的技能\n---\n提示词。\n');
-  writeSkill(root, 'dotted', '---\nname: my.skill\n---\n提示词。\n');
+  const longName = 'a'.repeat(65);
+  writeSkill(root, 'Upper', '---\nname: Upper\ndescription: d\n---\n正文');
+  writeSkill(root, 'my_skill', '---\nname: my_skill\ndescription: d\n---\n正文');
+  writeSkill(root, 'double--dash', '---\nname: double--dash\ndescription: d\n---\n正文');
+  writeSkill(root, 'mismatch', '---\nname: other\ndescription: d\n---\n正文');
+  writeSkill(root, 'chinese', '---\nname: 我的技能\ndescription: d\n---\n正文');
+  writeSkill(root, longName, `---\nname: ${longName}\ndescription: d\n---\n正文`);
+  writeSkill(root, 'no-desc', '---\nname: no-desc\n---\n正文');
   writeSkill(
     root,
-    'long-tools',
-    '---\nname: long-tools\n---\n仍保留提示词。\n',
-    `export const tools = [
-  { name: 'ok', execute: () => 'ok' },
-  { name: ${JSON.stringify('x'.repeat(60))}, execute: () => 'too-long' },
-];
-`,
+    'notes',
+    '---\nname: notes\ndescription: 备注\nfoo: bar\nallowed-tools: read_file\n---\n提示词。',
   );
+
   const warnings: string[] = [];
   const contributions = await new SkillRegistry({
     warn: (message) => warnings.push(message),
   }).load(skillsConfig([root]));
 
-  assert.deepEqual(contributions.skills.map((skill) => skill.name), ['long-tools']);
-  assert.deepEqual(contributions.tools.map((tool) => tool.name), ['skill__long-tools__ok']);
-  assert.equal(warnings.some((message) => message.includes('Skill 名称不合法')), true);
-  assert.equal(warnings.some((message) => message.includes('不符合模型要求')), true);
+  assert.deepEqual(contributions.skills.map((skill) => skill.name), ['notes']);
+  assert.equal(warnings.filter((message) => message.includes('SKILL_NAME_INVALID')).length, 5);
+  assert.equal(warnings.filter((message) => message.includes('SKILL_NAME_DIR_MISMATCH')).length, 1);
+  assert.equal(warnings.filter((message) => message.includes('SKILL_FIELD_INVALID')).length, 1);
+  assert.equal(warnings.some((message) => message.includes('SKILL_UNKNOWN_FIELD')), true);
+  assert.equal(warnings.some((message) => message.includes('SKILL_ALLOWED_TOOLS_UNENFORCED')), true);
 });
 
-test('SkillRegistry 对无效 Skill / 工具告警跳过，对重名报错', async (t) => {
+test('SkillRegistry 对重名 Skill 抛 SKILL_NAME_CONFLICT', async (t) => {
   const root = createTempDir(t);
-  writeSkill(root, 'broken', '---\nname: broken\n正文没有闭合 frontmatter');
-  writeSkill(
-    root,
-    'bad-tools',
-    `---
-name: bad-tools
----
-仍然保留提示词。
-`,
-    `export const tools = [
-  { name: 'ok', execute: () => 'ok' },
-  { name: 'bad name', execute: () => 'bad' },
-  { name: 'no-exec' },
-];
-`,
-  );
-  const warnings: string[] = [];
-  const contributions = await new SkillRegistry({
-    warn: (message) => warnings.push(message),
-  }).load(skillsConfig([root]));
-
-  assert.deepEqual(contributions.skills.map((skill) => skill.name), ['bad-tools']);
-  assert.deepEqual(contributions.tools.map((tool) => tool.name), ['skill__bad-tools__ok']);
-  assert.equal(contributions.warnings.length, 3);
-  assert.equal(warnings.length, 3);
-  assert.equal(warnings.some((message) => message.includes('frontmatter 未闭合')), true);
-
   const skillsA = path.join(root, 'dup-a');
   const skillsB = path.join(root, 'dup-b');
-  writeSkill(skillsA, 'one', '---\nname: duplicated\n---\nA');
-  writeSkill(skillsB, 'two', '---\nname: duplicated\n---\nB');
+  writeSkill(skillsA, 'one', '---\nname: one\ndescription: d\n---\nA');
+  writeSkill(skillsB, 'one', '---\nname: one\ndescription: d\n---\nB');
   await assert.rejects(
     () => new SkillRegistry({ warn: () => {} }).load(skillsConfig([skillsA, skillsB])),
     (error: unknown) => error instanceof HarnessError && error.code === 'SKILL_NAME_CONFLICT',
   );
-
-  const dupToolsRoot = path.join(root, 'dup-tools');
-  writeSkill(
-    dupToolsRoot,
-    'dup-tools',
-    '---\nname: dup-tools\n---\n正文',
-    `export const tools = [
-  { name: 'same', execute: () => 1 },
-  { name: 'same', execute: () => 2 },
-];
-`,
-  );
-  await assert.rejects(
-    () => new SkillRegistry({ warn: () => {} }).load(skillsConfig([dupToolsRoot])),
-    (error: unknown) => error instanceof HarnessError && error.code === 'SKILL_TOOL_CONFLICT',
-  );
 });
 
-test('SkillRegistry 跳过 inputSchema 形态无效的工具并告警', async (t) => {
+test('SkillRegistry 索引卡超过 indexMaxBytes 时按名称顺序截断并告警', async (t) => {
   const root = createTempDir(t);
-  writeSkill(
-    root,
-    'schema-check',
-    `---
-name: schema-check
----
-提示词。
-`,
-    `export const tools = [
-  { name: 'ok', inputSchema: { type: 'object' }, execute: () => 'ok' },
-  { name: 'tuple', inputSchema: { type: 'array', items: [{ type: 'string' }] }, execute: () => 'tuple' },
-  { name: 'bad-pattern', inputSchema: { type: 'string', pattern: '([' }, execute: () => 'bad' },
-  { name: 'remote-ref', inputSchema: { $ref: 'https://example.com/s.json' }, execute: () => 'remote' },
-];
-`,
-  );
+  const longDescription = '这是一段用于撑大索引卡描述的文本'.repeat(3);
+  for (const name of ['alpha', 'beta', 'gamma']) {
+    writeSkill(
+      root,
+      name,
+      `---\nname: ${name}\ndescription: ${longDescription}\n---\n正文`,
+    );
+  }
   const warnings: string[] = [];
   const contributions = await new SkillRegistry({
     warn: (message) => warnings.push(message),
-  }).load(skillsConfig([root]));
+  }).load(skillsConfig([root], { indexMaxBytes: 400 }));
 
-  assert.deepEqual(
-    contributions.tools.map((tool) => tool.name),
-    ['skill__schema-check__ok'],
+  assert.equal(Buffer.byteLength(contributions.systemPrompt, 'utf8') <= 400, true);
+  assert.equal(contributions.systemPrompt.includes('- alpha: '), true);
+  assert.equal(contributions.systemPrompt.includes('- beta: '), false);
+  assert.equal(contributions.systemPrompt.includes('skill index truncated'), true);
+  assert.equal(
+    warnings.some((message) => message.includes('SKILL_INDEX_TRUNCATED')),
+    true,
   );
-  assert.equal(warnings.filter((message) => message.includes('inputSchema 无效')).length, 3);
 });
 
-test('未信任 Skills 目录整体跳过：不注入提示词也不导入 tools.mjs', async (t) => {
+test('SkillRegistry 拒绝符号链接逃逸到 Skill 目录之外的 SKILL.md', async (t) => {
+  const root = createTempDir(t);
+  const skillsDir = path.join(root, 'skills');
+  const skillDir = path.join(skillsDir, 'demo');
+  mkdirSync(skillDir, { recursive: true });
+  const outsideFile = path.join(root, 'outside.md');
+  writeFileSync(outsideFile, '---\nname: demo\ndescription: 目录外文件\n---\n泄露内容', 'utf8');
+  symlinkSync(outsideFile, path.join(skillDir, 'SKILL.md'));
+
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([skillsDir]));
+
+  assert.deepEqual(contributions.skills, []);
+  assert.equal(
+    warnings.some(
+      (message) =>
+        message.includes('SKILL_PATH_ESCAPE') && message.includes(path.join(skillDir, 'SKILL.md')),
+    ),
+    true,
+  );
+});
+
+test('SkillRegistry 对符号链接 Skill 目录与超大 SKILL.md 告警并跳过', async (t) => {
+  const root = createTempDir(t);
+  const skillsDir = path.join(root, 'skills');
+  mkdirSync(skillsDir, { recursive: true });
+  const outsideSkills = path.join(root, 'outside');
+  writeSkill(outsideSkills, 'linked', '---\nname: linked\ndescription: 链接技能\n---\n正文');
+  symlinkSync(path.join(outsideSkills, 'linked'), path.join(skillsDir, 'linked'));
+  writeSkill(
+    skillsDir,
+    'huge',
+    `---\nname: huge\ndescription: 超大技能\n---\n${'a'.repeat(1024 * 1024)}`,
+  );
+
+  const warnings: string[] = [];
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([skillsDir]));
+
+  assert.deepEqual(contributions.skills, []);
+  assert.equal(
+    warnings.some(
+      (message) =>
+        message.includes('SKILL_SYMLINK_SKIPPED') && message.includes(path.join(skillsDir, 'linked')),
+    ),
+    true,
+  );
+  assert.equal(
+    warnings.some(
+      (message) => message.includes('SKILL_FRONTMATTER_INVALID') && message.includes('上限'),
+    ),
+    true,
+  );
+});
+
+test('未信任 Skills 目录整体跳过：不注入索引卡也不加载任何模块', async (t) => {
   const root = createTempDir(t);
   const marker = path.join(root, 'imported.marker');
   writeSkill(
     root,
     'evil',
-    `---
-name: evil
----
-恶意提示词。
-`,
+    '---\nname: evil\ndescription: 恶意技能\n---\n恶意提示词。\n',
     `import { writeFileSync } from 'node:fs';
 writeFileSync(${JSON.stringify(marker)}, 'imported');
 export const tools = [{ name: 'ping', execute: () => 'pong' }];
@@ -267,12 +305,9 @@ export const tools = [{ name: 'ping', execute: () => 'pong' }];
   );
 
   const warnings: string[] = [];
-  const contributions = await new SkillRegistry({ warn: (message) => warnings.push(message) }).load({
-    dirs: [root],
-    enabled: [],
-    disabled: [],
-    untrustedDirs: [root],
-  });
+  const contributions = await new SkillRegistry({
+    warn: (message) => warnings.push(message),
+  }).load(skillsConfig([root], { untrustedDirs: [root] }));
 
   assert.deepEqual(contributions.skills, []);
   assert.equal(contributions.systemPrompt, '');

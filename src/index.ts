@@ -76,10 +76,14 @@ export type {
   StdioTransportOptions,
 } from './mcp/index.ts';
 
-export { SkillRegistry } from './skills/index.ts';
+export { SkillRegistry, parseSkillMarkdown } from './skills/index.ts';
 export type {
+  ParseSkillResult,
+  ParsedSkillDocument,
   SkillContributions,
   SkillDefinition,
+  SkillDiagnostic,
+  SkillMetadata,
   SkillRegistryOptions,
 } from './skills/index.ts';
 

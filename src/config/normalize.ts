@@ -15,6 +15,8 @@ import type {
   SessionConfig,
   ShellToolsConfig,
   SkillsConfig,
+  SkillsFilesConfig,
+  SkillsScriptsConfig,
   ToolsConfig,
 } from './types.ts';
 
@@ -45,7 +47,18 @@ const MODEL_KEYS = [
 ] as const;
 const AGENT_KEYS = ['system', 'maxSteps', 'maxTokens', 'temperature'] as const;
 const SESSION_KEYS = ['storage', 'dir'] as const;
-const SKILLS_KEYS = ['dirs', 'enabled', 'disabled'] as const;
+const SKILLS_KEYS = ['dirs', 'enabled', 'disabled', 'indexMaxBytes', 'scripts', 'files'] as const;
+const SKILLS_SCRIPTS_KEYS = [
+  'enabled',
+  'timeoutMs',
+  'maxOutputBytes',
+  'interpreters',
+  'envPassthrough',
+] as const;
+const SKILLS_FILES_KEYS = ['maxReadBytes', 'defaultLimit'] as const;
+/** 内置脚本扩展名解释器映射不可被配置覆盖。 */
+const BUILTIN_SCRIPT_EXTENSIONS = new Set(['.js', '.mjs', '.sh']);
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const MCP_KEYS = ['servers'] as const;
 const MCP_SERVER_KEYS = [
   'transport',
@@ -114,6 +127,28 @@ const SKILLS_SCHEMA: JsonSchema = {
     dirs: { type: 'array', items: { type: 'string' } },
     enabled: { type: 'array', items: { type: 'string' } },
     disabled: { type: 'array', items: { type: 'string' } },
+    indexMaxBytes: { type: 'integer' },
+    scripts: { type: 'object' },
+    files: { type: 'object' },
+  },
+};
+
+const SKILLS_SCRIPTS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    timeoutMs: { type: 'integer' },
+    maxOutputBytes: { type: 'integer' },
+    interpreters: { type: 'object' },
+    envPassthrough: { type: 'array', items: { type: 'string' } },
+  },
+};
+
+const SKILLS_FILES_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    maxReadBytes: { type: 'integer' },
+    defaultLimit: { type: 'integer' },
   },
 };
 
@@ -428,6 +463,133 @@ function normalizeSkills(
   }
   if (value.disabled !== undefined) {
     result.disabled = takeNonEmptyStringArray(layer, `${fieldPath}.disabled`, value.disabled);
+  }
+  if (value.indexMaxBytes !== undefined) {
+    result.indexMaxBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.indexMaxBytes`,
+      value.indexMaxBytes,
+    );
+  }
+  if (value.scripts !== undefined) {
+    result.scripts = normalizeSkillsScripts(layer, `${fieldPath}.scripts`, value.scripts);
+  }
+  if (value.files !== undefined) {
+    result.files = normalizeSkillsFiles(layer, `${fieldPath}.files`, value.files);
+  }
+  return result;
+}
+
+function normalizeSkillsScripts(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): SkillsScriptsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'skills.scripts 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, SKILLS_SCRIPTS_KEYS);
+  assertSchema(layer, fieldPath, SKILLS_SCRIPTS_SCHEMA, value);
+
+  const result: SkillsScriptsConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.timeoutMs !== undefined) {
+    result.timeoutMs = takePositiveInteger(layer, `${fieldPath}.timeoutMs`, value.timeoutMs);
+  }
+  if (value.maxOutputBytes !== undefined) {
+    result.maxOutputBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.maxOutputBytes`,
+      value.maxOutputBytes,
+    );
+  }
+  if (value.interpreters !== undefined) {
+    result.interpreters = takeInterpreterMap(layer, `${fieldPath}.interpreters`, value.interpreters);
+  }
+  if (value.envPassthrough !== undefined) {
+    result.envPassthrough = takeEnvNameArray(
+      layer,
+      `${fieldPath}.envPassthrough`,
+      value.envPassthrough,
+    );
+  }
+  return result;
+}
+
+function normalizeSkillsFiles(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): SkillsFilesConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'skills.files 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, SKILLS_FILES_KEYS);
+  assertSchema(layer, fieldPath, SKILLS_FILES_SCHEMA, value);
+
+  const result: SkillsFilesConfig = {};
+  if (value.maxReadBytes !== undefined) {
+    result.maxReadBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.maxReadBytes`,
+      value.maxReadBytes,
+    );
+  }
+  if (value.defaultLimit !== undefined) {
+    result.defaultLimit = takePositiveInteger(
+      layer,
+      `${fieldPath}.defaultLimit`,
+      value.defaultLimit,
+    );
+  }
+  return result;
+}
+
+function takeInterpreterMap(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): Record<string, string> {
+  if (!isRecord(value)) {
+    fail(layer, '必须是扩展名到解释器的对象映射', { fieldPath });
+  }
+  const result: Record<string, string> = {};
+  for (const [rawKey, rawValue] of Object.entries(value)) {
+    const key = rawKey.trim().toLowerCase();
+    if (!key.startsWith('.') || key.length < 2) {
+      fail(layer, '解释器键必须是以 . 开头的扩展名', {
+        fieldPath: `${fieldPath}.${rawKey}`,
+      });
+    }
+    if (BUILTIN_SCRIPT_EXTENSIONS.has(key)) {
+      fail(layer, `内置扩展名 ${key} 的解释器映射不可覆盖`, {
+        fieldPath: `${fieldPath}.${rawKey}`,
+      });
+    }
+    if (Object.hasOwn(result, key)) {
+      fail(layer, `解释器扩展名 "${key}" 重复`, { fieldPath: `${fieldPath}.${rawKey}` });
+    }
+    result[key] = takeNonEmptyString(layer, `${fieldPath}.${rawKey}`, rawValue);
+  }
+  return result;
+}
+
+function takeEnvNameArray(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): string[] {
+  const names = takeNonEmptyStringArray(layer, fieldPath, value);
+  const result: string[] = [];
+  for (const [index, name] of names.entries()) {
+    if (!ENV_NAME_PATTERN.test(name)) {
+      fail(layer, '必须是合法的环境变量名', { fieldPath: `${fieldPath}[${index}]` });
+    }
+    if (!result.includes(name)) {
+      result.push(name);
+    }
   }
   return result;
 }

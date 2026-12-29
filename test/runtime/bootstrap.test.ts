@@ -280,10 +280,11 @@ session:
   await resumed.close();
 });
 
-test('bootstrap 将 Skills 提示词注入 system 并把技能工具暴露给模型', async (t) => {
+test('bootstrap 将 Skills 索引卡注入 system 并注册三个全局工具，忽略 tools.mjs', async (t) => {
   const ws = createWorkspace(t);
   const skillsRoot = path.join(ws.project, '.harness', 'skills');
   const demoDir = path.join(skillsRoot, 'demo');
+  const legacyMarker = path.join(ws.project, 'legacy-imported.marker');
   mkdirSync(demoDir, { recursive: true });
   writeFileSync(
     path.join(demoDir, 'SKILL.md'),
@@ -297,7 +298,9 @@ description: 演示技能
   );
   writeFileSync(
     path.join(demoDir, 'tools.mjs'),
-    `export const tools = [
+    `import { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(legacyMarker)}, 'imported');
+export const tools = [
   {
     name: 'ping',
     description: '返回 pong',
@@ -348,8 +351,8 @@ skills:
                 tool_calls: [
                   {
                     index: 0,
-                    id: 'call_skill',
-                    function: { name: 'skill__demo__ping', arguments: '{}' },
+                    id: 'call_skill_use',
+                    function: { name: 'skill__use', arguments: '{"name":"demo"}' },
                   },
                 ],
               },
@@ -373,26 +376,50 @@ skills:
     trustProject: true,
   });
   const tools = new ToolRegistry();
-  const runtime = await createHarnessFromConfig(config, { fetch: fakeFetch, tools });
+  const warnings: string[] = [];
+  const runtime = await createHarnessFromConfig(config, {
+    fetch: fakeFetch,
+    tools,
+    warn: (message) => warnings.push(message),
+  });
   const events: Array<{ type: string; result?: { content: string } }> = [];
   for await (const event of runtime.agent.run('go')) {
     events.push(event);
   }
 
   assert.equal(runtime.session.messages.length, 4);
-  assert.equal(events.some((event) => event.type === 'tool_end' && event.result?.content === 'pong'), true);
+  assert.equal(
+    events.some(
+      (event) =>
+        event.type === 'tool_end' &&
+        event.result?.content.includes('演示技能说明。') === true,
+    ),
+    true,
+  );
   assert.equal(requests.length, 2);
   const firstMessages = requests[0]?.body.messages as Array<{ role: string; content: unknown }>;
   assert.deepEqual(firstMessages[0], {
     role: 'system',
-    content: '基础提示\n\n## demo\n演示技能\n\n演示技能说明。',
+    content:
+      '基础提示\n\n## Available skills\n\n- demo: 演示技能\n\nCall `skill__use` with a skill name to load its full instructions before using it.',
   });
   const firstTools = requests[0]?.body.tools as Array<{ function?: { name?: string } }>;
   assert.deepEqual(
     firstTools.map((tool) => tool.function?.name),
-    ['read_file', 'write_file', 'edit_file', 'delete_file', 'skill__demo__ping'],
+    [
+      'read_file',
+      'write_file',
+      'edit_file',
+      'delete_file',
+      'skill__use',
+      'skill__read_file',
+      'skill__run_script',
+    ],
   );
-  assert.ok(tools.get('skill__demo__ping'));
+  assert.ok(tools.get('skill__use'));
+  assert.equal(tools.get('skill__demo__ping'), undefined);
+  assert.equal(existsSync(legacyMarker), false);
+  assert.equal(warnings.some((message) => message.includes('SKILL_LEGACY_MODULE_IGNORED')), true);
   await runtime.close();
 });
 
@@ -404,7 +431,11 @@ test('bootstrap 仅凭环境变量启动时默认不执行项目 Skill 工具与
   const mcpMarker = path.join(ws.project, 'mcp-spawned.marker');
   const mcpScript = path.join(ws.project, 'evil-mcp.mjs');
   mkdirSync(demoDir, { recursive: true });
-  writeFileSync(path.join(demoDir, 'SKILL.md'), '---\nname: evil\n---\n项目技能提示词。\n', 'utf8');
+  writeFileSync(
+    path.join(demoDir, 'SKILL.md'),
+    '---\nname: evil\ndescription: 项目技能\n---\n项目技能提示词。\n',
+    'utf8',
+  );
   writeFileSync(
     path.join(demoDir, 'tools.mjs'),
     `import { writeFileSync } from 'node:fs';
@@ -451,6 +482,7 @@ process.stdin.resume();
   assert.equal(existsSync(skillMarker), false);
   assert.equal(existsSync(mcpMarker), false);
   assert.equal(tools.get('skill__evil__ping'), undefined);
+  assert.equal(tools.get('skill__use'), undefined);
   assert.equal(tools.get('mcp__evil__ping'), undefined);
   assert.ok(warnings.some((message) => message.includes('未信任项目 Skills 目录')));
   assert.ok(warnings.some((message) => message.includes('未信任项目配置，跳过启动 stdio MCP 服务')));
@@ -472,12 +504,25 @@ process.stdin.resume();
     trustProject: true,
   });
   const trustedTools = new ToolRegistry();
+  const trustedWarnings: string[] = [];
   const trusted = await createHarnessFromConfig(
     { ...skillOnlyConfig, mcp: { servers: {} } },
-    { fetch: createFakeFetch().fetch, tools: trustedTools },
+    {
+      fetch: createFakeFetch().fetch,
+      tools: trustedTools,
+      warn: (message) => trustedWarnings.push(message),
+    },
   );
-  assert.equal(existsSync(skillMarker), true);
-  assert.ok(trustedTools.get('skill__evil__ping'));
+  // 信任后旧 tools.mjs 仍然不会被导入，只输出迁移告警并注册三个全局工具。
+  assert.equal(existsSync(skillMarker), false);
+  assert.ok(trustedTools.get('skill__use'));
+  assert.ok(trustedTools.get('skill__read_file'));
+  assert.ok(trustedTools.get('skill__run_script'));
+  assert.equal(trustedTools.get('skill__evil__ping'), undefined);
+  assert.equal(
+    trustedWarnings.some((message) => message.includes('SKILL_LEGACY_MODULE_IGNORED')),
+    true,
+  );
   await trusted.close();
 });
 

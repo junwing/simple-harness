@@ -65,7 +65,7 @@ CLI 选项：
 | `--profile <name>` | 选择 profile（切换模型与运行时参数） |
 | `--model <id>` | 指定模型定义 id |
 | `--session <id>` | 续接已有文件会话（需 `session.storage: file`；不传则新建） |
-| `--trust-project` | 信任项目配置中的 Skill 工具模块、MCP 服务与模型连接设置 |
+| `--trust-project` | 信任项目配置中的 Skills 安全配置、MCP 服务与模型连接设置 |
 | `-h, --help` | 显示用法 |
 
 不使用配置文件时仍兼容环境变量：
@@ -80,7 +80,7 @@ pnpm start
 
 其他环境变量：`HARNESS_CONFIG`（等价 `--config`）、`HARNESS_PROFILE`（选择 profile）、`HARNESS_TRUST_PROJECT=true`（等价 `--trust-project`）；`HARNESS_BASE_URL` / `HARNESS_MODEL` 覆盖最终所选模型的连接信息。已配置模型时，`HARNESS_API_KEY` 仅在模型条目未声明 `apiKey` / `apiKeyEnv` 时兜底。
 
-项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`tools` 整段忽略并告警（仓库配置不能开启 Shell 或修改工作区）；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未信任层塞入的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动（残缺模型不参与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；与已有 MCP 服务冲突的未信任条目整条忽略，保留用户服务）；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；`skills.dirs` 整体跳过（不注入提示词、不导入 `tools.mjs`）；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
+项目级配置默认受信任闸门保护：仓库内 `.harness/config.yaml` 与 `.harness/config.local.yaml` 同等对待（本地覆盖文件也可能被第三方仓库提交），未信任时：项目 / 本地层指定的模型连接与调参字段（`baseUrl` / `apiKeyEnv` / 字面量 `apiKey` / `maxTokensField` / `timeoutMs` / `maxRetries` / `retryBaseDelayMs` / `streamIdleTimeoutMs`）与 `agent.system`（含 profile 覆盖）会被忽略并告警；`tools` 整段忽略并告警（仓库配置不能开启 Shell 或修改工作区）；`agent.maxSteps` / `maxTokens` 越界会被忽略并告警；YAML 解析或结构校验失败只丢弃该层并告警，不阻断启动；resolve / profile 阶段指向不存在条目的 `model` / `defaultProfile` / `profiles.*.model`、未信任层塞入的残缺模型与非法 MCP 服务均忽略并告警，不阻断启动（残缺模型不参与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；与已有 MCP 服务冲突的未信任条目整条忽略，保留用户服务）；受这两层配置影响的 stdio / HTTP MCP 服务不会连接；项目 / 本地层指定的 `skills.dirs` 整体跳过（不注入索引卡、不注册技能工具）；`skills.indexMaxBytes`、`skills.scripts` 与 `skills.files`（含 profile 内覆盖）忽略并告警，仅 `skills.enabled` / `skills.disabled` 过滤仍生效；`session.dir` 不得通过相对路径或符号链接指向项目目录之外（越界回退默认目录）。只有在确认仓库可信后，通过 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或库调用传入 `trustProject: true` 才会生效；项目 YAML 自身无法声明信任。用户级配置与显式 `--config` 不受此限制。
 
 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000，模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 的 32 位上限，避免被钳成 1 ms）。可信层超限时截断并告警；未信任项目 / 本地层超限时忽略并告警，均不阻断启动。
 
@@ -110,38 +110,52 @@ session:
 
 ### Skills
 
-`skills.dirs` 下的每个子目录可放置 `SKILL.md` 与可选 `tools.mjs`：
+原生支持 [Agent Skills 规范](https://agentskills.io/specification)：`skills.dirs` 下的每个子目录是一个 Skill，必需 `SKILL.md`，可选 `scripts/`（可执行脚本）、`references/`（按需阅读的参考资料）、`assets/`（模板 / 图片等素材）以及其他附加文件：
 
 ```text
 .harness/skills/demo/
 ├── SKILL.md
-└── tools.mjs
+├── scripts/
+│   └── extract.mjs
+├── references/
+│   └── guide.md
+└── assets/
+    └── template.txt
 ```
 
 ```markdown
 ---
 name: demo
-description: 演示技能
+description: 演示技能，说明做什么与何时使用
 ---
-这里写注入到系统提示词中的技能说明。
+这里写技能的使用说明；系统提示词中不会出现这段正文，而是通过 skill__use 按需读取。
 ```
 
-```js
-export const tools = [
-  {
-    name: 'ping',
-    description: '返回 pong',
-    inputSchema: { type: 'object' },
-    execute: () => 'pong',
-  },
-];
-```
+- **解析与校验**：frontmatter 必须包含 `name`（小写字母 / 数字 / 单个连字符分隔，1–64 字符，且必须等于父目录名）与 `description`（1–1024 字符）；可选 `license`、`compatibility`、`metadata`、`allowed-tools`（实验字段，仅展示不强制）。规范外字段只告警；非法 Skill 告警并跳过，不做降级加载。解析纯函数 `parseSkillMarkdown` 从 `src/index.ts` 导出。
+- **渐进披露**：`system prompt` 只追加按名称排序的索引卡（`name` + `description`），受 `skills.indexMaxBytes` 限制（默认 16384，上限 65536），超限截断并告警；`SKILL.md` 正文与资源通过工具按需获取。
+- **三个全局工具**（至少加载 1 个 Skill 时一起注册，名称恒定；这三个名字为保留工具名）：
 
-- `SKILL.md` 的 frontmatter 与正文会被解析为提示词片段，追加到 `agent.system` 基础提示之后。
-- `tools.mjs` 导出数组（`export const tools` 或 `export default`），工具以 `skill__<name>__<tool>` 命名注册。Skill 名需为 ASCII（字母开头，仅含字母、数字、`_`、`-`），最终工具名须满足 `^[a-zA-Z0-9_-]{1,64}$`，`inputSchema` 需通过注册期形态自检（元组 `items`、无法解析 / 成环的 `$ref`、非法 `pattern`、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等），不满足会告警跳过该工具。
-- `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 或重复工具在装配阶段报错。
-- 仓库内 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目 / 本地层配置的 `skills.dirs`）未显式信任时整体跳过加载（不注入 `SKILL.md` 提示词，也不导入 `tools.mjs`）；用户目录不受限制。
-- 目录不存在会静默跳过，解析或加载失败以告警方式跳过该项。
+  | 工具 | 说明 |
+  | --- | --- |
+  | `skill__use` | 返回 `SKILL.md` 正文、元数据、`allowed-tools` 与资源清单（根目录直接子项 + `scripts/` `references/` `assets/` 直接文件，二进制标注；超过 8 MB 的文件跳过扫描，标注 `binary` + `unscanned`）；正文过长截断并提示分段读取 |
+  | `skill__read_file` | 按 Skill 根目录相对路径读取文本文件（支持 `offset` / `limit`，未传 limit 用 `skills.files.defaultLimit`）；拒绝 `..`、绝对路径、符号链接逃逸、兄弟前缀目录、目录、二进制与超限文件；`SKILL.md` 豁免大小上限，保证 `skill__use` 截断后的分段回读可用 |
+  | `skill__run_script` | 执行 `scripts/` 下的相对脚本；默认关闭，需在可信配置启用 `skills.scripts.enabled: true`；argv 直传不经 Shell，cwd 为 Skill 根目录，stdin 关闭，环境变量基础白名单 + `envPassthrough` 变量名，超时与取消终止整个进程组 |
+
+- **脚本解释器**：`.js` / `.mjs` 使用当前 Node，`.sh` 使用 POSIX shell（与 `run_shell` 相同规则）；其他扩展名必须在可信配置 `skills.scripts.interpreters` 登记（如 `.py: python3`），未登记报 `SKILL_INTERPRETER_NOT_REGISTERED`；内置扩展名不可覆盖。
+- **不再加载任何 Skill 侧模块**：`tools.mjs` 已彻底移除，检测到只输出 `SKILL_LEGACY_MODULE_IGNORED` 告警并忽略；需要执行能力请迁到 `scripts/`（配合脚本开关），需要强类型工具或远程能力请做成 MCP 服务通过 `mcp.servers` 接入。
+- `skills.enabled` 为白名单（空表示不限制），`skills.disabled` 优先生效；重名 Skill 在装配阶段报 `SKILL_NAME_CONFLICT`。
+- 仓库内 Skills 目录（默认 `<projectRoot>/.harness/skills` 或项目 / 本地层配置的 `skills.dirs`）未显式信任时整体跳过加载；`skills.indexMaxBytes` / `skills.scripts` / `skills.files` 同样只在可信层生效，未信任层忽略并告警，但 `enabled` / `disabled` 过滤仍生效。用户目录、显式 `--config` 与信任后的项目层不受限制。
+- 目录不存在会静默跳过；`SKILL.md` 缺失或解析失败以告警方式跳过该项；`SKILL.md` 读取前经 realpath 校验必须落在 Skill 目录内，符号链接逃逸告警 `SKILL_PATH_ESCAPE` 并跳过；根目录下指向目录的符号链接跳过并告警 `SKILL_SYMLINK_SKIPPED`。脚本不是安全沙箱，权限等同当前用户，请只在明确信任的 Skill 中开启脚本执行。
+
+### 从 0.4 升级到 0.5
+
+0.5.0 将 Skills 切换为官方 Agent Skills 规范实现，包含以下破坏性变更：
+
+- **`skill__<name>__<tool>` 命名空间工具移除**：不再加载 Skill 目录下的 `tools.mjs`（检测到只输出 `SKILL_LEGACY_MODULE_IGNORED` 告警并忽略）。需要执行能力的 Skill 请迁到官方 `scripts/` 目录，通过 `skill__run_script` 调用（在可信配置开启 `skills.scripts.enabled: true` 并按需登记解释器）；需要强类型工具或远程能力请改为 MCP 服务，通过 `mcp.servers` 接入。
+- **`SkillDefinition` 结构变更**：由 `{ name, description?, prompt, dir }` 改为 `{ name, metadata, body, dir }`；system prompt 不再注入 `SKILL.md` 正文，改为索引卡 + `skill__use` 渐进披露。
+- **解析规则收紧**：frontmatter 必填 `name`（须等于父目录名，仅小写字母 / 数字 / 单连字符）与 `description`；原先可加载的无 frontmatter、大写 / 下划线名称、名称与目录不符的 Skill 现在会被告警并跳过，请按官方规范修正。
+- **新增保留工具名**：`skill__use` / `skill__read_file` / `skill__run_script`，自定义工具与之重名会在启动时报 `TOOL_ALREADY_REGISTERED`。
+- **新增 `skills.*` 可选配置**：旧配置无需修改即可加载；`skills.indexMaxBytes` / `skills.scripts` / `skills.files` 仅在可信配置层（用户级、显式 `--config`、`--trust-project` 后的项目层）生效。
 
 ### MCP
 
@@ -333,10 +347,10 @@ node examples/custom-tool.ts
 | `loadHarnessConfig(options)` | 加载分层 YAML / 环境变量 / CLI 配置，返回只读 `ResolvedConfig` |
 | `createHarnessFromConfig(config, deps)` | 异步装配 `provider`、`session`、工具与 `agent`，返回含 `close()` 的运行时；可注入 `fetch`、`tools`、`registry`、`sessionId`、`env`、`warn` |
 | `ProviderRegistry` / `createDefaultProviderRegistry` | 按模型 `type` 创建 Provider（内置 `openai-compatible` 与 `anthropic`），可注册新类型 |
-| `SkillRegistry` | 扫描 Skills 目录，产出提示词片段与 `skill__<name>__<tool>` 工具 |
+| `SkillRegistry` / `parseSkillMarkdown` | 扫描 Skills 目录，产出索引卡与三个全局工具；`parseSkillMarkdown` 为按官方规范校验 `SKILL.md` 的纯函数 |
 | `McpManager` / `McpClient` / `StdioTransport` / `HttpTransport` | 连接 MCP 服务、注册 `mcp__<serverId>__<tool>` 工具并在退出时关闭连接 |
-| `validateValue` | JSON Schema 子集校验，错误路径形如 `$.user.name`、`$[1]`；无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` / `type` 按校验失败处理；支持布尔子 schema（`true` 不约束、`false` 恒拒绝） |
-| `validateSchema` | 注册期 schema 形态静态检查（元组 `items`、`$ref`、`pattern`、非法 `type`、`not` 恒失败、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等，合法布尔子 schema 放行），`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID` |
+| `validateValue` | JSON Schema 子集校验（含 `maxItems`、`minimum` / `maximum`、`minLength` / `maxLength`、`pattern` 等），错误路径形如 `$.user.name`、`$[1]`；无法解析或成环的 `$ref`、元组 `items`、非法 `pattern` / `type` 按校验失败处理；支持布尔子 schema（`true` 不约束、`false` 恒拒绝） |
+| `validateSchema` | 注册期 schema 形态静态检查（元组 `items`、`maxItems`、`$ref`、`pattern`、非法 `type`、`not` 恒失败、`required` / `enum` / `properties` / `additionalProperties` / `anyOf` 等，合法布尔子 schema 放行），`ToolRegistry.register` 不通过时抛 `TOOL_SCHEMA_INVALID` |
 | `coerceToolArguments` | 校验前按 schema 把模型以字符串传入的数字 / 布尔标量转为对应类型；与 `createAgent` 内部归一化使用同一实现，供自建 agent loop 复用 |
 | `HarnessError` / `ProviderError` / `ConfigError` | 框架错误基类、Provider 层错误与配置错误 |
 | `redactConfig` | 生成脱敏后的配置副本，用于日志与错误展示 |
@@ -370,7 +384,10 @@ src/
 │   └── bootstrap.ts         # createHarnessFromConfig 运行时装配
 ├── skills/
 │   ├── types.ts             # Skill 相关类型
-│   └── registry.ts          # SkillRegistry（SKILL.md / tools.mjs）
+│   ├── parse.ts             # 官方规范 frontmatter 解析纯函数
+│   ├── registry.ts          # SkillRegistry（索引卡 / 工具装配）
+│   ├── resources.ts         # 资源清单与二进制判定
+│   └── tools.ts             # skill__use / skill__read_file / skill__run_script
 ├── mcp/
 │   ├── client.ts            # MCP 最小客户端
 │   ├── stdio.ts             # stdio JSON-RPC 传输
