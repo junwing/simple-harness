@@ -436,7 +436,7 @@ tags: language
 - `tags` 为空时该行输出 `tags: (none)`。
 - 无结果输出固定字符串：`No memories matched.`
 - 未指定 `scope` 且存在不可用 scope 时：在输出末尾按 `user` → `project` 顺序为每个不可用 scope 单独一行追加 `(<scope> scope unavailable: <reason>)`。`<reason>` 由工具层的 scope 绑定解析：绑定为 `{ reason }` 时直接使用（`untrusted` = 未信任仓库跳过项目 scope，**未信任时恒为 `untrusted`，与 `project.enabled` 无关**；`disabled` = 已信任且 `memory.project.enabled === false`，含目录重合禁用）；绑定为 `{ store }` 但 `store.available === false`（加载失败或运行期写入安全失败被禁用）时为 `unavailable`（对应 `MEMORY_SCOPE_DISABLED` / `MEMORY_PATH_ESCAPE` / `MEMORY_STORE_OVERSIZED`）。空结果时输出为：`No memories matched.` 换行后接上述不可用说明行（可能有一行或多行）。
-- **末尾段落顺序**（同时出现多类末尾说明时固定为）：① 截断说明 `[recall output truncated ...]` → ② scope 不可用说明行（`user` → `project`）；空结果时 `No memories matched.` 作为首行，其后只可能有 ②（无结果不会截断）。这样模型不会把「scope 未加载」误判为「该 scope 记忆为空」，精确字符串断言也唯一确定。
+- **末尾段落顺序与分隔**（同时出现多类末尾说明时固定为）：① 截断说明 `[recall output truncated ...]` → ② scope 不可用说明行（`user` → `project`）；末尾说明与最后一个条目块之间用**单个换行 `\n`** 分隔（不加空行），多条说明各自成行；空结果时 `No memories matched.` 作为首行，其后只可能有 ②（无结果不会截断，首行与说明行之间同样单个 `\n`）。这样模型不会把「scope 未加载」误判为「该 scope 记忆为空」，精确字符串断言也唯一确定。
 
 ### 6.3 `memory__remember`
 
