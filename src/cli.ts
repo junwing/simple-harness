@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { performance } from 'node:perf_hooks';
 import { createInterface } from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
@@ -8,6 +9,7 @@ import type { ResolvedConfig } from './config/index.ts';
 import { HarnessError } from './errors.ts';
 import { createHarnessFromConfig } from './runtime/bootstrap.ts';
 import type { HarnessRuntime } from './runtime/bootstrap.ts';
+import type { ToolCall, ToolResult } from './types.ts';
 
 export interface CliConfig {
   baseUrl: string;
@@ -17,6 +19,10 @@ export interface CliConfig {
 
 export interface TextWriter {
   write(chunk: string): unknown;
+  /** 是否连接 TTY；用于判定实时状态行是否启用。 */
+  isTTY?: boolean;
+  /** 终端列宽；缺省时按 80 列处理。 */
+  columns?: number;
 }
 
 export interface CliWriters {
@@ -142,31 +148,638 @@ function resolvedToCliConfig(config: ReturnType<typeof loadHarnessConfig>): CliC
   };
 }
 
-const MAX_LOG_FIELD_CHARS = 200;
+// ---------------------------------------------------------------------------
+// 工具输出渲染辅助（方案 B 调用块 + 方案 D TTY 状态行）
+// ---------------------------------------------------------------------------
 
-/** 清洗写入 stderr 的模型可控字段：转义控制字符并限制长度，避免伪造日志行或注入 ANSI 序列。 */
-function sanitizeLogField(value: string): string {
-  let sanitized = '';
-  let count = 0;
+const MAX_TOOL_NAME_CHARS = 200;
+const MAX_INPUT_LINE_CHARS = 200;
+const MAX_SUCCESS_SUMMARY_CHARS = 120;
+const MAX_FAILURE_SUMMARY_CHARS = 300;
+const MAX_FAILURE_SUMMARY_LINES = 3;
+const MAX_COMMAND_LINES = 6;
+const MAX_COMMAND_CHARS = 500;
+const EDIT_STRING_SNIPPET_CHARS = 80;
+const STATUS_LINE_INTERVAL_MS = 200;
+const DEFAULT_TERMINAL_COLUMNS = 80;
+const OMISSION_MARKER_PATTERN = /…（已省略 \d+ 字符）/g;
+const SENSITIVE_VALUE_PATTERN = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const SENSITIVE_KEYWORD_PATTERN = String.raw`(?:password|passwd|pwd|token|secret|api[_-]?key)`;
+// 配置键允许下划线分隔的前后缀，覆盖 DB_PASSWORD、AWS_SECRET_ACCESS_KEY、MY_TOKEN_2 等环境变量写法。
+const SENSITIVE_KEY_PATTERN = String.raw`(?:[A-Za-z0-9]+[_-])*${SENSITIVE_KEYWORD_PATTERN}(?:[_-][A-Za-z0-9]+)*`;
+const BEARER_PATTERN = new RegExp(String.raw`(Bearer\s+)${SENSITIVE_VALUE_PATTERN}`, 'gi');
+const KEY_VALUE_SECRET_PATTERN = new RegExp(
+  String.raw`((?<![A-Za-z0-9_-])${SENSITIVE_KEY_PATTERN}\s*[=:]\s*)${SENSITIVE_VALUE_PATTERN}`,
+  'gi',
+);
+const FLAG_SECRET_PATTERN = new RegExp(
+  String.raw`(--?${SENSITIVE_KEYWORD_PATTERN}[=\s]+)${SENSITIVE_VALUE_PATTERN}`,
+  'gi',
+);
+// 匹配 `-u` / `--user` 后含冒号的无空格值（如 curl -u user:pass）；不区分具体命令，
+// 可能连带掩码 sort -u a:b、docker run -u 1000:1000 等同类参数，属安全侧 best-effort。
+const BASIC_AUTH_PATTERN = new RegExp(
+  String.raw`((?:^|\s)(?:-u|--user)(?:=|\s+))[^\s:]+:[^\s]+`,
+  'gi',
+);
+// 仅处理 HTTP(S)/FTP(S) 等携带凭据的 URL 形式，避免误伤 ssh://git@host 等纯用户名。
+const URL_USERINFO_PATTERN = /(\b(?:https?|ftps?|git\+https?):\/\/)[^\s/@]+@/gi;
+
+function omissionMarker(omitted: number): string {
+  return `…（已省略 ${omitted} 字符）`;
+}
+
+/** 把控制字符转义为 \uXXXX；只转义不截断，长度由调用方显式截断。 */
+export function escapeControlChars(value: string): string {
+  let escaped = '';
   for (const char of value) {
-    if (count >= MAX_LOG_FIELD_CHARS) {
-      sanitized += '…';
-      break;
-    }
     const codePoint = char.codePointAt(0) ?? 0;
     if (codePoint < 0x20 || codePoint === 0x7f || (codePoint >= 0x80 && codePoint <= 0x9f)) {
-      sanitized += `\\u${codePoint.toString(16).padStart(4, '0')}`;
+      escaped += `\\u${codePoint.toString(16).padStart(4, '0')}`;
     } else {
-      sanitized += char;
+      escaped += char;
     }
-    count += 1;
   }
-  return sanitized;
+  return escaped;
+}
+
+/** best-effort 掩码常见明文凭据：保留键名与分隔符，只把值替换为 ***。 */
+export function maskSensitiveText(text: string): string {
+  return text
+    .replace(BEARER_PATTERN, '$1***')
+    .replace(KEY_VALUE_SECRET_PATTERN, '$1***')
+    .replace(FLAG_SECRET_PATTERN, '$1***')
+    .replace(BASIC_AUTH_PATTERN, '$1***')
+    .replace(URL_USERINFO_PATTERN, '$1***@');
+}
+
+/** 截断点若落在 \uXXXX 转义序列内部，返回该序列起点；否则返回 -1。 */
+function findCutEscapeStart(chars: string[], cut: number): number {
+  const minStart = Math.max(0, cut - 5);
+  for (let start = cut - 1; start >= minStart; start -= 1) {
+    if (chars[start] !== '\\' || chars[start + 1] !== 'u') continue;
+    let hexDigits = 0;
+    for (let index = start + 2; index < start + 6 && index < chars.length; index += 1) {
+      const digit = chars[index] ?? '';
+      if (!/^[0-9a-fA-F]$/.test(digit)) break;
+      hexDigits += 1;
+    }
+    if (hexDigits === 4 && cut > start && cut < start + 6) return start;
+  }
+  return -1;
+}
+
+/** 按码点截取前缀，且不切断 \uXXXX 转义序列。 */
+function sliceEscapedPrefix(
+  chars: string[],
+  maxChars: number,
+): { text: string; keptCount: number } {
+  if (maxChars >= chars.length) {
+    return { text: chars.join(''), keptCount: chars.length };
+  }
+  let cut = Math.max(0, maxChars);
+  const escapeStart = findCutEscapeStart(chars, cut);
+  if (escapeStart !== -1) cut = escapeStart;
+  return { text: chars.slice(0, cut).join(''), keptCount: cut };
+}
+
+/** 按输出码点截断，超长时行内追加 `…（已省略 N 字符）`，省略标记不计入预算。 */
+export function truncateByChars(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  const { text: prefix, keptCount } = sliceEscapedPrefix(chars, Math.max(0, maxChars));
+  return `${prefix}${omissionMarker(chars.length - keptCount)}`;
+}
+
+function charDisplayWidth(codePoint: number): number {
+  // 组合字符按 0 列计；CJK 统一表意文字与全角标点按 2 列计。
+  if (codePoint >= 0x0300 && codePoint <= 0x036f) return 0;
+  const isWide =
+    (codePoint >= 0x3000 && codePoint <= 0x303f) ||
+    (codePoint >= 0x3400 && codePoint <= 0x4dbf) ||
+    (codePoint >= 0x4e00 && codePoint <= 0x9fff) ||
+    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
+    (codePoint >= 0xff01 && codePoint <= 0xff60) ||
+    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
+    (codePoint >= 0x20000 && codePoint <= 0x2fa1f);
+  return isWide ? 2 : 1;
+}
+
+/** 估算终端显示列宽，按码点遍历避免拆分代理对。 */
+export function displayWidth(text: string): number {
+  let width = 0;
+  for (const char of text) {
+    width += charDisplayWidth(char.codePointAt(0) ?? 0);
+  }
+  return width;
+}
+
+/** 按终端列宽截断，超宽时末尾补一个裸 `…`，并先移除已有计数省略标记避免双重标记。 */
+export function truncateByWidth(text: string, maxCols: number): string {
+  if (maxCols <= 0) return '';
+  if (displayWidth(text) <= maxCols) return text;
+  const stripped = text.replace(OMISSION_MARKER_PATTERN, '');
+  const budget = maxCols - 1;
+  let prefix = '';
+  let width = 0;
+  for (const char of stripped) {
+    const charWidth = charDisplayWidth(char.codePointAt(0) ?? 0);
+    if (width + charWidth > budget) break;
+    prefix += char;
+    width += charWidth;
+  }
+  return `${prefix}…`;
+}
+
+/** 统一耗时格式化入口：先按未取整毫秒分档，再在档位内取整。 */
+export function formatDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '0.00s';
+  if (ms < 1000) return `${(ms / 1000).toFixed(2)}s`;
+  if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSeconds = Math.floor(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+}
+
+/** 单行字段统一清洗顺序：先掩码再转义（截断由调用方显式执行）。 */
+function cleanSingleLine(value: string): string {
+  return escapeControlChars(maskSensitiveText(value));
+}
+
+function toDisplayText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (value === undefined) return '';
+  return JSON.stringify(value) ?? String(value);
+}
+
+function firstNonEmptyLine(text: string): string | undefined {
+  for (const line of text.split(/\r?\n/)) {
+    if (line.trim() !== '') return line;
+  }
+  return undefined;
+}
+
+function buildFieldParts(fields: Array<[string, unknown]>): string[] {
+  const parts: string[] = [];
+  for (const [key, value] of fields) {
+    if (value === undefined) continue;
+    parts.push(`${key}=${cleanSingleLine(toDisplayText(value))}`);
+  }
+  return parts;
+}
+
+function finalizeInputLine(parts: string[]): string {
+  if (parts.length === 0) return '（无参数）';
+  // 组装后再掩码一次，覆盖 `password=xxx` 这类键在值外的通用键值对。
+  return truncateByChars(maskSensitiveText(parts.join(' ')), MAX_INPUT_LINE_CHARS);
+}
+
+function countTextLines(text: string): number {
+  if (text === '') return 0;
+  let newlineCount = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) newlineCount += 1;
+  }
+  return text.endsWith('\n') ? newlineCount : newlineCount + 1;
+}
+
+function summarizeGenericInput(input: Record<string, unknown>): string {
+  const entries = Object.entries(input)
+    .filter(([, value]) => value !== undefined)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  if (entries.length === 0) return '（无参数）';
+  const parts = entries.map(([key, value]) => {
+    const cleanedKey = escapeControlChars(key);
+    const cleanedValue = cleanSingleLine(toDisplayText(value));
+    return `${cleanedKey}=${cleanedValue}`;
+  });
+  return finalizeInputLine(parts);
+}
+
+function summarizeRunShellInput(input: Record<string, unknown>): string {
+  const rawCommand = toDisplayText(input.command);
+  const cleanedLines = rawCommand.split(/\r?\n/).map((line) => cleanSingleLine(line));
+  const keptLines: string[] = [];
+  let keptChars = 0;
+  let truncated = false;
+  for (let index = 0; index < cleanedLines.length; index += 1) {
+    if (index >= MAX_COMMAND_LINES) {
+      truncated = true;
+      break;
+    }
+    const line = cleanedLines[index] ?? '';
+    const chars = Array.from(line);
+    const separatorCost = index > 0 ? 1 : 0;
+    const remaining = MAX_COMMAND_CHARS - keptChars - separatorCost;
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    if (chars.length <= remaining) {
+      keptLines.push(line);
+      keptChars += separatorCost + chars.length;
+    } else {
+      const { text, keptCount } = sliceEscapedPrefix(chars, remaining);
+      keptLines.push(text);
+      keptChars += separatorCost + keptCount;
+      truncated = true;
+      break;
+    }
+  }
+  if (keptLines.length === 0) keptLines.push('');
+  const totalChars =
+    cleanedLines.reduce((sum, line) => sum + Array.from(line).length, 0) +
+    Math.max(0, cleanedLines.length - 1);
+  const omitted = truncated ? Math.max(0, totalChars - keptChars) : 0;
+  const lines = keptLines.map((line, index) => (index === 0 ? `$ ${line}` : `  ${line}`));
+  if (input.cwd !== undefined) {
+    const cwdText = truncateByChars(
+      cleanSingleLine(toDisplayText(input.cwd)),
+      MAX_INPUT_LINE_CHARS,
+    );
+    const lastIndex = lines.length - 1;
+    const lastLine = lines[lastIndex] ?? '';
+    lines[lastIndex] = lastLine.endsWith(' ') ? `${lastLine}cwd=${cwdText}` : `${lastLine} cwd=${cwdText}`;
+  }
+  if (truncated) lines.push(omissionMarker(omitted));
+  return lines.join('\n');
+}
+
+function summarizeWriteFileInput(input: Record<string, unknown>): string {
+  const parts = buildFieldParts([['path', input.path]]);
+  const content = typeof input.content === 'string' ? input.content : toDisplayText(input.content);
+  const lines = countTextLines(content);
+  const bytes = Buffer.byteLength(content, 'utf8');
+  parts.push(`content=${lines} 行/${bytes} 字节`);
+  if (input.overwrite === true) parts.push('overwrite=true');
+  return finalizeInputLine(parts);
+}
+
+function summarizeEditFileInput(input: Record<string, unknown>): string {
+  const parts = buildFieldParts([['path', input.path]]);
+  if (input.oldString !== undefined) {
+    const snippet = firstNonEmptyLine(toDisplayText(input.oldString)) ?? '';
+    const cleaned = truncateByChars(cleanSingleLine(snippet), EDIT_STRING_SNIPPET_CHARS);
+    parts.push(`oldString="${cleaned}"`);
+  }
+  if (input.newString !== undefined) {
+    const snippet = firstNonEmptyLine(toDisplayText(input.newString)) ?? '';
+    const cleaned = truncateByChars(cleanSingleLine(snippet), EDIT_STRING_SNIPPET_CHARS);
+    parts.push(`newString="${cleaned}"`);
+  }
+  if (input.replaceAll === true) parts.push('replaceAll=true');
+  return finalizeInputLine(parts);
+}
+
+function summarizeSkillRunScriptInput(input: Record<string, unknown>): string {
+  const name = cleanSingleLine(toDisplayText(input.name));
+  const script = cleanSingleLine(toDisplayText(input.script));
+  let line = `$ ${name}/${script}`;
+  if (input.args !== undefined) {
+    const args = JSON.stringify(input.args) ?? String(input.args);
+    line += ` args=${cleanSingleLine(args)}`;
+  }
+  return truncateByChars(maskSensitiveText(line), MAX_INPUT_LINE_CHARS);
+}
+
+/** 按工具生成多行入参摘要（未加调用块的 4 空格缩进；续行自带 2 空格）。 */
+export function summarizeToolInput(name: string, input: Record<string, unknown>): string {
+  switch (name) {
+    case 'run_shell':
+      return summarizeRunShellInput(input);
+    case 'read_file':
+      return finalizeInputLine(
+        buildFieldParts([
+          ['path', input.path],
+          ['offset', input.offset],
+          ['limit', input.limit],
+        ]),
+      );
+    case 'write_file':
+      return summarizeWriteFileInput(input);
+    case 'edit_file':
+      return summarizeEditFileInput(input);
+    case 'delete_file':
+      return finalizeInputLine(buildFieldParts([['path', input.path]]));
+    case 'skill__use':
+      return finalizeInputLine(buildFieldParts([['name', input.name]]));
+    case 'skill__read_file':
+      return finalizeInputLine(
+        buildFieldParts([
+          ['name', input.name],
+          ['path', input.path],
+          ['offset', input.offset],
+          ['limit', input.limit],
+        ]),
+      );
+    case 'skill__run_script':
+      return summarizeSkillRunScriptInput(input);
+    default:
+      return summarizeGenericInput(input);
+  }
+}
+
+function tryParseJsonObject(content: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(content);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // 非 JSON 结果走通用首行摘要回退。
+  }
+  return undefined;
+}
+
+function summarizeFirstLine(content: string, maxChars: number): string {
+  const line = firstNonEmptyLine(content);
+  if (line === undefined) return '（无输出）';
+  return truncateByChars(cleanSingleLine(line), maxChars);
+}
+
+function summarizeFailure(content: string): string {
+  const cleanedLines = content
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '')
+    .map((line) => cleanSingleLine(line));
+  if (cleanedLines.length === 0) return '（无输出）';
+  let remaining = MAX_FAILURE_SUMMARY_CHARS;
+  const keptLines: string[] = [];
+  let omitted = 0;
+  for (let index = 0; index < cleanedLines.length; index += 1) {
+    const line = cleanedLines[index] ?? '';
+    const chars = Array.from(line);
+    if (index >= MAX_FAILURE_SUMMARY_LINES || remaining <= 0) {
+      omitted += chars.length;
+      continue;
+    }
+    const separatorCost = keptLines.length > 0 ? 1 : 0;
+    const available = remaining - separatorCost;
+    if (available <= 0) {
+      omitted += chars.length;
+      continue;
+    }
+    if (chars.length <= available) {
+      keptLines.push(line);
+      remaining -= separatorCost + chars.length;
+    } else {
+      const { text, keptCount } = sliceEscapedPrefix(chars, available);
+      keptLines.push(text);
+      omitted += chars.length - keptCount;
+      remaining = 0;
+    }
+  }
+  if (keptLines.length === 0) return omissionMarker(omitted);
+  if (omitted > 0) {
+    const lastIndex = keptLines.length - 1;
+    keptLines[lastIndex] = `${keptLines[lastIndex] ?? ''}${omissionMarker(omitted)}`;
+  }
+  return keptLines.join('\n');
+}
+
+function summarizeReadFileResult(content: string): string {
+  if (content === '') return '空文件（0 行）';
+  const lines = content.split(/\r?\n/);
+  while (lines.length > 1 && lines[lines.length - 1] === '') {
+    lines.pop();
+  }
+  const lastLine = lines[lines.length - 1] ?? '';
+  const truncated = lastLine.startsWith('[truncated:');
+  if (truncated) lines.pop();
+  let firstLineNo: number | undefined;
+  let lastLineNo: number | undefined;
+  for (const line of lines) {
+    const match = /^\s*(\d+)\t/.exec(line);
+    if (match === null) continue;
+    const lineNo = Number(match[1]);
+    if (!Number.isFinite(lineNo)) continue;
+    if (firstLineNo === undefined) firstLineNo = lineNo;
+    lastLineNo = lineNo;
+  }
+  if (firstLineNo !== undefined && lastLineNo !== undefined) {
+    const range = firstLineNo === lastLineNo ? `第 ${lastLineNo} 行` : `第 ${firstLineNo}–${lastLineNo} 行`;
+    return truncated ? `${range}（已截断）` : range;
+  }
+  if (truncated) return '无内容（已截断）';
+  return summarizeFirstLine(content, MAX_SUCCESS_SUMMARY_CHARS);
+}
+
+function summarizeWriteFileResult(content: string): string {
+  const parsed = tryParseJsonObject(content);
+  if (
+    parsed !== undefined &&
+    typeof parsed.lines === 'number' &&
+    typeof parsed.bytes === 'number' &&
+    typeof parsed.created === 'boolean'
+  ) {
+    const prefix = parsed.created ? '新建并写入' : '写入';
+    return truncateByChars(
+      `${prefix} ${parsed.lines} 行（${parsed.bytes} 字节）`,
+      MAX_SUCCESS_SUMMARY_CHARS,
+    );
+  }
+  return summarizeFirstLine(content, MAX_SUCCESS_SUMMARY_CHARS);
+}
+
+function summarizeEditFileResult(content: string): string {
+  const parsed = tryParseJsonObject(content);
+  if (
+    parsed !== undefined &&
+    typeof parsed.replacements === 'number' &&
+    Array.isArray(parsed.lines) &&
+    parsed.lines.every((line) => typeof line === 'number')
+  ) {
+    const lineNumbers = parsed.lines as number[];
+    let summary = `替换 ${parsed.replacements} 处`;
+    if (lineNumbers.length > 0) {
+      const shown = lineNumbers.slice(0, 3).join('、');
+      summary += `（第 ${shown} 行）`;
+      if (lineNumbers.length > 3) {
+        summary += `…（共 ${lineNumbers.length} 行）`;
+      }
+    }
+    return truncateByChars(summary, MAX_SUCCESS_SUMMARY_CHARS);
+  }
+  return summarizeFirstLine(content, MAX_SUCCESS_SUMMARY_CHARS);
+}
+
+function summarizeDeleteFileResult(content: string): string {
+  const parsed = tryParseJsonObject(content);
+  if (parsed !== undefined && typeof parsed.path === 'string') {
+    return truncateByChars(
+      `已删除 ${cleanSingleLine(parsed.path)}`,
+      MAX_SUCCESS_SUMMARY_CHARS,
+    );
+  }
+  return summarizeFirstLine(content, MAX_SUCCESS_SUMMARY_CHARS);
+}
+
+/** 按工具生成结果或失败摘要；失败时返回最多 3 行，首行由渲染层加 `! ` 前缀。 */
+export function summarizeToolResult(name: string, result: ToolResult): string {
+  if (result.isError) return summarizeFailure(result.content);
+  switch (name) {
+    case 'read_file':
+    case 'skill__read_file':
+      return summarizeReadFileResult(result.content);
+    case 'write_file':
+      return summarizeWriteFileResult(result.content);
+    case 'edit_file':
+      return summarizeEditFileResult(result.content);
+    case 'delete_file':
+      return summarizeDeleteFileResult(result.content);
+    default:
+      return summarizeFirstLine(result.content, MAX_SUCCESS_SUMMARY_CHARS);
+  }
+}
+
+/** 判断是否启用 TTY 实时状态行：stderr 为 TTY、非 dumb 终端且不在 CI 中。 */
+export function shouldEnableStatusLine(
+  writer: TextWriter,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (writer.isTTY !== true) return false;
+  if (env.TERM === 'dumb') return false;
+  const ci = env.CI;
+  if (ci !== undefined && ci !== '' && ci !== '0' && ci.toLowerCase() !== 'false') {
+    return false;
+  }
+  return true;
+}
+
+// 按 writer 记录光标隐藏状态：StatusLine 与进程退出兜底共同读写，不同 writer 互不影响。
+const hiddenCursorWriters = new WeakSet<TextWriter>();
+
+function hideCursor(writer: TextWriter): void {
+  if (hiddenCursorWriters.has(writer)) return;
+  writer.write('\x1b[?25l');
+  hiddenCursorWriters.add(writer);
+}
+
+function showCursor(writer: TextWriter): void {
+  if (!hiddenCursorWriters.has(writer)) return;
+  writer.write('\x1b[?25h');
+  hiddenCursorWriters.delete(writer);
+}
+
+/** 生成进程退出时的光标恢复兜底回调；光标已恢复时不再重复写出。 */
+export function createCursorExitHandler(writer: TextWriter): () => void {
+  return () => {
+    showCursor(writer);
+  };
+}
+
+type IntervalScheduler = (callback: () => void, ms: number) => unknown;
+type IntervalClearer = (handle: unknown) => void;
+
+function buildStatusLineText(
+  toolName: string,
+  inputSummary: string,
+  elapsedMs: number,
+  columns: number | undefined,
+): string {
+  const line = `… ${toolName} 执行中 ${formatDuration(elapsedMs)}  ${inputSummary}`;
+  const maxCols = columns !== undefined && columns > 0 ? columns : DEFAULT_TERMINAL_COLUMNS;
+  return truncateByWidth(line, maxCols);
+}
+
+/** TTY 单行动态状态行：立即渲染、定时刷新耗时、结束时清行并恢复光标。 */
+class StatusLine {
+  private readonly writer: TextWriter;
+  private readonly enabled: boolean;
+  private readonly clock: () => number;
+  private readonly schedule: IntervalScheduler;
+  private readonly cancel: IntervalClearer;
+  private timer: unknown;
+  private active = false;
+  private rendered = false;
+  private toolName = '';
+  private inputSummary = '';
+  private startTime = 0;
+
+  constructor(
+    writer: TextWriter,
+    env: NodeJS.ProcessEnv,
+    clock: () => number,
+    schedule: IntervalScheduler,
+    cancel: IntervalClearer,
+  ) {
+    this.writer = writer;
+    this.enabled = shouldEnableStatusLine(writer, env);
+    this.clock = clock;
+    this.schedule = schedule;
+    this.cancel = cancel;
+  }
+
+  start(call: ToolCall, startTime: number): void {
+    if (!this.enabled) return;
+    if (this.active) this.stop();
+    // 参数摘要与工具名在 start 时固定，定时刷新只重算耗时与列宽截断。
+    this.toolName = truncateByChars(escapeControlChars(call.name), MAX_TOOL_NAME_CHARS);
+    this.inputSummary = summarizeToolInput(call.name, call.input).replace(/\n/g, ' ');
+    this.startTime = startTime;
+    this.active = true;
+    this.rendered = false;
+    this.render();
+    this.timer = this.schedule(() => {
+      if (!this.active) return;
+      this.render();
+    }, STATUS_LINE_INTERVAL_MS);
+  }
+
+  stop(): void {
+    if (!this.enabled || !this.active) return;
+    this.active = false;
+    if (this.timer !== undefined) {
+      this.cancel(this.timer);
+      this.timer = undefined;
+    }
+    if (this.rendered) {
+      this.writer.write('\r\x1b[2K');
+      showCursor(this.writer);
+      this.rendered = false;
+    }
+    this.toolName = '';
+    this.inputSummary = '';
+  }
+
+  dispose(): void {
+    this.stop();
+  }
+
+  private render(): void {
+    if (!this.active) return;
+    const elapsed = this.clock() - this.startTime;
+    const line = buildStatusLineText(
+      this.toolName,
+      this.inputSummary,
+      elapsed,
+      this.writer.columns,
+    );
+    hideCursor(this.writer);
+    this.writer.write(`\r\x1b[2K${line}`);
+    this.rendered = true;
+  }
+}
+
+const defaultClock = (): number => performance.now();
+const defaultSchedule: IntervalScheduler = (callback, ms) => setInterval(callback, ms);
+const defaultCancel: IntervalClearer = (handle) => clearInterval(handle as NodeJS.Timeout);
+
+export interface StreamTurnOptions {
+  /** 单调时钟，默认 performance.now。 */
+  clock?: () => number;
+  /** 状态行刷新定时器，默认全局 setInterval。 */
+  setInterval?: (callback: () => void, ms: number) => unknown;
+  /** 清除状态行刷新定时器，默认全局 clearInterval。 */
+  clearInterval?: (handle: unknown) => void;
+  /** 状态行启用判定读取的环境变量，默认 process.env。 */
+  env?: NodeJS.ProcessEnv;
 }
 
 /**
  * 执行一轮对话并渲染事件流：
- * 文本流式写入 stdout，工具调用、状态与错误写入 stderr。
+ * 文本流式写入 stdout，step 头、工具调用块、动态状态行与错误写入 stderr。
  * 运行错误在这里转成 stderr 输出，便于 REPL 继续处理后续输入。
  */
 export async function streamTurn(
@@ -174,39 +787,122 @@ export async function streamTurn(
   input: string,
   writers: CliWriters,
   signal?: AbortSignal,
+  options: StreamTurnOptions = {},
 ): Promise<void> {
-  let wroteText = false;
+  const clock = options.clock ?? defaultClock;
+  const schedule = options.setInterval ?? defaultSchedule;
+  const cancel = options.clearInterval ?? defaultCancel;
+  const env = options.env ?? process.env;
+  const statusLine = new StatusLine(writers.stderr, env, clock, schedule, cancel);
+
+  let currentStep: number | undefined;
+  let stepHeaderPrinted = false;
+  let callIndex = 0;
+  let hasPrintedBlock = false;
+  let pendingLineBreak = false;
+  // 仅用于按 call.id 配对计算耗时；状态行渲染仍假设工具串行执行，并行支持需单独扩展。
+  const activeCalls = new Map<string, { startTime: number }>();
+
+  const flushPendingLineBreak = (): void => {
+    if (!pendingLineBreak) return;
+    writers.stdout.write('\n');
+    pendingLineBreak = false;
+  };
+
+  const resetStep = (): void => {
+    currentStep = undefined;
+    stepHeaderPrinted = false;
+    callIndex = 0;
+  };
+
+  const ensureStepHeader = (): void => {
+    if (currentStep === undefined || stepHeaderPrinted) return;
+    flushPendingLineBreak();
+    if (hasPrintedBlock) writers.stderr.write('\n');
+    writers.stderr.write(`── Step ${currentStep} ──\n`);
+    stepHeaderPrinted = true;
+    hasPrintedBlock = true;
+  };
+
+  const writeCallBlock = (
+    call: ToolCall,
+    result: ToolResult,
+    durationMs: number | undefined,
+  ): void => {
+    flushPendingLineBreak();
+    callIndex += 1;
+    const toolName = truncateByChars(escapeControlChars(call.name), MAX_TOOL_NAME_CHARS);
+    const stateText = result.isError ? '失败' : '完成';
+    const durationText = durationMs !== undefined ? ` ${formatDuration(durationMs)}` : '';
+    const lines: string[] = [`[${callIndex}] ${toolName} ${stateText}${durationText}`];
+    for (const line of summarizeToolInput(call.name, call.input).split('\n')) {
+      lines.push(`    ${line}`);
+    }
+    const resultLines = summarizeToolResult(call.name, result).split('\n');
+    resultLines.forEach((line, index) => {
+      if (!result.isError) {
+        lines.push(`    → ${line}`);
+      } else if (index === 0) {
+        lines.push(`    ! ${line}`);
+      } else {
+        lines.push(`      ${line}`);
+      }
+    });
+    writers.stderr.write(`${lines.join('\n')}\n`);
+    hasPrintedBlock = true;
+  };
+
   try {
     for await (const event of agent.run(input, signal !== undefined ? { signal } : undefined)) {
       if (event.type === 'text_delta') {
+        if (event.text === '') continue;
         writers.stdout.write(event.text);
-        wroteText = true;
+        pendingLineBreak = !event.text.endsWith('\n');
+      } else if (event.type === 'step_start') {
+        resetStep();
+        currentStep = event.step;
       } else if (event.type === 'tool_start') {
-        const toolName = sanitizeLogField(event.call.name);
-        const filePath = event.call.name === 'read_file' ? event.call.input.path : undefined;
-        const target =
-          typeof filePath === 'string' && filePath !== ''
-            ? ` ${sanitizeLogField(filePath)}`
-            : '';
-        writers.stderr.write(`[tool] ${toolName} 开始${target}\n`);
+        ensureStepHeader();
+        flushPendingLineBreak();
+        const startTime = clock();
+        activeCalls.set(event.call.id, { startTime });
+        statusLine.start(event.call, startTime);
       } else if (event.type === 'tool_end') {
-        writers.stderr.write(
-          `[tool] ${sanitizeLogField(event.call.name)} ${event.result.isError ? '失败' : '完成'}\n`,
-        );
-      } else if (event.type === 'run_end' && event.reason === 'max_steps') {
-        writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
+        statusLine.stop();
+        ensureStepHeader();
+        const active = activeCalls.get(event.call.id);
+        let durationMs: number | undefined;
+        if (active !== undefined) {
+          activeCalls.delete(event.call.id);
+          durationMs = clock() - active.startTime;
+        }
+        writeCallBlock(event.call, event.result, durationMs);
+      } else if (event.type === 'step_end') {
+        statusLine.stop();
+        resetStep();
+      } else if (event.type === 'run_end') {
+        statusLine.stop();
+        resetStep();
+        if (event.reason === 'max_steps') {
+          flushPendingLineBreak();
+          writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
+        }
       }
     }
   } catch (error) {
+    // 先清动态行再补换行：顺序反过来会把光标移到新行，导致状态行残留。
+    statusLine.dispose();
+    activeCalls.clear();
+    flushPendingLineBreak();
     if (error instanceof Error && error.name === 'AbortError') {
       writers.stderr.write('[error] 操作已取消\n');
     } else {
       writers.stderr.write(`[error] ${error instanceof Error ? error.message : String(error)}\n`);
     }
   } finally {
-    if (wroteText) {
-      writers.stdout.write('\n');
-    }
+    statusLine.dispose();
+    activeCalls.clear();
+    flushPendingLineBreak();
   }
 }
 
@@ -317,6 +1013,8 @@ export async function runRepl(
 
 async function main(): Promise<void> {
   const writers: CliWriters = { stdout: process.stdout, stderr: process.stderr };
+  // 进程退出兜底：SIGTERM、未捕获异常等未走到 dispose() 的路径也能恢复光标。
+  process.on('exit', createCursorExitHandler(writers.stderr));
 
   let args: CliArgs;
   try {
