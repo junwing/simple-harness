@@ -331,12 +331,35 @@ test('streamTurn 捕获运行错误：输出到 stderr 且为已输出文本补�
       throw new Error('网络错误');
     },
   };
-  const { writers, out, err } = createWriters();
+  const { writers, out, err, events } = createWriters();
 
   await streamTurn(agent, 'hi', writers);
 
   assert.equal(out.join(''), '部分\n');
   assert.match(err.join(''), /\[error\] 网络错误/);
+  assert.deepEqual(events, [
+    { stream: 'stdout', chunk: '部分' },
+    { stream: 'stdout', chunk: '\n' },
+    { stream: 'stderr', chunk: '[error] 网络错误\n' },
+  ]);
+});
+
+test('max_steps 提示前先为未换行的 stdout 文本补换行', async () => {
+  const agent = createEventAgent([
+    { type: 'text_delta', text: '正在处理' },
+    { type: 'run_end', reason: 'max_steps' },
+  ]);
+  const { writers, out, err, events } = createWriters();
+
+  await streamTurn(agent, 'hi', writers, undefined, { clock: () => 0 });
+
+  assert.equal(out.join(''), '正在处理\n');
+  assert.equal(err.join(''), '[agent] 已达到最大步数，提前停止\n');
+  assert.deepEqual(events, [
+    { stream: 'stdout', chunk: '正在处理' },
+    { stream: 'stdout', chunk: '\n' },
+    { stream: 'stderr', chunk: '[agent] 已达到最大步数，提前停止\n' },
+  ]);
 });
 
 test('工具失败输出到 stderr，无文本时 stdout 不追加换行', async () => {
@@ -1342,6 +1365,12 @@ test('敏感信息掩码覆盖参数、结果、失败摘要且不影响工具�
     ['password="a b c"', 'password=***'],
     ['Authorization: Bearer "abc def"', 'Authorization: Bearer ***'],
     ['PASSWORD=ZZ', 'PASSWORD=***'],
+    ['DB_PASSWORD=secret', 'DB_PASSWORD=***'],
+    ['export AWS_SECRET_ACCESS_KEY=AKIAIOSFODNN7EXAMPLE', 'export AWS_SECRET_ACCESS_KEY=***'],
+    ['export MY_TOKEN_2=abc', 'export MY_TOKEN_2=***'],
+    ['curl -u admin:hunter2 https://x', 'curl -u *** https://x'],
+    ['curl --user=admin:hunter2 https://x', 'curl --user=*** https://x'],
+    ['git remote add origin https://ghp_abc123@github.com/org/repo.git', 'git remote add origin https://***@github.com/org/repo.git'],
   ];
   for (const [input, expected] of cases) {
     assert.equal(maskSensitiveText(input), expected);
@@ -1350,6 +1379,7 @@ test('敏感信息掩码覆盖参数、结果、失败摘要且不影响工具�
     maskSensitiveText('passwordless tokenizer --tokenize foo'),
     'passwordless tokenizer --tokenize foo',
   );
+  assert.equal(maskSensitiveText('sort -u names.txt'), 'sort -u names.txt');
 
   assert.equal(
     summarizeToolInput('run_shell', {
@@ -1405,6 +1435,20 @@ test('摘要截断标记统一且不计入预算，命令块省略行与续行�
   });
   assert.equal(failure, `${'y'.repeat(300)}…（已省略 50 字符）`);
   assert.equal(failure.replace(/…（已省略 \d+ 字符）$/, '').includes('…'), false);
+
+  const threeLineFailure = summarizeToolResult('run_shell', {
+    callId: 'c',
+    content: ['a'.repeat(100), 'b'.repeat(100), 'c'.repeat(100), 'tail'].join('\n'),
+    isError: true,
+  });
+  assert.equal(
+    threeLineFailure,
+    `${'a'.repeat(100)}\n${'b'.repeat(100)}\n${'c'.repeat(98)}…（已省略 6 字符）`,
+  );
+  assert.equal(
+    Array.from(threeLineFailure.replace(/…（已省略 \d+ 字符）$/, '')).length,
+    300,
+  );
 
   assert.equal(
     summarizeToolInput('run_shell', { command: 'a'.repeat(520) }),
@@ -1932,6 +1976,69 @@ test('createCursorExitHandler 退出兜底恢复光标且不重复写出', async
   assert.equal(err.join('').split('\x1b[?25h').length - 1, 1);
   assert.equal(log.includes('\r\x1b[2K\x1b[?25h[1] run_shell 完成 0.00s'), false);
   assert.equal(log.includes('\r\x1b[2K[1] run_shell 完成 0.00s'), true);
+});
+
+test('光标隐藏状态按 writer 隔离：并发回合互不影响', async () => {
+  const firstGate = createDeferred();
+  const secondGate = createDeferred();
+  const firstCall = toolCall('c1', 'run_shell', { command: 'sleep 1' });
+  const secondCall = toolCall('c2', 'run_shell', { command: 'sleep 2' });
+  const first = createGatedEventAgent(
+    [
+      { type: 'step_start', step: 1 },
+      { type: 'tool_start', call: firstCall },
+    ],
+    firstGate.promise,
+    [
+      { type: 'tool_end', call: firstCall, result: toolResult('c1', 'ok') },
+      { type: 'step_end', step: 1 },
+      { type: 'run_end', reason: 'completed' },
+    ],
+  );
+  const second = createGatedEventAgent(
+    [
+      { type: 'step_start', step: 1 },
+      { type: 'tool_start', call: secondCall },
+    ],
+    secondGate.promise,
+    [
+      { type: 'tool_end', call: secondCall, result: toolResult('c2', 'ok') },
+      { type: 'step_end', step: 1 },
+      { type: 'run_end', reason: 'completed' },
+    ],
+  );
+  const firstWriters = createWriters({ stderrTTY: true, columns: 200 });
+  const secondWriters = createWriters({ stderrTTY: true, columns: 200 });
+  const firstTurn = streamTurn(
+    first.agent,
+    'hi',
+    firstWriters.writers,
+    undefined,
+    ttyTurnOptions(() => 0, createFakeTimers()),
+  );
+  const secondTurn = streamTurn(
+    second.agent,
+    'hi',
+    secondWriters.writers,
+    undefined,
+    ttyTurnOptions(() => 0, createFakeTimers()),
+  );
+  try {
+    await Promise.all([first.started, second.started]);
+    assert.equal(firstWriters.err.join('').split('\x1b[?25l').length - 1, 1);
+    assert.equal(secondWriters.err.join('').split('\x1b[?25l').length - 1, 1);
+    assert.equal(firstWriters.err.join('').includes('\x1b[?25h'), false);
+    assert.equal(secondWriters.err.join('').includes('\x1b[?25h'), false);
+    firstGate.resolve();
+    await firstTurn;
+    assert.equal(firstWriters.err.join('').split('\x1b[?25h').length - 1, 1);
+    assert.equal(secondWriters.err.join('').includes('\x1b[?25h'), false);
+  } finally {
+    firstGate.resolve();
+    secondGate.resolve();
+    await Promise.allSettled([firstTurn, secondTurn]);
+  }
+  assert.equal(secondWriters.err.join('').split('\x1b[?25h').length - 1, 1);
 });
 
 test('TTY 文本未换行时先补 \\n 再渲染状态行', async () => {

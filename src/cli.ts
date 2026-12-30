@@ -164,6 +164,24 @@ const STATUS_LINE_INTERVAL_MS = 200;
 const DEFAULT_TERMINAL_COLUMNS = 80;
 const OMISSION_MARKER_PATTERN = /…（已省略 \d+ 字符）/g;
 const SENSITIVE_VALUE_PATTERN = String.raw`(?:"[^"]*"|'[^']*'|\S+)`;
+const SENSITIVE_KEYWORD_PATTERN = String.raw`(?:password|passwd|pwd|token|secret|api[_-]?key)`;
+// 配置键允许下划线分隔的前后缀，覆盖 DB_PASSWORD、AWS_SECRET_ACCESS_KEY、MY_TOKEN_2 等环境变量写法。
+const SENSITIVE_KEY_PATTERN = String.raw`(?:[A-Za-z0-9]+[_-])*${SENSITIVE_KEYWORD_PATTERN}(?:[_-][A-Za-z0-9]+)*`;
+const BEARER_PATTERN = new RegExp(String.raw`(Bearer\s+)${SENSITIVE_VALUE_PATTERN}`, 'gi');
+const KEY_VALUE_SECRET_PATTERN = new RegExp(
+  String.raw`((?<![A-Za-z0-9_-])${SENSITIVE_KEY_PATTERN}\s*[=:]\s*)${SENSITIVE_VALUE_PATTERN}`,
+  'gi',
+);
+const FLAG_SECRET_PATTERN = new RegExp(
+  String.raw`(--?${SENSITIVE_KEYWORD_PATTERN}[=\s]+)${SENSITIVE_VALUE_PATTERN}`,
+  'gi',
+);
+// curl -u user:pass：仅匹配含冒号的值，避免误伤 sort -u 等普通参数。
+const BASIC_AUTH_PATTERN = new RegExp(
+  String.raw`((?:^|\s)(?:-u|--user)(?:=|\s+))[^\s:]+:[^\s]+`,
+  'gi',
+);
+const URL_USERINFO_PATTERN = /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g;
 
 function omissionMarker(omitted: number): string {
   return `…（已省略 ${omitted} 字符）`;
@@ -186,21 +204,11 @@ export function escapeControlChars(value: string): string {
 /** best-effort 掩码常见明文凭据：保留键名与分隔符，只把值替换为 ***。 */
 export function maskSensitiveText(text: string): string {
   return text
-    .replace(new RegExp(String.raw`(Bearer\s+)${SENSITIVE_VALUE_PATTERN}`, 'gi'), '$1***')
-    .replace(
-      new RegExp(
-        String.raw`((?<![A-Za-z0-9_-])(?:password|passwd|pwd|token|secret|api[_-]?key)\s*[=:]\s*)${SENSITIVE_VALUE_PATTERN}`,
-        'gi',
-      ),
-      '$1***',
-    )
-    .replace(
-      new RegExp(
-        String.raw`(--?(?:password|passwd|pwd|token|secret|api[_-]?key)[=\s]+)${SENSITIVE_VALUE_PATTERN}`,
-        'gi',
-      ),
-      '$1***',
-    );
+    .replace(BEARER_PATTERN, '$1***')
+    .replace(KEY_VALUE_SECRET_PATTERN, '$1***')
+    .replace(FLAG_SECRET_PATTERN, '$1***')
+    .replace(BASIC_AUTH_PATTERN, '$1***')
+    .replace(URL_USERINFO_PATTERN, '$1***@');
 }
 
 /** 截断点若落在 \uXXXX 转义序列内部，返回该序列起点；否则返回 -1。 */
@@ -504,11 +512,17 @@ function summarizeFailure(content: string): string {
       omitted += chars.length;
       continue;
     }
-    if (chars.length <= remaining) {
+    const separatorCost = keptLines.length > 0 ? 1 : 0;
+    const available = remaining - separatorCost;
+    if (available <= 0) {
+      omitted += chars.length;
+      continue;
+    }
+    if (chars.length <= available) {
       keptLines.push(line);
-      remaining -= chars.length;
+      remaining -= separatorCost + chars.length;
     } else {
-      const { text, keptCount } = sliceEscapedPrefix(chars, remaining);
+      const { text, keptCount } = sliceEscapedPrefix(chars, available);
       keptLines.push(text);
       omitted += chars.length - keptCount;
       remaining = 0;
@@ -631,19 +645,19 @@ export function shouldEnableStatusLine(
   return true;
 }
 
-// 光标隐藏状态由模块级共享标记维护：StatusLine 与进程退出兜底共同读写，避免重复发送。
-let cursorHidden = false;
+// 按 writer 记录光标隐藏状态：StatusLine 与进程退出兜底共同读写，不同 writer 互不影响。
+const hiddenCursorWriters = new WeakSet<TextWriter>();
 
 function hideCursor(writer: TextWriter): void {
-  if (cursorHidden) return;
+  if (hiddenCursorWriters.has(writer)) return;
   writer.write('\x1b[?25l');
-  cursorHidden = true;
+  hiddenCursorWriters.add(writer);
 }
 
 function showCursor(writer: TextWriter): void {
-  if (!cursorHidden) return;
+  if (!hiddenCursorWriters.has(writer)) return;
   writer.write('\x1b[?25h');
-  cursorHidden = false;
+  hiddenCursorWriters.delete(writer);
 }
 
 /** 生成进程退出时的光标恢复兜底回调；光标已恢复时不再重复写出。 */
@@ -657,12 +671,11 @@ type IntervalScheduler = (callback: () => void, ms: number) => unknown;
 type IntervalClearer = (handle: unknown) => void;
 
 function buildStatusLineText(
-  call: ToolCall,
+  toolName: string,
+  inputSummary: string,
   elapsedMs: number,
   columns: number | undefined,
 ): string {
-  const toolName = truncateByChars(escapeControlChars(call.name), MAX_TOOL_NAME_CHARS);
-  const inputSummary = summarizeToolInput(call.name, call.input).replace(/\n/g, ' ');
   const line = `… ${toolName} 执行中 ${formatDuration(elapsedMs)}  ${inputSummary}`;
   const maxCols = columns !== undefined && columns > 0 ? columns : DEFAULT_TERMINAL_COLUMNS;
   return truncateByWidth(line, maxCols);
@@ -678,7 +691,8 @@ class StatusLine {
   private timer: unknown;
   private active = false;
   private rendered = false;
-  private call: ToolCall | undefined;
+  private toolName = '';
+  private inputSummary = '';
   private startTime = 0;
 
   constructor(
@@ -698,7 +712,9 @@ class StatusLine {
   start(call: ToolCall, startTime: number): void {
     if (!this.enabled) return;
     if (this.active) this.stop();
-    this.call = call;
+    // 参数摘要与工具名在 start 时固定，定时刷新只重算耗时与列宽截断。
+    this.toolName = truncateByChars(escapeControlChars(call.name), MAX_TOOL_NAME_CHARS);
+    this.inputSummary = summarizeToolInput(call.name, call.input).replace(/\n/g, ' ');
     this.startTime = startTime;
     this.active = true;
     this.rendered = false;
@@ -721,7 +737,8 @@ class StatusLine {
       showCursor(this.writer);
       this.rendered = false;
     }
-    this.call = undefined;
+    this.toolName = '';
+    this.inputSummary = '';
   }
 
   dispose(): void {
@@ -729,9 +746,14 @@ class StatusLine {
   }
 
   private render(): void {
-    if (this.call === undefined) return;
+    if (!this.active) return;
     const elapsed = this.clock() - this.startTime;
-    const line = buildStatusLineText(this.call, elapsed, this.writer.columns);
+    const line = buildStatusLineText(
+      this.toolName,
+      this.inputSummary,
+      elapsed,
+      this.writer.columns,
+    );
     hideCursor(this.writer);
     this.writer.write(`\r\x1b[2K${line}`);
     this.rendered = true;
@@ -776,6 +798,7 @@ export async function streamTurn(
   let callIndex = 0;
   let hasPrintedBlock = false;
   let pendingLineBreak = false;
+  // 仅用于按 call.id 配对计算耗时；状态行渲染仍假设工具串行执行，并行支持需单独扩展。
   const activeCalls = new Map<string, { startTime: number }>();
 
   const flushPendingLineBreak = (): void => {
@@ -859,11 +882,13 @@ export async function streamTurn(
         statusLine.stop();
         resetStep();
         if (event.reason === 'max_steps') {
+          flushPendingLineBreak();
           writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
         }
       }
     }
   } catch (error) {
+    flushPendingLineBreak();
     statusLine.dispose();
     activeCalls.clear();
     if (error instanceof Error && error.name === 'AbortError') {

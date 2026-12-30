@@ -95,7 +95,7 @@ AgentEvent 流
   - 取消导致部分 `tool_start` 没有 `tool_end`：不输出未完成的半块，活动调用表在 `dispose()` 时整体清空。
 - **stdout 换行补偿（单一状态 `pendingLineBreak`）**：
   - `pendingLineBreak` 表示“stdout 当前末尾存在未换行的文本”：每次 `text_delta` 写入后按最后字符更新（末尾非 `\n` 为 true，末尾为 `\n` 为 false）；空 `text_delta`（`event.text === ''`）不改变该状态。
-  - 在输出 step 头、首次渲染动态状态行或输出调用块之前，若 `pendingLineBreak` 为 true，先向 stdout 写一个 `\n` 并置为 false（否则状态行的 `\r\x1b[2K` 会擦掉同一行的模型文本）。
+  - 在输出 step 头、首次渲染动态状态行、输出调用块、`max_steps` 提示或错误信息之前，若 `pendingLineBreak` 为 true，先向 stdout 写一个 `\n` 并置为 false（否则状态行的 `\r\x1b[2K` 或 stderr 提示会直接粘在同一行的模型文本后面）。
   - `finally` 中若 `pendingLineBreak` 为 true 再补一个 `\n`。该状态取代现有 turn 级 `wroteText`，保证每个换行只补一次：`你好` + 工具调用后 stdout 仍为 `你好\n`（与现有断言一致），文本已以 `\n` 结尾时不再追加空行。
 
 ### 5.2 调用块格式
@@ -144,8 +144,10 @@ AgentEvent 流
 - **截断与省略计数**：长度按清洗后的输出码点计数；`…（已省略 N 字符）` 中的 N 是截断前文本（清洗后、截断前）被省略的码点数，标记本身不计入 N，也不计入单行 200 / 成功摘要 120 / 失败摘要 300 的字符预算（命令块省略行不计入 6 行与 500 字符预算）。截断按码点处理，禁止切断代理对；截断边界不得切断 `\uXXXX` 转义序列（若截断点落在 `\u` + 4 位十六进制内，回退到该转义序列起点之前，回退的字符计入省略数 N）。
 - **`maskSensitiveText` 规则（best-effort）**：仅作用于参数与结果文本，按下列模式把值替换为 `***`，保留键名与分隔符；值匹配支持三种形态——双引号 `"[^"]*"`、单引号 `'[^']*'`、无空格 `\S+`（带引号的值含空格时整体掩码，如 `--password "my secret"` → `--password ***`）：
   - `Authorization: Bearer <value>` / `Bearer <value>` → `Bearer ***`
-  - `(password|passwd|pwd|token|secret|api[_-]?key)\s*[=:]\s*<value>` → 值替换为 `***`
+  - `(?:[A-Za-z0-9]+[_-])*(password|passwd|pwd|token|secret|api[_-]?key)(?:[_-][A-Za-z0-9]+)*\s*[=:]\s*<value>` → 值替换为 `***`（键名允许下划线分隔的前后缀，覆盖 `DB_PASSWORD`、`AWS_SECRET_ACCESS_KEY`、`MY_TOKEN_2` 等环境变量写法）
   - `--?(password|passwd|pwd|token|secret|api[_-]?key)[=\s]+<value>` → 值替换为 `***`（键名与上一条对齐）
+  - `(?:-u|--user)(?:=|\s+)<user>:<password>` → 值替换为 `***`（仅当值含冒号时掩码，避免误伤 `sort -u` 等普通参数）
+  - `scheme://<credential>@` → `scheme://***@`（掩码 URL 中的用户名或令牌，如 `https://ghp_xxx@github.com/...`）
   - 大小写不敏感；未加引号且值本身含空格（如 `--password my secret`）只能掩码首段，其他自定义密钥格式不保证识别。
 - 未知工具不猜测语义，统一走通用键值摘要。
 
@@ -183,7 +185,7 @@ AgentEvent 流
 
 **失败（`isError === true`）**：
 
-- 统一展示 `result.content` 的前 3 个非空行，总字符数 ≤ 300（清洗后码点），超出在截断点**行内**追加 `…（已省略 N 字符）`（N 定义同 5.3），不使用裸 `…`；不独立成行，保持 §5.2「最多 3 行」不变；省略标记不计入 300 字符预算。
+- 统一展示 `result.content` 的前 3 个非空行，总字符数 ≤ 300（清洗后码点，含行间换行分隔符），超出在截断点**行内**追加 `…（已省略 N 字符）`（N 定义同 5.3），不使用裸 `…`；不独立成行，保持 §5.2「最多 3 行」不变；省略标记不计入 300 字符预算。
 - 首行前缀 `! `，后续行缩进 2 空格；每行依次 `maskSensitiveText` → `escapeControlChars` → 截断。
 - 不按工具定制失败摘要，不展示错误码；真实消息示例：`File or directory does not exist: skills/weread/SKILL.md`、`oldString matched 2 times in src/a.ts (lines 3, 7); provide more context to make it unique or set replaceAll: true`、`Shell command failed (exit code 7)`。
 
@@ -228,7 +230,7 @@ AgentEvent 流
 … {工具名} 执行中 {耗时}  {参数单行摘要}
 ```
 
-- 工具名、参数单行摘要均经 5.3 的掩码/转义/截断；参数摘要复用方案 B 的 `summarizeToolInput`，折叠为单行（换行替换为空格）。随后按终端列宽截断：若列宽截断发生，先移除已有省略标记 `…（已省略 N 字符）` 再截断并只补一个裸 `…`，避免双重省略标记；状态行按宽度截断不适用 §9.1.14 的带计数标记规则。
+- 工具名、参数单行摘要均经 5.3 的掩码/转义/截断；参数摘要复用方案 B 的 `summarizeToolInput`，折叠为单行（换行替换为空格）。工具名与参数摘要在 `start()` 时计算一次并缓存，200ms 刷新只重算耗时与列宽截断。随后按终端列宽截断：若列宽截断发生，先移除已有省略标记 `…（已省略 N 字符）` 再截断并只补一个裸 `…`，避免双重省略标记；状态行按宽度截断不适用 §9.1.14 的带计数标记规则。
 - 显示宽度按终端列宽（`stderr.columns`，取不到时默认 80）截断，超宽时末尾以 `…` 结尾。宽度函数覆盖范围限定为：CJK 统一表意文字与全角标点区间计 2 列、组合字符（如 U+0300–U+036F）计 0 列、其余计 1 列，禁止拆分代理对；emoji、ZWJ 序列、变体选择符、东亚 Ambiguous 宽度不专门处理（按 1 列计），验收不对其断言。
 - 首次渲染在 `tool_start` 时立即执行；之后每 200ms 刷新一次耗时（耗时格式复用 5.5，初始为 `0.00s`）。
 - 渲染方式：写 `\r\x1b[2K` + 状态行内容（`\r` 回车、`\x1b[2K` 清整行），不输出换行。
@@ -261,7 +263,7 @@ AgentEvent 流
 - Ctrl+C 触发 `AbortController.abort()` 后，`agent.run` 抛 `AbortError`，`streamTurn` 的 `catch` 输出 `[error] 操作已取消`，`finally` 调用渲染器 `dispose()`：停定时器、清动态行、恢复光标。
 - 取消可能发生在工具执行中，此时不会收到对应 `tool_end`：活动调用表在 `dispose()` 时整体清空，不等待配对。
 - `max_steps`、网络错误、渲染过程自身异常同样走 `dispose()`，保证终端状态可恢复。
-- **进程级光标兜底**：`main` 启动时注册一次 `process.on('exit', ...)`（同步写出），若光标仍处于隐藏状态则向 stderr 写 `\x1b[?25h`；覆盖 `SIGTERM`、未捕获异常等未走到 `dispose()` 的路径。光标隐藏状态由模块级共享标记（或 `main` 持有的光标守卫对象）维护，`StatusLine` 与 exit 回调共同读写，`dispose()` 恢复光标后清除标记，避免重复发送。当前 REPL 串行执行 `streamTurn`，不支持并发轮次；若未来支持并发，需改为按实例引用计数。
+- **进程级光标兜底**：`main` 启动时注册一次 `process.on('exit', ...)`（同步写出），若光标仍处于隐藏状态则向 stderr 写 `\x1b[?25h`；覆盖 `SIGTERM`、未捕获异常等未走到 `dispose()` 的路径。光标隐藏状态按 writer 记录在模块级 `WeakSet<TextWriter>` 中，`StatusLine` 与 exit 回调共同读写，`dispose()` 恢复光标后移除记录，避免重复发送，同时保证并发回合使用不同 writer 时互不干扰。
 
 ## 7. 完整输出示例
 
@@ -335,7 +337,7 @@ AgentEvent 流
 | 新增 `summarizeToolInput(name, input)` | 按 5.3 规则生成多行入参文本（含切行、掩码、转义、截断） |
 | 新增 `summarizeToolResult(name, result)` | 按 5.4 规则生成结果/错误摘要（含掩码、转义、截断） |
 | 新增 `shouldEnableStatusLine(writer, env)` | 按 6.1 条件判定是否启用状态行 |
-| 新增 `StatusLine`（内部类或工厂函数） | 管理动态行渲染、计时刷新、光标显隐、`dispose()`；构造时可注入 clock / setInterval / clearInterval；与 `main` 共享模块级光标隐藏标记（见 6.5） |
+| 新增 `StatusLine`（内部类或工厂函数） | 管理动态行渲染、计时刷新、光标显隐、`dispose()`；构造时可注入 clock / setInterval / clearInterval；`start()` 缓存工具名与参数摘要，刷新只重算耗时与截断；与 `main` 共享按 writer 记录的光标隐藏 WeakSet（见 6.5） |
 | 重构 `streamTurn` | 维护 step 状态（当前 step、step 头是否已输出、调用序号、`pendingLineBreak`、活动调用表）；处理 `step_start` / `tool_start` / `tool_end` / `step_end` / `run_end`；保留 `text_delta`、错误处理与 `run_end.reason === 'max_steps'` 的 `[agent] 已达到最大步数，提前停止` 提示（输出在新块之后）；`finally` 调用 `dispose()` 并处理 `pendingLineBreak` |
 | 新增 `streamTurn` 可选参数 | 注入渲染选项（clock、定时器、环境变量），保持现有调用签名兼容 |
 | `main` | 注册一次 `process.on('exit', ...)` 光标恢复兜底；`writers.stderr` 已是 `process.stderr`，无需额外适配 |
@@ -371,7 +373,7 @@ AgentEvent 流
 10. 耗时边界：0ms → `0.00s`，999ms → `1.00s`，1000ms → `1.0s`，59950ms → `60.0s`，60000ms → `1m00s`，119999ms → `1m59s`（不产生 `1m60s`）；负值、`NaN`、`Infinity` → `0.00s`。
 11. 输出流约定：`text_delta` 仍只进 stdout；工具块只进 stderr；stdout 无 ANSI、无 `\r`；文本未换行时补一次 `\n`（`你好` → `你好\n`，不重复补）；文本已以 `\n` 结尾时不追加空行；空 `text_delta` 不改变 `pendingLineBreak`。
 12. 安全与转义：单行字段中的 `\n`、`\r`、`\x1b`、`\u007f`、`\t` 转义为 `\uXXXX`；多行命令按 `\r\n` / `\n` 切行、孤立 `\r` 转义；截断边界不切断 `\uXXXX` 序列；无法伪造调用头 `[i] ...` 行或 step 头 `── Step n ──`，无法注入终端序列。
-13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx`、`--pwd xxx`、`--passwd xxx`、`--api_key xxx`、`--apikey xxx` 以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；工具名不受影响；失败摘要同样掩码。
+13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx`、`--pwd xxx`、`--passwd xxx`、`--api_key xxx`、`--apikey xxx`、下划线环境变量（`DB_PASSWORD=xxx`、`AWS_SECRET_ACCESS_KEY=xxx`、`MY_TOKEN_2=xxx`）、`curl -u user:pass`、URL 凭据（`https://ghp_xxx@github.com/...`）以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；`sort -u` 等普通参数不受影响；工具名不受影响；失败摘要同样掩码。
 14. 摘要截断标记统一：参数、成功摘要、失败摘要超长时均行内追加 `…（已省略 N 字符）`，不出现裸 `…`（状态行按显示列宽截断不适用本条，仍使用裸 `…`；与 5.3 摘要叠加时只保留一个 `…`）；省略标记不计入 120 / 200 / 300 字符预算；命令块省略行不计入 6 行与 500 字符预算；多行入参续行缩进 6 空格。
 
 ### 9.2 TTY（动态状态行，注入假写入器、假时钟与假环境）
@@ -419,11 +421,11 @@ AgentEvent 流
 ### 11.1 注意事项
 
 - **先切行再清洗，先清洗再截断**：`escapeControlChars` 会把控制字符展开为多字符 `\uXXXX`；单行字段先转义再按输出码点截断，多行字段先按 `\r\n`/`\n` 切行再逐行处理，否则真实换行会被转义；截断边界不得切断 `\uXXXX` 序列（回退到序列起点前）。`edit_file` 先对 `oldString` / `newString` 各截断至 80 码点，再组装整行按 200 码点兜底截断。
-- **长度预算独立于 `sanitizeLogField`**：单行 ≤ 200、成功摘要 ≤ 120、失败摘要 ≤ 3 行且 ≤ 300，均按清洗后输出码点计数，省略标记 `…（已省略 N 字符）` 不计入这些预算；命令块 ≤ 6 行且 ≤ 500（省略行不计入 6 行与 500 字符预算）；省略计数 N 为截断前（清洗后）被省略的码点数；参数、成功摘要、失败摘要的截断标记统一为行内 `…（已省略 N 字符）`，不使用裸 `…`（状态行按列宽截断除外）。
+- **长度预算独立于 `sanitizeLogField`**：单行 ≤ 200、成功摘要 ≤ 120、失败摘要 ≤ 3 行且 ≤ 300（含行间换行分隔符），均按清洗后输出码点计数，省略标记 `…（已省略 N 字符）` 不计入这些预算；命令块 ≤ 6 行且 ≤ 500（省略行不计入 6 行与 500 字符预算）；省略计数 N 为截断前（清洗后）被省略的码点数；参数、成功摘要、失败摘要的截断标记统一为行内 `…（已省略 N 字符）`，不使用裸 `…`（状态行按列宽截断除外）。
 - **代理对与组合字符**：所有按码点或显示宽度的截断都要避免把高位代理与低位代理拆开；宽度函数只覆盖第 6.2 节限定范围，不对 emoji / ZWJ / 变体选择符做承诺。
 - **耗时档位**：先按未取整毫秒判定档位再在档位内取整；`< 60s` 四舍五入允许 `999ms → 1.00s`、`59.95s → 60.0s` 跨档展示，`≥ 60s` 按整秒向下取整避免 `1m60s`（`119999ms → 1m59s`）；负值 / `NaN` / `Infinity` 统一展示 `0.00s`。
 - **不暂停 readline**：`rl.pause()` 会让 raw 模式下的 Ctrl+C 失效，默认不调用；接受用户输入回显与动态行的短暂混排，由 200ms 整行重绘自愈。
-- **凭据泄露风险**：输出完整命令与结果首行会扩大敏感信息暴露面（如 `curl -H "Authorization: Bearer ..."`、`--password=xxx`、`.env` 内容）。`maskSensitiveText` 对常见明文模式做 best-effort 掩码，值匹配覆盖带引号含空格的参数，但仍不能保证覆盖未加引号且含空格的值或其他自定义密钥格式；失败原因同样会被掩码，可能出现“原因显示为 `***`”；后续可通过 `--quiet` 进一步收敛输出，使用敏感凭据时仍建议改用环境变量或配置文件。
+- **凭据泄露风险**：输出完整命令与结果首行会扩大敏感信息暴露面（如 `curl -H "Authorization: Bearer ..."`、`--password=xxx`、`.env` 内容）。`maskSensitiveText` 对常见明文模式做 best-effort 掩码，覆盖带引号含空格的参数、下划线环境变量、`curl -u user:pass` 与 URL 凭据，但仍不能保证覆盖未加引号且含空格的值或其他自定义密钥格式；失败原因同样会被掩码，可能出现“原因显示为 `***`”；后续可通过 `--quiet` 进一步收敛输出，使用敏感凭据时仍建议改用环境变量或配置文件。
 - **定时器与光标清理**：`tool_end`、`AbortError`、任意异常、`streamTurn` 的 `finally` 都要停表并恢复光标；`main` 的 `process.on('exit')` 作为最后兜底；定时器回调内再检查“是否仍有活动调用”，防止清除后仍写入。
 - **不泄露全文**：结果摘要只取首行/前几行，避免把大输出刷到终端；全文仍保留在会话中供模型使用。
 - **非 TTY 输出稳定性**：非 TTY 路径禁止出现 `\r`、`\x1b`，耗时在注入时钟的测试中固定。
@@ -447,9 +449,9 @@ AgentEvent 流
 ## 12. 关键节点校验清单
 
 - [ ] 非 TTY 输出格式确定，不含 ANSI 与 `\r`（耗时在注入时钟的测试中固定）。
-- [ ] TTY 下工具结束后无动态行残留、光标可见；`process.on('exit')` 兜底生效，光标隐藏标记跨 `streamTurn` 共享且 `dispose()` 后清除。
+- [ ] TTY 下工具结束后无动态行残留、光标可见；`process.on('exit')` 兜底生效，光标隐藏状态按 writer 隔离且 `dispose()` 后清除。
 - [ ] `tool_end` 顺序严格为：停定时器 → 清行 → 恢复光标 → 输出调用块。
-- [ ] 所有模型/工具可控字段经 `maskSensitiveText` → `escapeControlChars` → 显式截断；单行字段 ≤ 200 字符，命令块 ≤ 6 行且 ≤ 500 字符（省略行不计入），失败摘要 ≤ 3 行且 ≤ 300 字符；成功/失败/参数摘要截断统一行内追加 `…（已省略 N 字符）`，省略标记不计入 120 / 200 / 300 字符预算（状态行按列宽截断仍用裸 `…` 且不出现双标记）；多行字段按 `\r\n`/`\n` 切行后逐行处理、续行缩进 6 空格；截断不切断 `\uXXXX` 序列；`edit_file` 先 80 码点再整行 200 码点兜底。
+- [ ] 所有模型/工具可控字段经 `maskSensitiveText` → `escapeControlChars` → 显式截断；单行字段 ≤ 200 字符，命令块 ≤ 6 行且 ≤ 500 字符（省略行不计入），失败摘要 ≤ 3 行且 ≤ 300 字符（含行间换行符）；成功/失败/参数摘要截断统一行内追加 `…（已省略 N 字符）`，省略标记不计入 120 / 200 / 300 字符预算（状态行按列宽截断仍用裸 `…` 且不出现双标记）；多行字段按 `\r\n`/`\n` 切行后逐行处理、续行缩进 6 空格；截断不切断 `\uXXXX` 序列；`edit_file` 先 80 码点再整行 200 码点兜底。
 - [ ] 耗时口径：`< 60s` 档位内四舍五入，`≥ 60s` 按整秒向下取整（`119999ms → 1m59s`），负值 / `NaN` / `Infinity` → `0.00s`。
 - [ ] 纯文本 step 不输出 step 头；每 step 调用序号从 1 开始；空行按「本轮是否已输出过调用块」判定；缺失 `step_start` / `step_end` / 配对 `tool_end` 时按 5.1 容错（未配对 `tool_end` 仍展示参数与结果摘要）。
 - [ ] 输出 step 头、状态行或调用块前若 stdout 有未换行文本，先补 `\n` 且不重复补换行；空 `text_delta` 不改变 `pendingLineBreak`。
