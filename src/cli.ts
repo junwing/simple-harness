@@ -176,12 +176,14 @@ const FLAG_SECRET_PATTERN = new RegExp(
   String.raw`(--?${SENSITIVE_KEYWORD_PATTERN}[=\s]+)${SENSITIVE_VALUE_PATTERN}`,
   'gi',
 );
-// curl -u user:pass：仅匹配含冒号的值，避免误伤 sort -u 等普通参数。
+// 匹配 `-u` / `--user` 后含冒号的无空格值（如 curl -u user:pass）；不区分具体命令，
+// 可能连带掩码 sort -u a:b、docker run -u 1000:1000 等同类参数，属安全侧 best-effort。
 const BASIC_AUTH_PATTERN = new RegExp(
   String.raw`((?:^|\s)(?:-u|--user)(?:=|\s+))[^\s:]+:[^\s]+`,
   'gi',
 );
-const URL_USERINFO_PATTERN = /([A-Za-z][A-Za-z0-9+.-]*:\/\/)[^\s/@]+@/g;
+// 仅处理 HTTP(S)/FTP(S) 等携带凭据的 URL 形式，避免误伤 ssh://git@host 等纯用户名。
+const URL_USERINFO_PATTERN = /(\b(?:https?|ftps?|git\+https?):\/\/)[^\s/@]+@/gi;
 
 function omissionMarker(omitted: number): string {
   return `…（已省略 ${omitted} 字符）`;
@@ -888,9 +890,10 @@ export async function streamTurn(
       }
     }
   } catch (error) {
-    flushPendingLineBreak();
+    // 先清动态行再补换行：顺序反过来会把光标移到新行，导致状态行残留。
     statusLine.dispose();
     activeCalls.clear();
+    flushPendingLineBreak();
     if (error instanceof Error && error.name === 'AbortError') {
       writers.stderr.write('[error] 操作已取消\n');
     } else {

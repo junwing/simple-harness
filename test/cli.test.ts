@@ -1371,6 +1371,7 @@ test('敏感信息掩码覆盖参数、结果、失败摘要且不影响工具�
     ['curl -u admin:hunter2 https://x', 'curl -u *** https://x'],
     ['curl --user=admin:hunter2 https://x', 'curl --user=*** https://x'],
     ['git remote add origin https://ghp_abc123@github.com/org/repo.git', 'git remote add origin https://***@github.com/org/repo.git'],
+    ['https://user:pw@host/path', 'https://***@host/path'],
   ];
   for (const [input, expected] of cases) {
     assert.equal(maskSensitiveText(input), expected);
@@ -1380,6 +1381,16 @@ test('敏感信息掩码覆盖参数、结果、失败摘要且不影响工具�
     'passwordless tokenizer --tokenize foo',
   );
   assert.equal(maskSensitiveText('sort -u names.txt'), 'sort -u names.txt');
+  // `-u` 后含冒号的值按 best-effort 掩码，不区分具体命令。
+  assert.equal(maskSensitiveText('sort -u a:b'), 'sort -u ***');
+  assert.equal(maskSensitiveText('docker run -u 1000:1000 img'), 'docker run -u *** img');
+  // URL 用户信息仅处理 HTTP(S)/FTP(S) 等携带凭据的形式，纯用户名与 SCP 风格保持原样。
+  assert.equal(maskSensitiveText('ssh://git@host/repo'), 'ssh://git@host/repo');
+  assert.equal(maskSensitiveText('postgres://app@db:5432/x'), 'postgres://app@db:5432/x');
+  assert.equal(
+    maskSensitiveText('git@github.com:junwing/simple-harness.git'),
+    'git@github.com:junwing/simple-harness.git',
+  );
 
   assert.equal(
     summarizeToolInput('run_shell', {
@@ -1976,6 +1987,41 @@ test('createCursorExitHandler 退出兜底恢复光标且不重复写出', async
   assert.equal(err.join('').split('\x1b[?25h').length - 1, 1);
   assert.equal(log.includes('\r\x1b[2K\x1b[?25h[1] run_shell 完成 0.00s'), false);
   assert.equal(log.includes('\r\x1b[2K[1] run_shell 完成 0.00s'), true);
+});
+
+test('TTY 状态行激活期间收到 text_delta 后抛错：先清行再补换行，无状态行残留', async () => {
+  const deferred = createDeferred();
+  const call = toolCall('c1', 'run_shell', { command: 'sleep 99' });
+  const { agent, started } = createGatedFailureAgent(
+    [
+      { type: 'step_start', step: 1 },
+      { type: 'tool_start', call },
+      { type: 'text_delta', text: '工具执行中输出的文本' },
+    ],
+    deferred.promise,
+    new Error('boom'),
+  );
+  const { writers, out, err, events } = createWriters({ stderrTTY: true, columns: 200 });
+  const timers = createFakeTimers();
+  const turn = streamTurn(agent, 'hi', writers, undefined, ttyTurnOptions(() => 0, timers));
+  try {
+    await started;
+  } finally {
+    deferred.resolve();
+    await turn;
+  }
+  assert.equal(out.join(''), '工具执行中输出的文本\n');
+  assert.deepEqual(events, [
+    { stream: 'stderr', chunk: '── Step 1 ──\n' },
+    { stream: 'stderr', chunk: '\x1b[?25l' },
+    { stream: 'stderr', chunk: '\r\x1b[2K… run_shell 执行中 0.00s  $ sleep 99' },
+    { stream: 'stdout', chunk: '工具执行中输出的文本' },
+    { stream: 'stderr', chunk: '\r\x1b[2K' },
+    { stream: 'stderr', chunk: '\x1b[?25h' },
+    { stream: 'stdout', chunk: '\n' },
+    { stream: 'stderr', chunk: '[error] boom\n' },
+  ]);
+  assert.equal(err.join('').endsWith('\x1b[?25h[error] boom\n'), true);
 });
 
 test('光标隐藏状态按 writer 隔离：并发回合互不影响', async () => {

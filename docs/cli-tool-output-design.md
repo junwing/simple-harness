@@ -146,8 +146,8 @@ AgentEvent 流
   - `Authorization: Bearer <value>` / `Bearer <value>` → `Bearer ***`
   - `(?:[A-Za-z0-9]+[_-])*(password|passwd|pwd|token|secret|api[_-]?key)(?:[_-][A-Za-z0-9]+)*\s*[=:]\s*<value>` → 值替换为 `***`（键名允许下划线分隔的前后缀，覆盖 `DB_PASSWORD`、`AWS_SECRET_ACCESS_KEY`、`MY_TOKEN_2` 等环境变量写法）
   - `--?(password|passwd|pwd|token|secret|api[_-]?key)[=\s]+<value>` → 值替换为 `***`（键名与上一条对齐）
-  - `(?:-u|--user)(?:=|\s+)<user>:<password>` → 值替换为 `***`（仅当值含冒号时掩码，避免误伤 `sort -u` 等普通参数）
-  - `scheme://<credential>@` → `scheme://***@`（掩码 URL 中的用户名或令牌，如 `https://ghp_xxx@github.com/...`）
+  - `(?:-u|--user)(?:=|\s+)<含冒号的无空格值>` → 值替换为 `***`（不区分具体命令，`curl -u user:pass` 会被掩码，`sort -u a:b`、`docker run -u 1000:1000` 等同类参数也会被掩码，属安全侧 best-effort）
+  - `(?:https?|ftps?|git\+https?)://<username-or-token>@` → `scheme://***@`（掩码 HTTP(S)/FTP(S) URL 中 `@` 前的用户名或令牌，如 `https://ghp_xxx@github.com/...`；不匹配 `ssh://git@host`、`postgres://app@db` 等纯用户名，也不匹配 SCP 风格 `git@host:path`）
   - 大小写不敏感；未加引号且值本身含空格（如 `--password my secret`）只能掩码首段，其他自定义密钥格式不保证识别。
 - 未知工具不猜测语义，统一走通用键值摘要。
 
@@ -260,7 +260,7 @@ AgentEvent 流
 
 ### 6.5 取消、异常与进程退出兜底
 
-- Ctrl+C 触发 `AbortController.abort()` 后，`agent.run` 抛 `AbortError`，`streamTurn` 的 `catch` 输出 `[error] 操作已取消`，`finally` 调用渲染器 `dispose()`：停定时器、清动态行、恢复光标。
+- Ctrl+C 触发 `AbortController.abort()` 后，`agent.run` 抛 `AbortError`，`streamTurn` 的 `catch` 先调用 `dispose()` 停定时器、清动态行、恢复光标，再补齐 stdout 未换行文本的 `\n` 并输出 `[error] 操作已取消`（顺序不可颠倒，否则换行会把光标移到新行，状态行残留），`finally` 兜底再次 `dispose()`。
 - 取消可能发生在工具执行中，此时不会收到对应 `tool_end`：活动调用表在 `dispose()` 时整体清空，不等待配对。
 - `max_steps`、网络错误、渲染过程自身异常同样走 `dispose()`，保证终端状态可恢复。
 - **进程级光标兜底**：`main` 启动时注册一次 `process.on('exit', ...)`（同步写出），若光标仍处于隐藏状态则向 stderr 写 `\x1b[?25h`；覆盖 `SIGTERM`、未捕获异常等未走到 `dispose()` 的路径。光标隐藏状态按 writer 记录在模块级 `WeakSet<TextWriter>` 中，`StatusLine` 与 exit 回调共同读写，`dispose()` 恢复光标后移除记录，避免重复发送，同时保证并发回合使用不同 writer 时互不干扰。
@@ -373,7 +373,7 @@ AgentEvent 流
 10. 耗时边界：0ms → `0.00s`，999ms → `1.00s`，1000ms → `1.0s`，59950ms → `60.0s`，60000ms → `1m00s`，119999ms → `1m59s`（不产生 `1m60s`）；负值、`NaN`、`Infinity` → `0.00s`。
 11. 输出流约定：`text_delta` 仍只进 stdout；工具块只进 stderr；stdout 无 ANSI、无 `\r`；文本未换行时补一次 `\n`（`你好` → `你好\n`，不重复补）；文本已以 `\n` 结尾时不追加空行；空 `text_delta` 不改变 `pendingLineBreak`。
 12. 安全与转义：单行字段中的 `\n`、`\r`、`\x1b`、`\u007f`、`\t` 转义为 `\uXXXX`；多行命令按 `\r\n` / `\n` 切行、孤立 `\r` 转义；截断边界不切断 `\uXXXX` 序列；无法伪造调用头 `[i] ...` 行或 step 头 `── Step n ──`，无法注入终端序列。
-13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx`、`--pwd xxx`、`--passwd xxx`、`--api_key xxx`、`--apikey xxx`、下划线环境变量（`DB_PASSWORD=xxx`、`AWS_SECRET_ACCESS_KEY=xxx`、`MY_TOKEN_2=xxx`）、`curl -u user:pass`、URL 凭据（`https://ghp_xxx@github.com/...`）以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；`sort -u` 等普通参数不受影响；工具名不受影响；失败摘要同样掩码。
+13. 敏感信息掩码：`Authorization: Bearer xxx`、`password=xxx`、`--token xxx`、`--pwd xxx`、`--passwd xxx`、`--api_key xxx`、`--apikey xxx`、下划线环境变量（`DB_PASSWORD=xxx`、`AWS_SECRET_ACCESS_KEY=xxx`、`MY_TOKEN_2=xxx`）、`curl -u user:pass`（`-u` 后含冒号的值不区分命令，`sort -u a:b`、`docker run -u 1000:1000` 同样会被掩码）、HTTP(S)/FTP(S) URL 凭据（`https://ghp_xxx@github.com/...`、`https://user:pw@host/path`）以及带引号含空格的值（`--password "my secret"`、`password="a b c"`、`Authorization: Bearer "abc def"`）在参数与结果摘要中整体替换为 `***`；无冒号的 `sort -u names.txt` 不受影响；`ssh://git@host/repo`、`postgres://app@db:5432/x`、SCP 风格 `git@github.com:org/repo.git` 保持原样；工具名不受影响；失败摘要同样掩码。
 14. 摘要截断标记统一：参数、成功摘要、失败摘要超长时均行内追加 `…（已省略 N 字符）`，不出现裸 `…`（状态行按显示列宽截断不适用本条，仍使用裸 `…`；与 5.3 摘要叠加时只保留一个 `…`）；省略标记不计入 120 / 200 / 300 字符预算；命令块省略行不计入 6 行与 500 字符预算；多行入参续行缩进 6 空格。
 
 ### 9.2 TTY（动态状态行，注入假写入器、假时钟与假环境）
@@ -425,7 +425,7 @@ AgentEvent 流
 - **代理对与组合字符**：所有按码点或显示宽度的截断都要避免把高位代理与低位代理拆开；宽度函数只覆盖第 6.2 节限定范围，不对 emoji / ZWJ / 变体选择符做承诺。
 - **耗时档位**：先按未取整毫秒判定档位再在档位内取整；`< 60s` 四舍五入允许 `999ms → 1.00s`、`59.95s → 60.0s` 跨档展示，`≥ 60s` 按整秒向下取整避免 `1m60s`（`119999ms → 1m59s`）；负值 / `NaN` / `Infinity` 统一展示 `0.00s`。
 - **不暂停 readline**：`rl.pause()` 会让 raw 模式下的 Ctrl+C 失效，默认不调用；接受用户输入回显与动态行的短暂混排，由 200ms 整行重绘自愈。
-- **凭据泄露风险**：输出完整命令与结果首行会扩大敏感信息暴露面（如 `curl -H "Authorization: Bearer ..."`、`--password=xxx`、`.env` 内容）。`maskSensitiveText` 对常见明文模式做 best-effort 掩码，覆盖带引号含空格的参数、下划线环境变量、`curl -u user:pass` 与 URL 凭据，但仍不能保证覆盖未加引号且含空格的值或其他自定义密钥格式；失败原因同样会被掩码，可能出现“原因显示为 `***`”；后续可通过 `--quiet` 进一步收敛输出，使用敏感凭据时仍建议改用环境变量或配置文件。
+- **凭据泄露风险**：输出完整命令与结果首行会扩大敏感信息暴露面（如 `curl -H "Authorization: Bearer ..."`、`--password=xxx`、`.env` 内容）。`maskSensitiveText` 对常见明文模式做 best-effort 掩码，覆盖带引号含空格的参数、下划线环境变量、`-u`/`--user` 后含冒号的值与 HTTP(S)/FTP(S) URL 凭据（可能误掩同类含冒号参数，属可接受的安全侧偏差；纯用户名 URL 与 SCP 风格不处理），但仍不能保证覆盖未加引号且含空格的值或其他自定义密钥格式；失败原因同样会被掩码，可能出现“原因显示为 `***`”；后续可通过 `--quiet` 进一步收敛输出，使用敏感凭据时仍建议改用环境变量或配置文件。
 - **定时器与光标清理**：`tool_end`、`AbortError`、任意异常、`streamTurn` 的 `finally` 都要停表并恢复光标；`main` 的 `process.on('exit')` 作为最后兜底；定时器回调内再检查“是否仍有活动调用”，防止清除后仍写入。
 - **不泄露全文**：结果摘要只取首行/前几行，避免把大输出刷到终端；全文仍保留在会话中供模型使用。
 - **非 TTY 输出稳定性**：非 TTY 路径禁止出现 `\r`、`\x1b`，耗时在注入时钟的测试中固定。
