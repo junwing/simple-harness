@@ -1,6 +1,6 @@
 # Agent 记忆系统（方案 A）实现级设计（v1）
 
-> 状态：已按四轮评审意见修订，待复核。复核通过后按第 10 节流程在 `feature/agent-memory` 分支逐步实现；本文档作为唯一实施依据，实现与本文冲突时先更新本文再改代码。
+> 状态：已按五轮评审意见修订，待复核。复核通过后按第 10 节流程在 `feature/agent-memory` 分支逐步实现；本文档作为唯一实施依据，实现与本文冲突时先更新本文再改代码。
 > 定位：文件型记忆库 + 三个全局工具 + 渐进披露索引卡，属长期记忆的第一阶段（方案 A）。
 > 硬约束（沿用 `AGENT.md`）：核心库运行时仅依赖 `yaml`；纯 ESM + 原生 TS（仅可擦除语法）；公共 API 从 `src/index.ts` 导出；测试不访问真实网络与真实模型；工具失败转为 `isError` 结果回交模型，不中断对话；未信任的项目 / 本地配置层不得改变记忆路径、预算或注入内容。
 
@@ -186,21 +186,32 @@
 **open 阶段与 write 阶段的错误码分工**（加载与写入一致）：
 
 - **open 阶段**（打开文件 / 目录 / `fstatSync` 校验）：`ELOOP`、符号链接、非普通文件（`!isFile()`）→ 告警 `[MEMORY_PATH_ESCAPE]` 并把该 scope 的 `available` 置为 `false`（禁用）；写入阶段本次工具调用抛 `MEMORY_PATH_ESCAPE`（6.5），后续调用改为 `MEMORY_SCOPE_UNAVAILABLE`（reason `unavailable`）。**`ENOENT` 例外**：加载时文件不存在按 2.3 规则 1 视为空记忆、不告警不失败；写入时由 `O_CREAT` 创建，不属失败。其余 I/O 错误（如权限不足）：加载阶段只告警 `[MEMORY_SCOPE_DISABLED]` 并禁用；写入阶段映射为 `MEMORY_STORE_IO_FAILED`（不改变内存 Map 与 `fileBytes`）。
-- **目录严格子目录断言失败（写入阶段，含创建前祖先校验与创建后目录复检）** → 告警 `[MEMORY_PATH_ESCAPE]`、置 `available = false`（禁用），本次工具调用抛 `MEMORY_PATH_ESCAPE`（与 open 阶段安全失败同码），后续 `MEMORY_SCOPE_UNAVAILABLE`；不会在 `projectRoot` 外创建目录（见 3.3）。
+- **project scope 目录严格子目录断言失败（写入阶段，含创建前祖先校验与创建后目录复检；仅 project scope 适用）** → 告警 `[MEMORY_PATH_ESCAPE]`、置 `available = false`（禁用），本次工具调用抛 `MEMORY_PATH_ESCAPE`（与 open 阶段安全失败同码），后续 `MEMORY_SCOPE_UNAVAILABLE`；不会在 `projectRoot` 外创建目录（见 3.3）。
 - **write 阶段**（open 成功后的 `writeSync`）：短写返回 0、`ENOSPC` 等任何 I/O 失败 → 告警 / 抛 `MEMORY_STORE_IO_FAILED`，用同一 fd `fstatSync(fd).size` 重新同步 `fileBytes`；已写入部分字节时把 `needsNewline` 置为 `true`（见上），内存 Map 不更新；scope 保持可用。
 
 ### 3.3 路径围栏与失败降级
 
 复用 `src/tools/builtin/workspace.ts` 中的 `isPathInside` 语义（按真实路径比较），并在 store 层补充严格子目录断言（`isPathInside(root, candidate)` 在 `candidate === root` 时返回 true，若不额外排除会把 `entries.jsonl` 写到仓库根）。store 层做如下检查：
 
+**目录路径解析与链接判定（加载与写入共用 `inspectMemoryDir(dir)`）**：不复用配置层 `resolveRealPath` 的「解析失败继续向上回溯、把该段当尾段拼回」语义，以免悬空 / 循环符号链接被当作普通不存在目录放行。具体口径：
+
+- 从路径起始段逐段 `lstat`（POSIX 从 `/` 起），记录已存在段；**任一段 `lstat` 成功且为符号链接时，对该前缀做 `realpath` 解析目标**，后续段在解析目标下继续 `lstat`。
+- 所有已检查段均存在且无坏链接，可得到 `realDir = realpath(dir)` 且为目录 → 返回 `{ kind: 'ok', realDir }`。
+- 直到路径末尾都没有任何已存在段（所有段 `lstat` 均 `ENOENT`，且此前未遇到坏链接）→ 返回 `{ kind: 'missing' }`（可创建）。
+- 出现任一段为符号链接且 `realpath` 失败（悬空 / 循环）；或已存在目标不是目录（普通文件 / 指向文件的链接）；或路径中间段不是目录 → 返回 `{ kind: 'bad' }`（坏链接 / 非目录），**不得当作 `missing`**（注意：不能只看 `lstat(dir)`——若父段 `.harness` 是悬空符号链接，`lstat('<root>/.harness/memory')` 会因不可遍历返回 `ENOENT`，必须逐段发现该符号链接）。
+- `project` scope 在 `kind === 'ok'` 时额外断言 `isPathInside(realpath(projectRoot), realDir)` **且 `realDir !== realpath(projectRoot)`**（严格子目录）。
+
 **加载阶段**：
-1. 先 `lstat(dir)`：`ENOENT`（路径确实不存在）→ 该 scope 为空记忆，正常可用（不创建目录）。若路径存在但不是目录（普通文件、指向文件的符号链接、悬空 / 循环符号链接导致 `realpath` 失败）→ 转步骤 2 禁用，不视为空记忆。
-2. 存在但不是目录 / 坏链接（悬空或循环符号链接）→ 告警 `[MEMORY_SCOPE_DISABLED]` 并禁用该 scope。
-3. 目录存在：`realDir = realpath(dir)`；`project` scope 额外断言 `isPathInside(realpath(projectRoot), realDir)` **且 `realDir !== realpath(projectRoot)`**（严格子目录），不满足 → 告警 `[MEMORY_PATH_ESCAPE]` 并禁用该 scope（防符号链接逃逸 / 指向仓库根）。
+1. `inspectMemoryDir(dir)` 返回 `missing` → 该 scope 为空记忆，正常可用（不创建目录）。
+2. 返回 `bad`（坏链接 / 非目录）→ 告警 `[MEMORY_SCOPE_DISABLED]` 并禁用该 scope（不视为空记忆）。
+3. 返回 `ok(realDir)`：`project` scope 执行严格子目录断言，不满足 → 告警 `[MEMORY_PATH_ESCAPE]` 并禁用该 scope（防符号链接逃逸 / 指向仓库根）。
 4. 读取 `entries.jsonl`（存在时）：`entriesPath = path.join(realDir, 'entries.jsonl')`，以 `openSync(entriesPath, O_RDONLY | O_NOFOLLOW)` 打开（POSIX；不可用时至少 `fstatSync` 校验普通文件）；`ENOENT` → 该 scope 为空记忆、不算失败；**同一 fd** 上 `fstatSync` 判定 `isFile()` 与 `size ≤ MAX_MEMORY_STORE_READ_BYTES`，再 `readFileSync(fd, 'utf8')`，`finally` 中 `closeSync(fd)`；`ELOOP` / 非普通文件（`!isFile()`）→ 告警 `[MEMORY_PATH_ESCAPE]` 并禁用该 scope；超过读取硬上限 → 告警 `[MEMORY_STORE_OVERSIZED]` 并禁用该 scope；其余 open / read I/O 失败 → 告警 `[MEMORY_SCOPE_DISABLED]` 并禁用该 scope（`open 阶段 / 安全失败` 分工见 3.2）。
 
 **写入阶段**：
-1. 若 scope 尚未初始化（project scope；首次写入建目录）：**先对目标目录最近的已存在祖先做 `realpath`，断言其位于 `projectRoot` 内（允许等于 `projectRoot` 自身——默认 `<projectRoot>/.harness/memory` 在 `.harness` 尚未创建时最近祖先就是 `projectRoot`），并把「尚未存在的尾段」拼到真实祖先上断言拼接结果位于 `projectRoot` 内且不等于 `projectRoot` 自身**；随后 `mkdir(dir, { recursive: true, mode: 0o700 })`，再对创建后的目录 `realDir = realpath(dir)` 执行与加载阶段相同的严格子目录断言（`realDir !== realpath(projectRoot)` 且 inside）。任一断言失败或 `mkdir` 后发现越界 → 告警 `[MEMORY_PATH_ESCAPE]`、置 `available = false`（禁用），本次工具调用抛 `MEMORY_PATH_ESCAPE`（见 3.2）；前置断言保证不会在 `projectRoot` 外创建目录（并发替换父目录仍属 8 节已知局限）。
+1. 写入前按 `inspectMemoryDir(dir)` 结果判定（以**目录当前是否存在**为准，不用「scope 是否已初始化」标志——`load()` 之后目录可能被其他进程创建）：
+   - `missing` → 执行创建。**user scope**：`mkdir(dir, { recursive: true, mode: 0o700 })` 后 `realDir = realpath(dir)`（失败按安全失败处理），不做 `projectRoot` 围栏断言。**project scope**：先对最深已存在前缀的 `realpath`（允许等于 `projectRoot` 自身——默认 `<projectRoot>/.harness/memory` 在 `.harness` 不存在时前缀就是 `projectRoot`）断言位于 `projectRoot` 内，再把尚未存在的尾段拼到真实前缀上断言完整候选路径位于 `projectRoot` 内且不等于自身；随后 `mkdir(dir, { recursive: true, mode: 0o700 })`，再对创建后的 `realDir = realpath(dir)` 执行与加载阶段相同的严格子目录断言（`realDir !== realpath(projectRoot)` 且 inside）。
+   - `bad`（坏链接 / 非目录）或 `mkdir` / `realpath` 后越界 → 告警 `[MEMORY_PATH_ESCAPE]`、置 `available = false`（禁用），本次工具调用抛 `MEMORY_PATH_ESCAPE`（见 3.2），不尝试创建或写入。前置断言保证不会在 `projectRoot` 外创建目录（并发替换父目录仍属 8 节已知局限）。
+   - `ok(realDir)`（目录当前已存在）：直接使用该 `realDir`；`project` scope 仍需执行严格子目录断言（失败同上：告警 `[MEMORY_PATH_ESCAPE]`、禁用、本次抛 `MEMORY_PATH_ESCAPE`）；**user scope 不做严格子目录断言**（user scope 没有 `projectRoot` 围栏）。
 2. 以 `openSync(entriesPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)` 打开文件（`entriesPath = path.join(realDir, 'entries.jsonl')`；POSIX；`O_NOFOLLOW` 不可用平台先校验父目录 `realpath` 并用 `fstatSync` 确认普通文件），同一 fd 上 `fstatSync(fd)` 校验 `isFile()` 后用循环 `writeSync(fd, buffer, offset)` 写入整块事件（必要时先写前导 `\n`，见 3.2 记账口径），`finally` 中 `closeSync(fd)`；不存在 `lstat` 后再按路径追加的窗口。
 3. 失败归属按 3.2「open 阶段与 write 阶段」分工：open 阶段 `ELOOP` / 符号链接 / 非普通文件 → 告警 `[MEMORY_PATH_ESCAPE]`、禁用该 scope（`available = false`），本次抛 `MEMORY_PATH_ESCAPE`；open 阶段其他 I/O 失败或 write 阶段失败（含短写返回 0）→ 抛 `MEMORY_STORE_IO_FAILED`（write 失败时用 `fstatSync(fd).size` 同步 `fileBytes`；若已写入部分字节，另把 `needsNewline` 置为 `true`，不改变内存 Map），错误消息带 scope 与路径，不含内容正文。
 
@@ -251,7 +262,7 @@ memory:
 
 路径解析提示：`memory.user.dir` / `memory.project.dir` 的相对路径按**定义层基准目录**解析（现有 `resolveConfigPath` 约定）：用户层 root 是 `~/.harness`，项目 / 本地层 root 是 `projectRoot`，显式 `--config` 层 root 是启动 `cwd`（与 `projectRoot` 可能不同）。因此用户层写 `memory.project.dir: .harness/memory` 会解析成 `~/.harness/.harness/memory` 而被 4.3 判越界回退，显式层写相对路径也会按 `cwd` 解析而可能越界；**`memory.project.dir` 一律建议写绝对路径或放在项目层配置**（项目层写 `.harness/memory` 会解析为 `<projectRoot>/.harness/memory`），`memory.user.dir` 建议写 `~/.harness/memory` 或绝对路径；日常依赖默认值即可。
 
-非配置常量：模型硬常量（schema 与 store 校验共用）定义在 `src/memory/types.ts`；配置上限常量定义在 `src/config/validate.ts`（与 `DEFAULT_SKILLS_INDEX_MAX_BYTES` / `MAX_SKILLS_INDEX_MAX_BYTES` 并列），`config` 不导入 `memory`，`memory/tools.ts` 向下导入配置常量用于公共入参校验（见 7.2、7.4）。
+非配置常量：模型硬常量（schema 与 store 校验共用）定义在 `src/memory/types.ts`；配置上限常量定义在 `src/config/validate.ts`（与 `DEFAULT_SKILLS_INDEX_MAX_BYTES` / `MAX_SKILLS_INDEX_MAX_BYTES` 并列），`config` 不导入 `memory`，`memory` 的 `store.ts` / `tools.ts` / `prompt.ts` 均按需向下导入配置常量用于公共入参校验（见 7.2、7.4）。
 
 | 常量 | 定义位置 | 值 | 用途 |
 | --- | --- | --- | --- |
@@ -310,12 +321,12 @@ export interface ResolvedMemoryConfig {
 
 1. 默认值：`enabled = true`；各上限默认值见 4.1；`user.dir = path.join(context.home, '.harness', 'memory')`；`project.dir = path.join(context.projectRoot, '.harness', 'memory')`；`project.enabled = true`。
 2. `memory.user.dir` 直接取合并后的值（项目 / 本地层字段已在第 2 步剥离，不会出现项目层覆盖后丢弃用户层值的问题）；缺省用默认目录。
-3. **`memory.project.dir` 范围限制**：无论来自哪一层，均用 `resolveRealPath` + `isPathWithin(context.projectRoot, dir)`（现有私有函数）校验，并额外要求 `resolveRealPath(dir) !== resolveRealPath(context.projectRoot)`——`isPathWithin` 对等于 `projectRoot` 自身返回 true，若放行会把 `entries.jsonl` 写到仓库根，因此必须是**严格子目录**；不满足（越出 `projectRoot` 或等于 `projectRoot` 自身）则回退默认 `<projectRoot>/.harness/memory` 并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`。
-4. **目录重合去重**：用 `resolveRealPath` 比较 `user.dir` 与 `project.dir` 的真实路径（目录可能尚不存在，`resolveRealPath` 会对最近存在祖先做 realpath 后拼回）；两者相同 → 将有效 `project.enabled` 置为 false 并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`（消息说明两 scope 指向同一目录，已禁用项目记忆）。无论路径来自哪一层都执行本规则。
+3. **`memory.project.dir` 范围限制**：无论来自哪一层，均按与 store `inspectMemoryDir` 一致的严格路径解析（见 3.3：逐段 `lstat`，遇符号链接即解析目标；`realpath` 失败 / 悬空或循环坏链接 / 目标非目录一律视为坏链接，**不把坏链接段当普通尾段拼回**）得到 `realDir` 后，用 `isPathWithin(context.projectRoot, realDir)` 且 `realDir !== realProjectRoot`（严格子目录）校验；不满足（越出 `projectRoot`、等于 `projectRoot` 自身或为坏链接）则回退默认 `<projectRoot>/.harness/memory` 并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`。
+4. **目录重合去重**：用严格解析后的真实路径比较 `user.dir` 与 `project.dir`：`user.dir` 若为坏链接（`realpath` 失败 / 非目录）回退默认 `~/.harness/memory` 并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`；`project.dir` 坏链接已由规则 3 回退默认并告警；双方均解析成功后（目录可能尚不存在：仅不存在尾段在真实祖先下拼回，坏链接不拼回）比较，相同 → 将有效 `project.enabled` 置为 false 并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`（消息说明两 scope 指向同一目录，已禁用项目记忆）。无论路径来自哪一层都执行本规则。
 5. `project.enabled` 只决定有效配置开关；是否真正可用还要结合 `config.trustProject`，由 bootstrap 判定（未信任仓库即使 `project.enabled: true` 也跳过，见 7.3）。
 6. 返回结果加入 `ResolvedConfig` 并 `deepFreeze`。
 
-配置告警码 `CONFIG_PROJECT_SCOPE_RESTRICTED` 的三种触发场景：项目 / 本地层（无论是否受信任）设置 `memory.user.dir` 被剥离；`memory.project.dir` 越出 `projectRoot` 或等于 `projectRoot` 自身而回退默认；user / project 目录真实路径重合导致禁用 project scope。其余复用 `CONFIG_UNTRUSTED_PROJECT_IGNORED`、`CONFIG_VALUE_CLAMPED`。
+配置告警码 `CONFIG_PROJECT_SCOPE_RESTRICTED` 的四种触发场景：项目 / 本地层（无论是否受信任）设置 `memory.user.dir` 被剥离；`memory.project.dir` 越出 `projectRoot`、等于 `projectRoot` 自身或为坏链接而回退默认；`memory.user.dir` 为坏链接而回退默认；user / project 目录真实路径重合导致禁用 project scope。其余复用 `CONFIG_UNTRUSTED_PROJECT_IGNORED`、`CONFIG_VALUE_CLAMPED`。
 
 ### 4.4 类型与导出
 
@@ -350,7 +361,8 @@ Call `memory__recall` with an id or keywords to read full entries. Call `memory_
 
 - 依次尝试把条目加入列表，若加入后 `prefix + entries + footer` 的 UTF-8 字节数超过 `indexMaxBytes` 则停止，并追加截断说明：
   `[memory index truncated: additional entries omitted due to memory.indexMaxBytes]`
-- 再从尾部回退已保留条目直到带截断说明也满足预算；极端预算下若连标题 / 说明都放不下，用 UTF-8 安全前缀截断（复用 `decodeUtf8Prefix` 或等价实现）。
+- 再从尾部回退已保留条目直到带截断说明也满足预算；**按完整条目行回退**（每条标题行已先完成 `MEMORY_FORBIDDEN_CHARS` 转义，整行丢弃，**不使用字节前缀截断**，避免切断 `\uXXXX` 转义序列或行结构）。
+- 极端预算下若连第一条目行都放不下（或无任何条目可保留）→ 返回仅含截断说明的 `prompt`（不注入空记忆段的条件由 bootstrap 按非空片段处理）；若截断说明本身超过 `indexMaxBytes`，仍输出完整截断说明（与 6.2 召回预算的极端分支一致，是唯一允许超出预算的情况）；无条目且无需截断时仍返回空字符串。
 - 告警去重：`renderMemoryPrompt` 保持纯函数并返回 `{ prompt, truncated, signature }`。`signature` 固定定义为 `sha256(JSON.stringify([indexMaxBytes, totalCount, retainedIds]))` 的十六进制摘要（`node:crypto` 的 `createHash('sha256')`；`totalCount` 为参与渲染的合并条目总数，`retainedIds` 为截断后保留条目的有序 id 列表），仅在 `truncated === true` 时参与去重。bootstrap 的 getter 闭包记录上次告警签名：本次发生截断且（上次无记录或签名不同）时 `warn('[MEMORY_INDEX_TRUNCATED] ...')` 并更新记录；本次不截断时清除记录，后续恢复截断会重新告警。动态 system 每次 `buildRequest()` 都会渲染，但同一组条目 + 同一预算不会按 step 刷告警；条目集合变化（含中间条目被替换）导致签名变化时再告警。
 - 每个 scope 加载遇到容器级问题时只在加载阶段告警一次（不随渲染重复）。
 
@@ -415,7 +427,8 @@ Schema：
 5. 字节预算与转义（顺序固定，避免切断转义序列或 `| ` 前缀）：
    - 先对每条候选完成输出转义（`MEMORY_FORBIDDEN_CHARS` → `\uXXXX`，正文换行与 `\t` 保留）并给正文加上 `| ` 前缀，生成完整条目块；预算按**转义后的最终 UTF-8 字节**计（`\uXXXX` 实际占 6 字节、`| ` 前缀计入）。
    - 截断说明 `[recall output truncated at <maxBytes> bytes; narrow the query or raise memory.recall.maxBytes]` 需要追加时**计入** `recall.maxBytes`（先预留其 UTF-8 字节数）；scope 不可用说明行**不计入** `recall.maxBytes`（数量固定 ≤ 2 行，独立附加）。
-   - 按排序顺序累加条目块（块间空行 `\n\n` 计入）。若加入下一条后「已用字节 + 截断说明预留 + 新块字节」超过 `maxBytes` → 停止并标记 truncated；若第一条块放不下，则按**完整行**从末尾回退（每一行都已完成转义与 `| ` 前缀，绝不切断 `\uXXXX` 序列或 `| ` 前缀；若首行也放不下则整条不输出），必要时只剩截断说明；极端配置下 `maxBytes` 连截断说明都放不下，仍输出完整截断说明（唯一允许超出预算的情况）。
+   - 按排序顺序累加条目块（块间空行 `\n\n` 计入）。若加入下一条后「已用字节 + 截断说明预留 + 新块字节」超过 `maxBytes` → 停止并标记 truncated；若第一条块放不下，则按**完整行**从末尾回退（每一行都已完成转义与 `| ` 前缀，绝不切断 `\uXXXX` 序列或 `| ` 前缀；若首行也放不下则整条不输出）。
+   - **极端预算分支**：候选集非空但一条都放不下（首行也超预算 → 全部整条不输出）时，输出**只有截断说明**（不输出 `No memories matched.`）；`No memories matched.` 仅用于候选集为空 / 过滤后 0 条，此时不标记 truncated、也没有截断说明。第一条回退到整条不输出后即停止，**不再尝试后续可能更短的条目**（保持排序前缀语义，标记 truncated）；极端配置下 `maxBytes` 连截断说明都放不下，仍输出完整截断说明（与截断说明预留规则一起构成唯一允许超出预算的情况）。
 6. 输出格式（每条一个块，块间空一行；正文每行加 `| ` 前缀，避免正文中的 `[N] ...` 行被误认为条目头）：
 
 ```
@@ -434,9 +447,9 @@ tags: language
 - 只有未加 `| ` 前缀的 `[N] [<scope>][<kind>] <title> (<id>)` 行是条目头；正文空行输出 `|`（仅一个竖线），正文中的 `[3] [user][fact] ...` 会显示为 `| [3] [user][fact] ...`。
 - 输出转义：`title` / `tags` / `content` 中的 `MEMORY_FORBIDDEN_CHARS` 按 2.1 替换为 `\uXXXX` 可见转义（正文的换行保留、制表符保留；其余控制字符 / 双向格式符均转义）。
 - `tags` 为空时该行输出 `tags: (none)`。
-- 无结果输出固定字符串：`No memories matched.`
+- **筛选后 0 条**（候选集为空 / 过滤后无匹配）输出固定字符串：`No memories matched.`；候选非空但全部因预算被淘汰时只输出截断说明（见第 5 条极端预算分支），不打 `No memories matched.`。
 - 未指定 `scope` 且存在不可用 scope 时：在输出末尾按 `user` → `project` 顺序为每个不可用 scope 单独一行追加 `(<scope> scope unavailable: <reason>)`。`<reason>` 由工具层的 scope 绑定解析：绑定为 `{ reason }` 时直接使用（`untrusted` = 未信任仓库跳过项目 scope，**未信任时恒为 `untrusted`，与 `project.enabled` 无关**；`disabled` = 已信任且 `memory.project.enabled === false`，含目录重合禁用）；绑定为 `{ store }` 但 `store.available === false`（加载失败或运行期写入安全失败被禁用）时为 `unavailable`（对应 `MEMORY_SCOPE_DISABLED` / `MEMORY_PATH_ESCAPE` / `MEMORY_STORE_OVERSIZED`）。空结果时输出为：`No memories matched.` 换行后接上述不可用说明行（可能有一行或多行）。
-- **末尾段落顺序与分隔**（同时出现多类末尾说明时固定为）：① 截断说明 `[recall output truncated ...]` → ② scope 不可用说明行（`user` → `project`）；末尾说明与最后一个条目块之间用**单个换行 `\n`** 分隔（不加空行），多条说明各自成行；空结果时 `No memories matched.` 作为首行，其后只可能有 ②（无结果不会截断，首行与说明行之间同样单个 `\n`）。这样模型不会把「scope 未加载」误判为「该 scope 记忆为空」，精确字符串断言也唯一确定。
+- **末尾段落顺序与分隔**（同时出现多类末尾说明时固定为）：① 截断说明 `[recall output truncated ...]` → ② scope 不可用说明行（`user` → `project`）；末尾说明与最后一个条目块之间用**单个换行 `\n`** 分隔（不加空行），多条说明各自成行；筛选后 0 条时 `No memories matched.` 作为首行，其后只可能有 ②（0 条不会截断，首行与说明行之间同样单个 `\n`）；候选非空但全被预算淘汰时以 ① 开头（其后可接 ②），同样单个 `\n` 分隔。这样模型不会把「scope 未加载」误判为「该 scope 记忆为空」，精确字符串断言也唯一确定。
 
 ### 6.3 `memory__remember`
 
@@ -462,7 +475,7 @@ Schema：
 
 行为：
 
-1. 目标 scope 与 `id`：**传 `id` 时忽略 `scope`**，在所有可用 scope 中按 `id` 定位活动条目并更新其原属 scope（避免更新 project 条目却因缺省 `scope: 'user'` 得到误导性的 `MEMORY_ENTRY_NOT_FOUND`）；不传 `id`（新建）时 `scope` 缺省为 `user`，该 scope 不可用（未信任 / 配置禁用 / 初始化失败）→ `MEMORY_SCOPE_UNAVAILABLE`（错误信息带 reason）。工具描述明确：跨项目的个人偏好与通用教训用 `user`，仅与当前仓库有关的约定 / 决策 / 踩坑用 `project`。
+1. 目标 scope 与 `id`：**传 `id` 时忽略 `scope`**，按固定顺序 **`user` → `project`** 在所有可用 scope 中查找活动条目，先命中者生效并更新其原属 scope（避免更新 project 条目却因缺省 `scope: 'user'` 得到误导性的 `MEMORY_ENTRY_NOT_FOUND`；手工复制 / 跨进程导致两个 scope 出现相同 `id` 时，只更新 `user` 侧条目，`project` 侧保持不动）；不传 `id`（新建）时 `scope` 缺省为 `user`，该 scope 不可用（未信任 / 配置禁用 / 初始化失败）→ `MEMORY_SCOPE_UNAVAILABLE`（错误信息带 reason）。工具描述明确：跨项目的个人偏好与通用教训用 `user`，仅与当前仓库有关的约定 / 决策 / 踩坑用 `project`。
 2. 执行校验（2.5 入队前部分）：trim 并存储 trim 后的值、码点长度、控制字符、字节上限、密钥扫描。
 3. 不传 `id`：在目标 scope 新建，生成 id；写队列任务内检查活动条目数 ≥ `maxEntries` → `MEMORY_LIMIT_REACHED`，并检查 `fileBytes` 软配额与硬上限（2.5、3.4）。
 4. 传 `id`：写队列任务内确认条目仍存在（不存在或已删除 → `MEMORY_ENTRY_NOT_FOUND`），在当前 `maxEntryBytes` 下校验后整体覆盖 `kind/title/content/tags` 并保留 `createdAt`；`scope` 字段被忽略。
@@ -485,7 +498,7 @@ Schema：
 行为：
 
 1. 入队前与 `remember` 使用同一 id 口径：schema 拦截明显非法长度（`minLength: 1` / `maxLength: 66`）；store 校验 `id` 格式不匹配 `^m_[A-Za-z0-9-]{1,64}$` → `MEMORY_ENTRY_INVALID`（与 `remember` 一致）。
-2. 写队列任务内在所有可用 scope 中按 `id` 查找活动条目；找不到 → `MEMORY_ENTRY_NOT_FOUND`（含已删除条目）。
+2. 写队列任务内按固定顺序 **`user` → `project`** 在所有可用 scope 中查找活动条目，先命中者生效（重复 `id` 时只删除 `user` 侧条目，`project` 侧保持）；找不到 → `MEMORY_ENTRY_NOT_FOUND`（含已删除条目）。
 3. 在对应 scope 追加 `delete` 事件并更新内存 Map 与 `fileBytes`；`source.sessionId` 取 `ToolContext.sessionId`；`forget` **不受 4 MiB 软配额限制，但受 32 MiB 硬上限约束**（硬上限触顶时 `MEMORY_STORE_HARD_LIMIT`，见 2.5 / 3.2）；`forget` 释放 `maxEntries` 活动条目数并满足隐私删除，但事件日志只追加，**不会减少 `fileBytes`**。若文件已达 32 MiB 硬上限无法 append delete，按 10.4.1「隐私删除」步骤停进程后手工移除该 `id` 的全部事件行（含 upsert / delete），移除后回放即不可见且无残留。
 4. 返回 `Forgot memory <id> [<scope>] <title>`；`<title>` 取自既有条目，**必须按 2.1 转义 `MEMORY_FORBIDDEN_CHARS` 为 `\uXXXX`**（历史条目可能含 ANSI / 双向控制字符，避免其再次进入终端与日志）。
 5. 不提供按标题 / 查询批量删除；批量清理由用户手工编辑文件或多次调用完成。
@@ -502,9 +515,9 @@ Schema：
 | `MEMORY_STORE_TOO_LARGE` | 新建 / 更新会超过 4 MiB 写入软配额（提示按 10.4.1 手工压缩） |
 | `MEMORY_STORE_HARD_LIMIT` | 任何 append（新建 / 更新 / `forget`）会超过 32 MiB 硬上限（scope 仍可用，需按 10.4.1 手工压缩；超限时隐私删除按 10.4.1「隐私删除」手工移除该 id 全部行） |
 | `MEMORY_SECRET_REJECTED` | 命中密钥扫描模式 |
-| `MEMORY_PATH_ESCAPE` | 写入阶段 open / fstat 发现 `ELOOP`、符号链接或非普通文件，或写入阶段目录严格子目录断言失败（同时禁用该 scope 并置 `available = false`；加载阶段同名告警） |
+| `MEMORY_PATH_ESCAPE` | 写入阶段 open / fstat 发现 `ELOOP`、符号链接或非普通文件，或写入阶段 **project scope** 目录严格子目录断言失败（同时禁用该 scope 并置 `available = false`；加载阶段同名告警） |
 | `MEMORY_SCOPE_UNAVAILABLE` | 指定 scope 不可用（`untrusted` / `disabled` / `unavailable`），错误信息带 reason |
-| `MEMORY_STORE_IO_FAILED` | 创建目录 / open 的非安全 I/O 失败或写入失败（含 `writeSync` 短写返回 0）；write 失败时以 `fstatSync(fd).size` 同步 `fileBytes`，内存 Map 不更新 |
+| `MEMORY_STORE_IO_FAILED` | 创建目录 / open 的非安全 I/O 失败或写入失败（含 `writeSync` 短写返回 0）；write 失败时以 `fstatSync(fd).size` 同步 `fileBytes`，已写入部分字节时把 `needsNewline` 置为 `true`，内存 Map 不更新 |
 | `MEMORY_INVALID_OPTIONS` | 公共构造入口（`FileMemoryStore` / `createMemoryTools` / `renderMemoryPrompt`）收到非法或越界参数，见 7.4；不属工具调用路径 |
 
 运行时告警（通过 `warn` 回调，默认 `console.warn('[memory] ...')`）：
@@ -512,7 +525,7 @@ Schema：
 | 告警前缀 | 触发条件 |
 | --- | --- |
 | `MEMORY_ENTRY_SKIPPED` | 回放遇到坏行 / 未知事件类型 / 末尾半截行 |
-| `MEMORY_ENTRY_UNSAFE_CHARS` | 回放行含 `MEMORY_FORBIDDEN_CHARS`：**每次加载汇总一条**（`<file>: <N> 行，首行第 <line> 行`），不跳过、不丢条目；输出时转义显示（见 2.1 / 2.3） |
+| `MEMORY_ENTRY_UNSAFE_CHARS` | 回放行含 `MEMORY_FORBIDDEN_CHARS`：**每次加载汇总一条**，模板与 2.3 规则 9 唯一一致：`[MEMORY_ENTRY_UNSAFE_CHARS] <file>: <N> 行含被禁控制字符，输出时转义显示（首行第 <line> 行）`；不跳过、不丢条目，输出时转义显示（见 2.1） |
 | `MEMORY_PATH_ESCAPE` | 目录 / `entries.jsonl` 为符号链接、非普通文件、`ELOOP`、真实路径逃逸或 project 目录等于 `projectRoot` 自身 |
 | `MEMORY_SCOPE_DISABLED` | 目录类型错误、加载阶段不可访问等 I/O 失败导致该 scope 被禁用 |
 | `MEMORY_STORE_OVERSIZED` | 加载时 `entries.jsonl` 超过 32 MiB 硬上限，该 scope 被禁用 |
@@ -520,7 +533,7 @@ Schema：
 | `MEMORY_INDEX_TRUNCATED` | 索引卡超过 `indexMaxBytes` 被截断（按 5.2 签名去重） |
 | `MEMORY_UNTRUSTED_PROJECT_SKIPPED` | 项目记忆因 `trustProject=false` 被跳过（即使 `project.enabled === false` 也输出，保留信任指引） |
 
-说明：存储相关的三通道语义使用不同字符串——`MEMORY_STORE_TOO_LARGE`（工具错误，软配额拒绝新建 / 更新）、`MEMORY_STORE_HARD_LIMIT`（工具错误，超 32 MiB 拒绝新建 / 更新，`forget` 豁免）、`MEMORY_STORE_OVERSIZED`（运行时告警，加载超限禁用 scope），排查时可直接区分；`MEMORY_STORE_NEAR_LIMIT` 为运行时告警。`MEMORY_PATH_ESCAPE` 在告警与工具错误通道同名同义（open 阶段安全失败），此时 scope 被禁用，后续调用改报 `MEMORY_SCOPE_UNAVAILABLE`（reason `unavailable`）。
+说明：存储相关的三通道语义使用不同字符串——`MEMORY_STORE_TOO_LARGE`（工具错误，软配额拒绝新建 / 更新）、`MEMORY_STORE_HARD_LIMIT`（工具错误，超 32 MiB 拒绝任何 append，含 `forget`）、`MEMORY_STORE_OVERSIZED`（运行时告警，加载超限禁用 scope），排查时可直接区分；`MEMORY_STORE_NEAR_LIMIT` 为运行时告警。`MEMORY_PATH_ESCAPE` 在告警与工具错误通道同名同义（open 阶段安全失败或 project scope 目录严格子目录断言失败），此时 scope 被禁用，后续调用改报 `MEMORY_SCOPE_UNAVAILABLE`（reason `unavailable`）。
 
 配置告警：`CONFIG_UNTRUSTED_PROJECT_IGNORED`（未信任层 `memory` 被忽略）、`CONFIG_VALUE_CLAMPED`（可信层越界截断）、`CONFIG_PROJECT_SCOPE_RESTRICTED`（项目 / 本地层设置 `memory.user.dir` 被剥离、`memory.project.dir` 越出 `projectRoot` 或等于 `projectRoot` 自身而回退默认、或两 scope 目录真实路径重合导致禁用 project scope）。
 
@@ -542,13 +555,13 @@ src/memory/
 职责边界：
 
 - `types.ts`：纯类型、模型硬常量（`MAX_MEMORY_TITLE_CHARS` / `MAX_MEMORY_TAGS` / `MAX_MEMORY_TAG_CHARS` / `MAX_MEMORY_ID_CHARS` / `MAX_MEMORY_STORE_BYTES` / `MAX_MEMORY_STORE_READ_BYTES`）、`MEMORY_FORBIDDEN_CHARS`、条目字段校验函数（纯函数，便于单测与工具 / 回放 / 压缩脚本共用），包括 `isValidIsoTimestamp`、`hasForbiddenChars` / `sanitizeForOutput`。
-- `store.ts`：`FileMemoryStore` 具体类（不提前抽象多存储接口），构造参数包含 `scope`、`dir`、`projectRoot?`（project scope 严格子目录校验用）、`maxEntryBytes`、`maxEntries`、`warn`；暴露 `load()`、`listActive()`、`get(id)`、`recall(input)`、`remember(input, context)`、`forget(id, context)`、`available`（`load()` 后的布尔值；**可在运行期因写入阶段 open 安全失败（`MEMORY_PATH_ESCAPE`）置为 `false`**，被禁用后工具层一律按 `unavailable` 处理）；内部维护活动 Map、写队列、`needsNewline`、`fileBytes` 与软配额告警阈值标记（50% / 80% 各一次，加载时已越多档只记最高档，见 3.2）；`available === false` 时工具层映射为 `unavailable` reason（见 6.2）。`memory__remember(content)` 的单条字节上限使用构造时传入的 `maxEntryBytes`，回放不校验该可配置值（2.3 规则 9）。
+- `store.ts`：`FileMemoryStore` 具体类（不提前抽象多存储接口），构造参数包含 `scope`、`dir`、`projectRoot`（`scope === 'project'` 时**必填**，用于严格子目录校验；`scope === 'user'` 时忽略）、`maxEntryBytes`、`maxEntries`、`warn`；暴露 `load()`、`listActive()`、`get(id)`、`recall(input)`、`remember(input, context)`、`forget(id, context)`、`available`（`load()` 后的布尔值；**可在运行期因写入阶段 open 安全失败（`MEMORY_PATH_ESCAPE`）置为 `false`**，被禁用后工具层一律按 `unavailable` 处理）；内部维护活动 Map、写队列、`needsNewline`、`fileBytes` 与软配额告警阈值标记（50% / 80% 各一次，加载时已越多档只记最高档，见 3.2）；`available === false` 时工具层映射为 `unavailable` reason（见 6.2）。`memory__remember(content)` 的单条字节上限使用构造时传入的 `maxEntryBytes`，回放不校验该可配置值（2.3 规则 9）。
 - `prompt.ts`：纯函数 `renderMemoryPrompt(entries, indexMaxBytes)`，返回 `{ prompt, truncated, signature }`（`signature` 定义见 5.2），渲染标题 / 标签时按 2.1 转义；不直接触碰文件、不调用 `warn`（截断告警由 bootstrap getter 按签名去重后发出）。
 - `tools.ts`：`createMemoryTools(options)`，工具层负责把 `ToolContext`、scope 绑定与可用性解析、输出格式（含正文 `| ` 前缀与转义）与错误码映射好；业务校验与写入下沉到 store。`options.scopes` 形如 `{ user: MemoryScopeBinding; project: MemoryScopeBinding }`，`MemoryScopeBinding = { store: FileMemoryStore } | { reason: 'untrusted' | 'disabled' }`；调用时解析：`{ reason }` 直接作为不可用原因；`{ store }` 且 `store.available === false` 时原因取 `'unavailable'`；否则可用。`untrusted` / `disabled` 由 bootstrap 填入，不依赖 store 产生（见 7.3）。
 
 ### 7.2 依赖方向
 
-遵循 `AGENT.md` 第 4 节方向，不产生环：`types / errors → tools / session / config`，`memory` 依赖 `types / errors / config（类型与配置常量） / tools/builtin 的 isPathInside 与 decodeUtf8Prefix`，`runtime/bootstrap` 依赖 `memory`。`config` 不导入 `memory`：配置相关默认值 / 上限常量（`MAX_MEMORY_RECALL_LIMIT` 及 `memory.indexMaxBytes` / `maxEntryBytes` / `maxEntries` / `recall.maxBytes` 的默认值与上限，命名如 `DEFAULT_MEMORY_INDEX_MAX_BYTES`、`MAX_MEMORY_INDEX_MAX_BYTES`）放在 `config/validate.ts`（与 `DEFAULT_SKILLS_INDEX_MAX_BYTES` / `MAX_SKILLS_INDEX_MAX_BYTES` 一致）；`memory` 的 `store.ts` / `tools.ts` / `prompt.ts` 均按需向下导入这些常量（用于 7.4 公共入参校验，各自只导入用到的上限 / 默认值：`store.ts` 校验 `maxEntryBytes` / `maxEntries`，`tools.ts` 校验 `recall.limit` / `recall.maxBytes`，`prompt.ts` 校验 `indexMaxBytes`）；模型硬常量（`MAX_MEMORY_TITLE_CHARS` / `MAX_MEMORY_TAGS` / `MAX_MEMORY_TAG_CHARS` / `MAX_MEMORY_STORE_BYTES` / `MAX_MEMORY_STORE_READ_BYTES`）留在 `memory/types.ts`，命名不与配置常量混淆。
+遵循 `AGENT.md` 第 4 节方向，不产生环：`types / errors → tools / session / config`，`memory` 依赖 `types / errors / config（类型与配置常量） / tools/builtin 的 isPathInside`（索引卡与召回截断均按完整行边界回退，不再使用 `decodeUtf8Prefix` 做字节前缀截断），`runtime/bootstrap` 依赖 `memory`。`config` 不导入 `memory`：配置相关默认值 / 上限常量（`MAX_MEMORY_RECALL_LIMIT` 及 `memory.indexMaxBytes` / `maxEntryBytes` / `maxEntries` / `recall.maxBytes` 的默认值与上限，命名如 `DEFAULT_MEMORY_INDEX_MAX_BYTES`、`MAX_MEMORY_INDEX_MAX_BYTES`）放在 `config/validate.ts`（与 `DEFAULT_SKILLS_INDEX_MAX_BYTES` / `MAX_SKILLS_INDEX_MAX_BYTES` 一致）；`memory` 的 `store.ts` / `tools.ts` / `prompt.ts` 均按需向下导入这些常量（用于 7.4 公共入参校验，各自只导入用到的上限 / 默认值：`store.ts` 校验 `maxEntryBytes` / `maxEntries`，`tools.ts` 校验 `recall.limit` / `recall.maxBytes`，`prompt.ts` 校验 `indexMaxBytes`）；模型硬常量（`MAX_MEMORY_TITLE_CHARS` / `MAX_MEMORY_TAGS` / `MAX_MEMORY_TAG_CHARS` / `MAX_MEMORY_STORE_BYTES` / `MAX_MEMORY_STORE_READ_BYTES`）留在 `memory/types.ts`，命名不与配置常量混淆。
 
 ### 7.3 bootstrap 装配流程（`src/runtime/bootstrap.ts`）
 
@@ -583,7 +596,7 @@ src/memory/
 - `renderMemoryPrompt`；
 - 配置类型 `ResolvedMemoryConfig`。
 
-**入参契约**：上述公共入口除接受 `loadHarnessConfig` 产出的 `ResolvedMemoryConfig` 外，也在构造 / 调用时做基本边界校验，避免越界值导致异常行为（如 `recall.limit: 0` 使 schema `maximum: 0` 拒绝所有 `limit`、`indexMaxBytes: 0` 永远截断、`maxEntryBytes: 0` 使所有写入失败）：`maxEntryBytes` 正整数且 ≤ 8192、`maxEntries` 正整数且 ≤ 1000、`recall.limit` 正整数且 ≤ `MAX_MEMORY_RECALL_LIMIT`（20）、`recall.maxBytes` 正整数且 ≤ 65536、`indexMaxBytes` 正整数且 ≤ 32768，`dir` 非空字符串，`scopes` / `reason` 取值合法；非法时抛 `HarnessError`（`MEMORY_INVALID_OPTIONS`）。理由：这些入口从 `src/index.ts` 公共导出，属 `AGENT.md` 第 6 节允许做校验的系统边界（外部 API / 调用方），第三方可能不经过 `loadHarnessConfig` 直接构造；库内 bootstrap 路径传入的已解析配置只会通过校验、不会触发该错误。
+**入参契约**：上述公共入口除接受 `loadHarnessConfig` 产出的 `ResolvedMemoryConfig` 外，也在构造 / 调用时做基本边界校验，避免越界值导致异常行为（如 `recall.limit: 0` 使 schema `maximum: 0` 拒绝所有 `limit`、`indexMaxBytes: 0` 永远截断、`maxEntryBytes: 0` 使所有写入失败）：`maxEntryBytes` 正整数且 ≤ 8192、`maxEntries` 正整数且 ≤ 1000、`recall.limit` 正整数且 ≤ `MAX_MEMORY_RECALL_LIMIT`（20）、`recall.maxBytes` 正整数且 ≤ 65536、`indexMaxBytes` 正整数且 ≤ 32768，`dir` 非空字符串，`scopes` / `reason` 取值合法；**`scope === 'project'` 时 `projectRoot` 必填且为非空字符串**（缺失 / 空串抛 `MEMORY_INVALID_OPTIONS`，避免跳过严格子目录围栏；`scope === 'user'` 时忽略 `projectRoot`）；非法时抛 `HarnessError`（`MEMORY_INVALID_OPTIONS`）。理由：这些入口从 `src/index.ts` 公共导出，属 `AGENT.md` 第 6 节允许做校验的系统边界（外部 API / 调用方），第三方可能不经过 `loadHarnessConfig` 直接构造；库内 bootstrap 路径传入的已解析配置只会通过校验、不会触发该错误。
 
 ### 7.5 文档更新
 
@@ -628,19 +641,19 @@ src/memory/
    - 回放：完整 upsert / delete、同 id 覆盖保留 `createdAt`、坏 JSON 行告警跳过、未知 type 跳过、`delete` 事件缺 `createdAt` 仍合法、末尾无换行完整记录正常回放并自动补换行、末尾半截行忽略（且下次追加先补 `\n`、追加失败不复位 `needsNewline`）、delete 不存在 id 静默、空文件 / 不存在目录为空、行按 trim 后值判长度并载入（不修改磁盘行）、`tags: null` 跳过、`source.sessionId` 为空字符串仍保留、非 `isValidIsoTimestamp`（如 `"2026"`）跳过；含被禁控制字符（C0 / DEL / C1 / 双向格式符如 `\x1b`、`\u202e`）的多行历史文件**每次加载汇总告警一条 `MEMORY_ENTRY_UNSAFE_CHARS`（不跳过）**，条目仍可查询 / 更新；**调小 `maxEntryBytes` 后历史上超限写入的条目仍正常加载、可查询、可按当前上限更新**（不被跳过）。
    - 写入：首次写入建目录与文件（可断言权限在 POSIX 下为 0700 / 0600 或至少存在）；新建生成 `m_` 前缀 id；`id` 格式非法报 `MEMORY_ENTRY_INVALID`（不忽略、不当新建）；更新保留 `createdAt` 并刷新 `updatedAt` / `source`；达到 `maxEntries` 拒绝新建但允许更新与删除；`content` 字节上限；标题 / 标签码点长度（含 emoji / 扩展区汉字与 schema 口径一致）、`MEMORY_FORBIDDEN_CHARS`（`title` / `tags` 含 C0 / DEL / C1 / 双向格式符，`content` 含除 `\n` / `\t` 外字符）拒绝且错误信息带字段名与首个违规码点；trim 后存储 trim 后的 `title` / `content` / `tags`；标签去重；密钥模式命中拒绝（trim 后输入）；直调 store 断言 `MEMORY_ENTRY_INVALID`（含 `forget` 非法 id）。
    - 容量与配额：`fileBytes` 记账与 `appendBytes`（含前导 `\n` 与行尾 `\n`）一致；4 MiB 软配额 50% / 80% 时各告警一次（重复写入不重复告警）；加载时已超 80% 只按最高档告警一次且不补发 50% 档；软配额触顶后新建 / 更新报 `MEMORY_STORE_TOO_LARGE`，`recall` 与 `forget` 仍可用且 `forget` 不减小 `fileBytes`；任何 append（含 `forget`）超 32 MiB 硬上限报 `MEMORY_STORE_HARD_LIMIT`（`forget` 仅不受软配额限制）；加载时超 32 MiB 报 `MEMORY_STORE_OVERSIZED` 并禁用该 scope（`available === false`）；`writeSync` 短写继续写完剩余字节、返回 0 视为 `MEMORY_STORE_IO_FAILED` 且内存 Map 不变；模拟部分写入后失败：用同 fd `fstatSync(fd).size` 同步 `fileBytes` **并把 `needsNewline` 置为 `true`**，同一进程内下一次成功追加先补 `\n`，回放后旧条目与新条目都能恢复（不会被粘行丢弃）；0 字节写入失败保持原 `needsNewline`（可用注入 / mock 或小文件边界测试）。
-   - 路径安全：目录为普通文件 → 禁用；悬空 / 循环符号链接目录 → 禁用（不当作空记忆）；**首次写入默认目录 `<projectRoot>/.harness/memory` 且 `.harness` 不存在时（最近已存在祖先是 `projectRoot` 自身）应成功创建，不被严格子目录断言误拒**；符号链接使祖先 / 目标逸出 `projectRoot` 或指向 `projectRoot` 自身 → 禁用且不创建目录；目录 / `entries.jsonl` 为符号链接 → 禁用（文件路径基于 `realDir` 直开 `O_NOFOLLOW`，`ELOOP` 可达）；open 阶段安全失败告警 `MEMORY_PATH_ESCAPE`、`available = false`、写入阶段本次抛 `MEMORY_PATH_ESCAPE` 后续该 scope 工具报 `MEMORY_SCOPE_UNAVAILABLE`；写入阶段目录严格子目录断言失败同样告警并抛 `MEMORY_PATH_ESCAPE` + 禁用；open / 写入其他 I/O 失败报 `MEMORY_STORE_IO_FAILED`（`ENOENT` 除外：加载视为空记忆、写入由 `O_CREAT` 创建）；project scope 目录逃出 `projectRoot` 或等于 `projectRoot` 自身（即使绕过配置解析直接构造 store / 符号链接指向）→ 禁用。
+   - 路径安全：目录为普通文件 → 禁用；悬空 / 循环符号链接目录 → 禁用（不当作空记忆）；**父段为悬空符号链接（如 `.harness` 是坏链接，`lstat('<root>/.harness/memory')` 会 `ENOENT`）必须被逐段 `lstat` 识别为 `bad` 并禁用，不能当作 `missing` 空记忆**；**首次写入默认目录 `<projectRoot>/.harness/memory` 且 `.harness` 不存在时（最近已存在祖先是 `projectRoot` 自身）应成功创建，不被严格子目录断言误拒**；**`load()` 时目录不存在、写入前被其他进程创建（`inspectMemoryDir` 返回 `ok`）时，project scope 仍执行严格子目录断言（指向越界 → `MEMORY_PATH_ESCAPE` + 禁用）；user scope 首次 / 后续写入都不做 `projectRoot` 围栏断言**；符号链接使祖先 / 目标逸出 `projectRoot` 或指向 `projectRoot` 自身 → 禁用且不创建目录；目录 / `entries.jsonl` 为符号链接 → 禁用（文件路径基于 `realDir` 直开 `O_NOFOLLOW`，`ELOOP` 可达）；open 阶段安全失败告警 `MEMORY_PATH_ESCAPE`、`available = false`、写入阶段本次抛 `MEMORY_PATH_ESCAPE` 后续该 scope 工具报 `MEMORY_SCOPE_UNAVAILABLE`；写入阶段 project scope 目录严格子目录断言失败同样告警并抛 `MEMORY_PATH_ESCAPE` + 禁用；open / 写入其他 I/O 失败报 `MEMORY_STORE_IO_FAILED`（`ENOENT` 除外：加载视为空记忆、写入由 `O_CREAT` 创建）；project scope 目录逃出 `projectRoot` 或等于 `projectRoot` 自身（即使绕过配置解析直接构造 store / 符号链接指向）→ 禁用；`scope: 'project'` 未传 / 空串 `projectRoot` 抛 `MEMORY_INVALID_OPTIONS`。
    - 并发：并发多次 `remember` 串行落入文件，回放后条目数与顺序正确；在 `maxEntries - 1` 时并发新建只有一条成功（容量校验在写队列任务内）；并发更新 / 删除同 id 结果与顺序一致。
-   - 跨 scope：id 查找、更新与删除在可用 scope 中定位（更新传错 scope 也作用于原属 scope）。
+   - 跨 scope：id 查找、更新与删除在可用 scope 中定位（更新传错 scope 也作用于原属 scope）；**两个 scope 手工出现相同 id 时按 `user` → `project` 固定顺序先命中者生效**：更新 / 删除只作用于 `user` 侧条目，`project` 侧保持原样。
 2. `test/memory/prompt.test.ts`
-   - 空条目返回 `prompt: ''`；排序（updatedAt 倒序、同时间 project 优先、id 稳定）；只含标题不含正文与 tags；精确字符串断言；超预算截断；极小预算 UTF-8 安全截断；标题 / 标签中的 `MEMORY_FORBIDDEN_CHARS` 转义为 `\uXXXX`；`{ truncated, signature }` 在条目集合与预算不变时保持稳定，`retainedIds` 中间条目被替换 / `totalCount` 变化 / `indexMaxBytes` 变化时 `signature` 改变（固定 sha256 定义）。
+   - 空条目返回 `prompt: ''`；排序（updatedAt 倒序、同时间 project 优先、id 稳定）；只含标题不含正文与 tags；精确字符串断言；超预算截断；**极小预算按完整条目行回退（不切断 `\uXXXX` 转义或行结构），首条放不下时仅输出截断说明；截断说明本身超过 `indexMaxBytes` 时仍完整输出**；标题 / 标签中的 `MEMORY_FORBIDDEN_CHARS` 转义为 `\uXXXX`；`{ truncated, signature }` 在条目集合与预算不变时保持稳定，`retainedIds` 中间条目被替换 / `totalCount` 变化 / `indexMaxBytes` 变化时 `signature` 改变（固定 sha256 定义）。
 3. `test/memory/tools.test.ts`
-   - 三个工具 schema 静态校验通过（`content.maxLength: 8192`、`id.maxLength: 66`）；`memory__recall` schema 的 `limit.maximum` 等于配置的 `memory.recall.limit`（传该值不被降级）；无 query、关键词加权、id 精确匹配、kind / tags / scope 过滤（`tags` 过滤不区分大小写；有 query 排序与无 query 一致：分数 → updatedAt → project 优先 → id）、空结果固定文案、limit 截断与 `recall.maxBytes` 截断、不可用 scope 报错（错误信息带 reason）；输出格式：正文每行 `| ` 前缀（正文内伪造的 `[3] ...` 行显示为 `| [3] ...`）、违规控制字符转义为 `\uXXXX`、**截断说明在前、scope 不可用说明行在后（`user` → `project`）**、空结果 `No memories matched.` 后接不可用说明；**预算规则**：按转义后最终 UTF-8 字节计（`\uXXXX` 6 字节、`| ` 前缀计入）、截断说明预留计入 `maxBytes`、不可用说明行不计入、截断只在完整行边界发生（不切断转义序列 / 前缀）、首行放不下则整条不输出；scope 绑定解析：`{ reason: 'untrusted' }` / `{ reason: 'disabled' }` / `{ store, available: false }` 三种来源分别产生 `untrusted` / `disabled` / `unavailable`；`memory__remember` scope 默认 user、传 `id` 忽略 `scope` 并成功更新 project 条目、更新不存在 id 报错、超限 / 软配额 / 硬上限 / 密钥 / 校验错误码、返回标题已转义；`memory__forget` 删除后 recall 与索引不可见、二次删除报 not found、非法 id 报 `MEMORY_ENTRY_INVALID`、返回标题按 2.1 转义（历史含控制字符条目也不原样回显）、软配额触顶后仍可删除但 32 MiB 硬上限触顶报 `MEMORY_STORE_HARD_LIMIT`；公共构造入口非法参数抛 `MEMORY_INVALID_OPTIONS`。
+   - 三个工具 schema 静态校验通过（`content.maxLength: 8192`、`id.maxLength: 66`）；`memory__recall` schema 的 `limit.maximum` 等于配置的 `memory.recall.limit`（传该值不被降级）；无 query、关键词加权、id 精确匹配、kind / tags / scope 过滤（`tags` 过滤不区分大小写；有 query 排序与无 query 一致：分数 → updatedAt → project 优先 → id）、空结果固定文案、limit 截断与 `recall.maxBytes` 截断、不可用 scope 报错（错误信息带 reason）；输出格式：正文每行 `| ` 前缀（正文内伪造的 `[3] ...` 行显示为 `| [3] ...`）、违规控制字符转义为 `\uXXXX`、**截断说明在前、scope 不可用说明行在后（`user` → `project`）**、空结果 `No memories matched.` 后接不可用说明；**预算规则**：按转义后最终 UTF-8 字节计（`\uXXXX` 6 字节、`| ` 前缀计入）、截断说明预留计入 `maxBytes`、不可用说明行不计入、截断只在完整行边界发生（不切断转义序列 / 前缀）、首行放不下则整条不输出且不再尝试后续更短条目；**极端预算分支**：候选非空但全部放不下时输出仅含截断说明（首行即截断说明，不出现 `No memories matched.`），`No memories matched.` 仅用于候选 / 过滤后 0 条且此时无截断说明；scope 绑定解析：`{ reason: 'untrusted' }` / `{ reason: 'disabled' }` / `{ store, available: false }` 三种来源分别产生 `untrusted` / `disabled` / `unavailable`；`memory__remember` scope 默认 user、传 `id` 忽略 `scope` 并成功更新 project 条目、更新不存在 id 报错、超限 / 软配额 / 硬上限 / 密钥 / 校验错误码、返回标题已转义；`memory__forget` 删除后 recall 与索引不可见、二次删除报 not found、非法 id 报 `MEMORY_ENTRY_INVALID`、返回标题按 2.1 转义（历史含控制字符条目也不原样回显）、软配额触顶后仍可删除但 32 MiB 硬上限触顶报 `MEMORY_STORE_HARD_LIMIT`；公共构造入口非法参数抛 `MEMORY_INVALID_OPTIONS`（含 `scope: 'project'` 缺 `projectRoot`）。
    - 校验分层：经 agent 调用时 schema 拦截（如 `title` 超 120 码点、`kind` 非法、`content` 超 8192 码点、`id` 超 66 字符）返回 `Invalid arguments for tool "memory__remember": ...` 而不是 `MEMORY_ENTRY_INVALID`；**schema 按原始入参计码点，带首尾空白使原始长度超限的合法值会被 schema 提前拒绝（断言该偏严格行为）**；工具路径可达的 `MEMORY_ENTRY_INVALID` 用全空白 `title` / 控制字符 / `content` 超字节（≤ 8192 码点但超 UTF-8 字节）/ 非法 id 断言；控制字符错误信息包含字段名与首个违规码点且不包含正文。
    - 工具抛错经 agent 调用时回填 `isError: true` 且不中断后续步骤（可用 fake provider 集成）。
 4. `test/config/memory.test.ts`
    - 默认值（enabled true、目录、各上限）；YAML 与 profile 归一化（未知键报错、类型错误、`~` 与相对路径解析）；可信层越界 clamp 与告警（含 `recall.limit` 截断到 `MAX_MEMORY_RECALL_LIMIT`）；未信任项目 / 本地层整段忽略并告警、profile 内同样忽略；
    - 项目 / 本地层的 `memory.user.dir` 无论是否受信任都被剥离并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`；**用户层与受信任项目层同时设置时保留用户层的值**；
-   - `memory.project.dir` 越出 `projectRoot`、等于 `projectRoot` 自身（如 `.`）或通过符号链接指向外部时回退默认并告警；user / project 目录真实路径重合（含 `home === projectRoot` 与显式相同目录）时有效 `project.enabled` 为 false 并告警；`user.dir` 由用户层 / 显式层设置正常生效；显式层相对路径按 `cwd` 解析（与 `projectRoot` 不同的用例）。
+   - `memory.project.dir` 越出 `projectRoot`、等于 `projectRoot` 自身（如 `.`）或通过符号链接指向外部时回退默认并告警；**配置层对坏链接的判定与 store 一致：`memory.project.dir` / `memory.user.dir` 为悬空或循环符号链接、目标非目录时回退默认并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`（不把坏链接当普通尾段拼回）**；user / project 目录真实路径重合（含 `home === projectRoot` 与显式相同目录）时有效 `project.enabled` 为 false 并告警；`user.dir` 由用户层 / 显式层设置正常生效；显式层相对路径按 `cwd` 解析（与 `projectRoot` 不同的用例）。
 5. `test/runtime/memory-bootstrap.test.ts`
    - `memory.enabled: false`：不注册工具、不注入索引、不创建目录；
    - 开启：注册三个工具且顺序在内置工具之后、Skills 之前；索引卡包含两个 scope 条目；
@@ -666,16 +679,18 @@ src/memory/
 - 含 emoji / 扩展区汉字的 `title`、`tags` 按码点计数，与 `validateValue` 结果一致（不出现 schema 通过、store 拒绝）；原始长度超限但 trim 后合法会被 schema 提前拒绝（偏严格）。
 - `title` / `content` / `tags` 入库前 trim 并存储 trim 后的值；`content` 仅去首尾空白、保留内部换行与制表符；回放按 trim 后值判长度并载入；`delete` 事件不校验 `createdAt`。
 - 写入拒绝 `MEMORY_FORBIDDEN_CHARS`：`title` / `tags` 含 C0 / DEL / C1 / 双向格式符，`content` 含除 `\n` / `\t` 外字符（含 `\x1b`、`\r`、`\u202e`），错误信息带字段名与首个违规码点；历史文件含此类字符的行回放**每次加载汇总告警一条 `MEMORY_ENTRY_UNSAFE_CHARS` 但保留条目**，索引卡、recall 输出与 `remember` / `forget` 返回标题均转义为 `\uXXXX`。
-- 悬空 / 循环符号链接目录被禁用而非视为空记忆；默认 `<projectRoot>/.harness/memory` 在 `.harness` 不存在时首次写入成功（祖先 `projectRoot` 自身允许），符号链接导致祖先 / 目标逃出 `projectRoot` 时 `MEMORY_PATH_ESCAPE` 且不创建目录。
+- 悬空 / 循环符号链接目录（含**父段**为坏链接导致 `lstat(dir)` 返回 `ENOENT` 的情况）被禁用而非视为空记忆；默认 `<projectRoot>/.harness/memory` 在 `.harness` 不存在时首次写入成功（祖先 `projectRoot` 自身允许），符号链接导致祖先 / 目标逃出 `projectRoot` 时 `MEMORY_PATH_ESCAPE` 且不创建目录；user scope 写入不做 `projectRoot` 围栏断言；`load()` 后目录被其他进程创建时 project scope 写入仍复检严格子目录。
+- 两个 scope 出现相同 id 时更新 / 删除按 `user` → `project` 先命中者生效，另一侧不变；索引卡仍展示两条（两个 scope 的条目各自存在）。
 - 项目目录通过指向外部的符号链接配置或等于 `projectRoot` 自身时回退默认并告警；store 加载 / 写入阶段同样拒绝 `realDir === projectRoot` 或逃出 `projectRoot`（`MEMORY_PATH_ESCAPE`）；user 与 project 目录真实路径相同时禁用 project scope。
 - 未信任仓库不能通过 `memory.enabled: false` 或 `memory.project.dir` 影响运行结果（整段被剥离，按默认处理且项目 scope 因未信任被跳过）；未信任时 reason 恒为 `untrusted`（与 `project.enabled` 无关），`disabled` 仅在已信任且 `project.enabled === false` 时出现。
 - 动态 system getter 在 base / skills / memory 全为空时返回 `undefined`（不传 `system`）；仅 memory 为空时只返回 base / skills 片段，不注入空记忆段。
 - 达到 4 MiB 软配额 50% / 80% 各告警一次（加载时已越多档只报最高档）；触顶后 `remember` 报 `MEMORY_STORE_TOO_LARGE` 而 `recall` / `forget` 仍可用，`forget` 不减小 `fileBytes`；任何 append（含 `forget`）超 32 MiB 报 `MEMORY_STORE_HARD_LIMIT`（`forget` 仅不受软配额限制），超限隐私删除走 10.4.1「隐私删除」；加载超 32 MiB 报 `MEMORY_STORE_OVERSIZED` 并禁用 scope。
 - 更新 project 条目未带 `scope: 'project'` 时仍更新原条目；`recall` 缺省 scope 且存在不可用 scope 时末尾按 `user` → `project` 顺序带说明；同时存在截断时顺序为截断说明在前、不可用说明在后；空结果首行 `No memories matched.` 后接说明行。
-- 召回输出正文每行 `| ` 前缀，正文内伪造的条目头不会成为真实条目头；`title` / `tags` / `content` 中 `MEMORY_FORBIDDEN_CHARS` 转义为 `\uXXXX`；预算按转义 + 前缀后的字节计（`\uXXXX` 6 字节）、截断说明预留计入预算、不可用说明不计入预算、截断只发生在完整行边界不切断转义序列。
+- 召回输出正文每行 `| ` 前缀，正文内伪造的条目头不会成为真实条目头；`title` / `tags` / `content` 中 `MEMORY_FORBIDDEN_CHARS` 转义为 `\uXXXX`；预算按转义 + 前缀后的字节计（`\uXXXX` 6 字节）、截断说明预留计入预算、不可用说明不计入预算、截断只发生在完整行边界不切断转义序列；候选非空但首条即放不下时只输出截断说明（不出现 `No memories matched.`）且不再尝试后续更短条目；索引卡极小预算同样按完整行回退。
 - open 阶段安全失败（`ELOOP` / 符号链接 / 非普通文件）及写入阶段目录严格子目录断言失败 → 告警 `MEMORY_PATH_ESCAPE`、`available = false`、写入时本次抛 `MEMORY_PATH_ESCAPE`、后续 `MEMORY_SCOPE_UNAVAILABLE`；open（`ENOENT` 例外：加载视为空记忆、写入由 `O_CREAT` 创建）/ write 其他 I/O 失败 → `MEMORY_STORE_IO_FAILED` 且内存 Map 不变；部分写入失败后 `fileBytes` 用同 fd `fstatSync(fd).size` 重新同步且 `needsNewline = true`，同一进程后续追加先补 `\n` 不粘残行。
 - `forget` 非法 id 报 `MEMORY_ENTRY_INVALID`（与 `remember` 一致）；格式合法但不存在报 `MEMORY_ENTRY_NOT_FOUND`。
-- 公共导出入口（`FileMemoryStore` / `createMemoryTools` / `renderMemoryPrompt`）非法参数抛 `MEMORY_INVALID_OPTIONS`。
+- 公共导出入口（`FileMemoryStore` / `createMemoryTools` / `renderMemoryPrompt`）非法参数抛 `MEMORY_INVALID_OPTIONS`（含 `scope: 'project'` 未传 / 空串 `projectRoot`）。
+- 10.4.1 压缩脚本：同一 id 多次 upsert（`createdAt` 不同）压缩后保留首次 `createdAt`；`upsert(createdAt=T1) → delete → upsert(createdAt=T2)` 压缩后保留 `T2`（删除时重置首次记录，与前一段的旧值无关）；与回放共享 fixture 结果一致。
 
 ---
 
@@ -698,9 +713,9 @@ src/memory/
 | 步骤 | 内容 | 每步验收 |
 | --- | --- | --- |
 | S1 | `src/config/types.ts`、`normalize.ts`、`validate.ts`、`index.ts`、`profile.ts` 增加 `memory` 配置与信任规则（含项目层剥离 `memory.user.dir`、project 严格子目录限制、目录重合去重）；`ResolvedConfig` 增加 `projectRoot`（按 10.1 结论）；配置常量 `DEFAULT_MEMORY_*` / `MAX_MEMORY_*` 放 `validate.ts` | `pnpm typecheck` 通过；`node --test test/config/memory.test.ts` 全绿；配置回归 `node --test test/config.test.ts test/config/skills.test.ts test/config/tools.test.ts` 全绿 |
-| S2 | `src/memory/types.ts` + `store.ts`：数据模型、`MEMORY_FORBIDDEN_CHARS` / trim / 时间戳校验、回放（控制字符汇总告警不跳过、`delete` 不校验 `createdAt`）、写队列（含容量 / id / 软配额与硬上限复查、`forget` 仅不受软配额限制）、fd 安全读写（`realDir` 直开 `O_NOFOLLOW`、循环 `writeSync`、部分写入后同步 `fileBytes` 并置 `needsNewline = true`）、open / write 失败分工（`MEMORY_PATH_ESCAPE` / `MEMORY_STORE_IO_FAILED`，`ENOENT` 例外）、store 层严格子目录断言（祖先允许等于 `projectRoot`、创建后复检）、悬空链接禁用、软配额与告警、错误码拆分（`MEMORY_STORE_TOO_LARGE` / `MEMORY_STORE_HARD_LIMIT` / `MEMORY_STORE_OVERSIZED`） | `node --test test/memory/store.test.ts` 全绿；坏行 / 调小 maxEntryBytes 回放 / 控制字符告警保留 / 符号链接与悬空链接 / 首次写入默认目录成功 / 50%·80% 告警与加载越高档 / 软硬配额 / 部分写入同步与 `needsNewline` / 并发用例均覆盖 |
-| S3 | `src/memory/prompt.ts` + `prompt.test.ts` | `node --test test/memory/prompt.test.ts` 全绿；格式、标题 / 标签转义、截断、`signature`（sha256 固定定义）稳定性用例通过 |
-| S4 | `src/memory/tools.ts` + `tools.test.ts`（含 scope 可用性绑定、公共入口参数校验 `MEMORY_INVALID_OPTIONS`、schema `id.maxLength: 66` 与 `content.maxLength: 8192`、召回预算 / 转义 / `\| ` 前缀 / 返回标题转义） | `node --test test/memory/tools.test.ts` 全绿；三个工具契约、动态 schema maximum、scope 绑定与 reason、更新语义、`forget` id 校验与硬上限行为、不可用说明、校验分层、错误码、输出格式与预算规则全部覆盖 |
+| S2 | `src/memory/types.ts` + `store.ts`：数据模型、`MEMORY_FORBIDDEN_CHARS` / trim / 时间戳校验、回放（控制字符汇总告警不跳过、`delete` 不校验 `createdAt`）、写队列（含容量 / id / 软配额与硬上限复查、`forget` 仅不受软配额限制）、fd 安全读写（`realDir` 直开 `O_NOFOLLOW`、循环 `writeSync`、部分写入后同步 `fileBytes` 并置 `needsNewline = true`）、open / write 失败分工（`MEMORY_PATH_ESCAPE` / `MEMORY_STORE_IO_FAILED`，`ENOENT` 例外）、`inspectMemoryDir` 逐段 `lstat` 链接判定（悬空 / 循环 / 非目录 → `bad`，父段坏链接不误判 `missing`）、project scope 严格子目录断言（祖先允许等于 `projectRoot`、创建后复检、`load()` 后目录已存在仍复检）与 user scope 无围栏、软配额与告警、错误码拆分（`MEMORY_STORE_TOO_LARGE` / `MEMORY_STORE_HARD_LIMIT` / `MEMORY_STORE_OVERSIZED`） | `node --test test/memory/store.test.ts` 全绿；坏行 / 调小 maxEntryBytes 回放 / 控制字符告警保留 / 符号链接与悬空父段链接 / 首次写入默认目录成功 / 目录被其他进程先创建仍复检 / user scope 写入无围栏 / 50%·80% 告警与加载越高档 / 软硬配额 / 部分写入同步与 `needsNewline` / 并发与重复 id 优先级用例均覆盖 |
+| S3 | `src/memory/prompt.ts` + `prompt.test.ts` | `node --test test/memory/prompt.test.ts` 全绿；格式、标题 / 标签转义、完整行边界截断（不切断 `\uXXXX`、极小预算只输出截断说明）、`signature`（sha256 固定定义）稳定性用例通过 |
+| S4 | `src/memory/tools.ts` + `tools.test.ts`（含 scope 可用性绑定、公共入口参数校验 `MEMORY_INVALID_OPTIONS`（`project` 缺 `projectRoot`）、schema `id.maxLength: 66` 与 `content.maxLength: 8192`、召回预算 / 转义 / `\| ` 前缀 / 返回标题转义 / 极端预算分支 / 重复 id `user` → `project` 优先级） | `node --test test/memory/tools.test.ts` 全绿；三个工具契约、动态 schema maximum、scope 绑定与 reason、更新语义、`forget` id 校验与硬上限行为、不可用说明、校验分层、错误码、输出格式与预算规则全部覆盖 |
 | S5 | `src/agent.ts` 的 `system` 支持 getter + `test/agent.test.ts` 追加用例 | `node --test test/agent.test.ts` 全绿；静态行为回归通过；getter 每次请求求值、返回 `undefined` 不传 `system` 的断言通过 |
 | S6 | `src/runtime/bootstrap.ts` 装配（记忆工具注册在 MCP 快照之前、scope 绑定与 `storeList`、`warn` 透传、公共导出）；`test/runtime/memory-bootstrap.test.ts` | `node --test test/runtime/memory-bootstrap.test.ts test/runtime/bootstrap.test.ts` 全绿；开启 / 关闭 / 信任三态 reason（未信任恒为 `untrusted`）/ 初始化与运行期 `unavailable` / 冲突快照 / 截断告警去重 / 顺序用例通过；`pnpm build` 通过 |
 | S7 | 更新 `AGENT.md` 与本文档状态；全量验证 | `pnpm typecheck`、`pnpm test`、`pnpm build` 全部通过（基线失败说明见下）；无网络访问 |
@@ -714,14 +729,15 @@ src/memory/
 - [ ] 重启进程后条目仍在；索引卡只含标题不含正文；超过预算截断并告警。
 - [ ] `memory__remember` 写入后下一步模型请求的 system 索引包含新标题；`recall` 立即可查；`forget` 后索引与召回均不可见。
 - [ ] 写入 / 删除事件在 CLI stderr 与 Web 事件流可见（复用既有 `tool_start` / `tool_end`，无新协议）。
-- [ ] 未信任项目层无法通过 `memory.*` 影响路径、预算或开关；受信任项目层无法重定向 `memory.user.dir`；`project.dir` 逃出 `projectRoot` 或等于 `projectRoot` 自身被回退（配置层与 store 层双重校验）；默认目录在 `.harness` 不存在时首次写入成功；悬空符号链接目录被禁用而非视为空记忆。
+- [ ] 未信任项目层无法通过 `memory.*` 影响路径、预算或开关；受信任项目层无法重定向 `memory.user.dir`；`project.dir` 逃出 `projectRoot` 或等于 `projectRoot` 自身被回退（配置层与 store 层双重校验）；配置层与 store 层对坏链接（悬空 / 循环 / 非目录）判定一致并回退默认 / 禁用，父段坏链接不会被当作 `missing`；默认目录在 `.harness` 不存在时首次写入成功；悬空符号链接目录被禁用而非视为空记忆；user scope 写入不做 `projectRoot` 围栏断言。
 - [ ] 达到 4 MiB 软配额 50% / 80% 各告警一次（加载时已越多档只报最高档）；触顶后 `remember` 报 `MEMORY_STORE_TOO_LARGE`，`recall` / `forget` 仍可用（`forget` 不减小 `fileBytes`，需按 10.4.1 手工压缩恢复写入）；任何 append（含 `forget`）超 32 MiB 报 `MEMORY_STORE_HARD_LIMIT`，超限隐私删除走 10.4.1「隐私删除」；加载超 32 MiB 告警 `MEMORY_STORE_OVERSIZED` 并禁用 scope。
 - [ ] 项目 / 本地层的 `memory.user.dir` 被剥离且不丢用户层值；user / project 目录真实路径重合时禁用 project scope 并告警；`memory.project.dir` 越出 `projectRoot` 或等于 `projectRoot` 自身回退默认。
 - [ ] 记忆工具在 MCP 暂存快照之前注册；预注册工具与 MCP 同名时走既有「跳过服务并告警」逻辑；与自定义 / 内置同名抛 `TOOL_ALREADY_REGISTERED`。
-- [ ] 长度按码点校验与 schema 一致（`id.maxLength: 66`、`content.maxLength: 8192`）；`title` / `content` / `tags` 入库前 trim 并存储 trim 后的值；`MEMORY_FORBIDDEN_CHARS` 写入拒绝（错误信息带字段名与违规码点）、回放每次加载汇总告警一条 `MEMORY_ENTRY_UNSAFE_CHARS` 且保留条目；回放不因 `maxEntryBytes` 调小而跳过旧条目；写队列内复查 id / 容量 / 配额；读写基于 `realDir` 直开 `O_NOFOLLOW` + 同 fd `fstatSync`、循环 `writeSync`；open 与 write 失败按 3.2 分工（`MEMORY_PATH_ESCAPE` / `MEMORY_STORE_IO_FAILED`，`ENOENT` 例外），部分写入后同步 `fileBytes` 并置 `needsNewline = true`。
-- [ ] 召回输出正文每行 `| ` 前缀防伪造条目头、违规字符 `\uXXXX` 转义、预算按转义 + 前缀后字节计且截断说明预留计入、不可用说明不计入、截断只发生在完整行边界、末尾顺序固定为截断说明在前不可用说明在后；`remember` / `forget` 返回标题按 2.1 转义；`forget` 非法 id 报 `MEMORY_ENTRY_INVALID`。
+- [ ] 长度按码点校验与 schema 一致（`id.maxLength: 66`、`content.maxLength: 8192`）；`title` / `content` / `tags` 入库前 trim 并存储 trim 后的值；`MEMORY_FORBIDDEN_CHARS` 写入拒绝（错误信息带字段名与违规码点）、回放每次加载汇总告警一条 `MEMORY_ENTRY_UNSAFE_CHARS` 且保留条目（模板在 2.3 / 6.5 一致）；回放不因 `maxEntryBytes` 调小而跳过旧条目；写队列内复查 id / 容量 / 配额；读写基于 `realDir` 直开 `O_NOFOLLOW` + 同 fd `fstatSync`、循环 `writeSync`；open 与 write 失败按 3.2 分工（`MEMORY_PATH_ESCAPE` / `MEMORY_STORE_IO_FAILED`，`ENOENT` 例外），部分写入后同步 `fileBytes` 并置 `needsNewline = true`。
+- [ ] 召回输出正文每行 `| ` 前缀防伪造条目头、违规字符 `\uXXXX` 转义、预算按转义 + 前缀后字节计且截断说明预留计入、不可用说明不计入、截断只发生在完整行边界、末尾顺序固定为截断说明在前不可用说明在后；候选非空但首条放不下时只输出截断说明（不出现 `No memories matched.`）且不尝试后续更短条目；`No memories matched.` 仅用于筛选后 0 条；索引卡截断同样按完整条目行回退；`remember` / `forget` 返回标题按 2.1 转义；`forget` 非法 id 报 `MEMORY_ENTRY_INVALID`；两个 scope 重复 id 按 `user` → `project` 优先。
 - [ ] 索引卡截断告警按 sha256 签名去重，不随 step 刷屏；`AgentOptions.system` getter 全空返回 `undefined`，不注入空字符串。
-- [ ] scope 可用性 reason 由绑定 / store 正确产生（`untrusted` 恒优先于 `disabled`、`unavailable` 含加载失败与运行期写入安全失败）；未信任时恒为 `untrusted` 与 `project.enabled` 无关；公共导出入口非法参数抛 `MEMORY_INVALID_OPTIONS`。
+- [ ] scope 可用性 reason 由绑定 / store 正确产生（`untrusted` 恒优先于 `disabled`、`unavailable` 含加载失败与运行期写入安全失败）；未信任时恒为 `untrusted` 与 `project.enabled` 无关；公共导出入口非法参数抛 `MEMORY_INVALID_OPTIONS`（`scope: 'project'` 必须提供非空 `projectRoot`）。
+- [ ] 10.4.1 压缩脚本对 `upsert → delete → upsert` 重置首次 `createdAt`、普通更新保留首次 `createdAt`，与回放共享 fixture 一致。
 - [ ] 路径逃逸、坏行、超过 32 MiB 读取硬上限、IO 失败均降级告警且不阻断启动；工具错误全部回填为 `isError`。
 - [ ] 配置上限截断 / 忽略告警与本文第 4、6.5 节一致。
 - [ ] 无新增依赖；核心库 `dependencies` 仍仅 `yaml`；测试全部离线（既有 `shell.test.ts` 基线失败已记录对比）。
@@ -738,7 +754,7 @@ src/memory/
 | 写入报 `Invalid arguments for tool "memory__remember"` | 入参在 schema 层被 `validateValue` 拦截（类型 / 必填 / 枚举 / 长度按码点（含 `id.maxLength: 66`、`content.maxLength: 8192`）/ 标签数量等），不含 `HarnessError.code`，按提示修改参数即可；`content` 字节上限、`MEMORY_FORBIDDEN_CHARS`、密钥扫描属 store 层，报对应 `MEMORY_*` 错误码 |
 | 重启后新记忆消失 | 确认两次进程使用同一 `home` 与同一 `memory.user.dir`；检查是否跨进程写入未重启看不到；检查 32 MiB 硬上限禁用告警与软配额拦截；检查目录权限与是否写入了另一个 scope |
 | 索引卡一直不更新 | 确认 bootstrap 给 `AgentOptions.system` 传的是 getter 而非静态字符串；确认 `buildRequest()` 每次调用都求值；检查 `indexMaxBytes` 是否过小导致截断 |
-| 项目记忆总被忽略 | 未信任仓库默认跳过项目记忆；使用 `--trust-project`；检查 `memory.project.dir` 是否越出 `projectRoot` 或等于 `projectRoot` 自身被回退；检查 user / project 目录是否重合导致 project scope 被禁用。未信任且目录重合（如 `home === projectRoot`）时 `CONFIG_PROJECT_SCOPE_RESTRICTED` 与 `MEMORY_UNTRUSTED_PROJECT_SKIPPED` 可能同时出现，按未信任处理即可 |
+| 项目记忆总被忽略 | 未信任仓库默认跳过项目记忆；使用 `--trust-project`；检查 `memory.project.dir` 是否越出 `projectRoot`、等于 `projectRoot` 自身或为坏链接（悬空 / 循环符号链接、非目录）被回退并告警（`memory.user.dir` 坏链接同样回退默认并告警）；检查 user / project 目录是否重合导致 project scope 被禁用。未信任且目录重合（如 `home === projectRoot`）时 `CONFIG_PROJECT_SCOPE_RESTRICTED` 与 `MEMORY_UNTRUSTED_PROJECT_SKIPPED` 可能同时出现，按未信任处理即可 |
 | `recall` 结果末尾出现 `(project scope unavailable: ...)` | 属于提示而非报错：按 `reason` 处理——`untrusted` 使用 `--trust-project`；`disabled` 打开 `memory.project.enabled`；`unavailable` 查看对应 `MEMORY_SCOPE_DISABLED` / `MEMORY_PATH_ESCAPE` / `MEMORY_STORE_OVERSIZED` 告警（`user` 初始化失败时同样会以 `(user scope unavailable: unavailable)` 出现） |
 | `entries.jsonl` 出现「坏行」告警 | 多为手工编辑或进程崩溃留下半截行；按告警给出的行号修复或删除该行（也可按 10.4.1 压缩丢弃非法行）；合法的旧条目仍会加载 |
 | `entries.jsonl` 出现 `MEMORY_ENTRY_UNSAFE_CHARS` 告警 | 历史行含 `MEMORY_FORBIDDEN_CHARS`（ANSI / C1 / 双向格式符等）：每次加载汇总一条告警；条目仍保留并可查询，索引卡、recall 输出与 `forget` 返回标题都会转义为 `\uXXXX` 显示；若要彻底清理，手工编辑该行或按 10.4.1 后手工改写 |
@@ -750,7 +766,7 @@ src/memory/
 
 1. 停止所有使用该记忆目录的 harness 进程（CLI / Web 服务）——脚本用 `renameSync` 原子替换后文件 inode 会变化，仍在运行的进程会继续写旧文件，导致压缩结果被旧快照覆盖或丢新写入。
 2. 确认文件大小并备份：`ls -l entries.jsonl`、`cp entries.jsonl entries.jsonl.bak`。脚本一次性读入文件，接近 32 MiB 时内存峰值约为文件大小的 2–3 倍；内存受限时可改用逐行流式读写。
-3. 在记忆目录执行下面的压缩脚本。压缩规则：**每个 `id` 只保留最后一条合法事件**（活动条目保留最后 upsert，已删除条目保留最后一条 delete 作为审计痕迹；若追求最小体积可跳过保留 delete 行，回放结果相同——活动集合不包含已删除 id）。结构校验与 2.3 回放硬常量完全一致：`id` 格式、`type` 枚举、`kind` 枚举、`title` / `content` / `tags` 按 **trim 后值**判非空与长度（`title` ≤ 120、`tags` ≤ 8 项且每项 ≤ 32 码点、`tags` 缺失视为 `[]` 但 `null` 非法）、`delete` 不校验 `createdAt`、`createdAt` / `updatedAt` 满足 `isValidIsoTimestamp`、`source.sessionId` 为字符串（允许空字符串）；**`MEMORY_FORBIDDEN_CHARS` 不作为丢弃条件**（回放保留并告警转义，压缩同样保留，避免静默丢数据；如需清理请手工编辑）；坏 JSON / 未知 type / 字段残缺等非法行丢弃。**保持首次 `createdAt`**：脚本记录每个 `id` 首次合法 upsert 的 `createdAt`，输出最后一条 upsert 时若与首次不同则改写为该值（与 2.3 规则 7「保留原 `createdAt`」一致，避免压缩后重放取到最后一次 upsert 的 `createdAt`）。脚本内联与 `src/memory/types.ts` 同值的校验函数，实现时用共享 fixture 单测保证两者判定一致。写临时文件后原子替换并保持 `0600`：
+3. 在记忆目录执行下面的压缩脚本。压缩规则：**每个 `id` 只保留最后一条合法事件**（活动条目保留最后 upsert，已删除条目保留最后一条 delete 作为审计痕迹；若追求最小体积可跳过保留 delete 行，回放结果相同——活动集合不包含已删除 id）。结构校验与 2.3 回放硬常量完全一致：`id` 格式、`type` 枚举、`kind` 枚举、`title` / `content` / `tags` 按 **trim 后值**判非空与长度（`title` ≤ 120、`tags` ≤ 8 项且每项 ≤ 32 码点、`tags` 缺失视为 `[]` 但 `null` 非法）、`delete` 不校验 `createdAt`、`createdAt` / `updatedAt` 满足 `isValidIsoTimestamp`、`source.sessionId` 为字符串（允许空字符串）；**`MEMORY_FORBIDDEN_CHARS` 不作为丢弃条件**（回放保留并告警转义，压缩同样保留，避免静默丢数据；如需清理请手工编辑）；坏 JSON / 未知 type / 字段残缺等非法行丢弃。**保持首次 `createdAt`**：脚本记录每个 `id` 首次合法 upsert 的 `createdAt`，输出最后一条 upsert 时若与首次不同则改写为该值（与 2.3 规则 7「保留原 `createdAt`」一致，避免压缩后重放取到最后一次 upsert 的 `createdAt`）；**遇到合法 `delete` 事件时重置该 `id` 的首次记录**（删除后若再次 upsert，`createdAt` 以删除后首次 upsert 为准，与回放规则 7 / 8 一致；否则删除前的旧 `createdAt` 会在压缩后被错误带到删除后新建的条目上）。行内注入的 `createdAt` 仅在存在差异时改写，其余字段保持原值。脚本内联与 `src/memory/types.ts` 同值的校验函数，实现时用共享 fixture 单测保证两者判定一致。写临时文件后原子替换并保持 `0600`：
 
 ```js
 // 用法（记忆目录内，运行前务必停止所有 harness 进程）：node compact.mjs entries.jsonl
@@ -799,7 +815,13 @@ for (const line of readFileSync(file, 'utf8').split('\n')) {
   }
   // 与 2.3 回放口径一致：只保留结构合法的行；按 id 记录最后一条，并记录首次 upsert 的 createdAt
   if (!isValidRecord(record)) continue;
-  if (record.type === 'upsert' && !firstCreatedAt.has(record.id)) {
+  if (record.type === 'delete') {
+    // 与回放规则 8 一致：删除后活动集合不含该 id，之后的 upsert 属于新的首次创建
+    firstCreatedAt.delete(record.id);
+    latest.set(record.id, record);
+    continue;
+  }
+  if (!firstCreatedAt.has(record.id)) {
     firstCreatedAt.set(record.id, record.createdAt);
   }
   latest.set(record.id, record);
@@ -829,5 +851,5 @@ chmodSync(file, 0o600);
 4. **输出格式一致性**：5.1 索引卡（标题转义）、6.2 召回输出（正文 `| ` 前缀、违规字符 `\uXXXX` 转义、预算按转义 + 前缀后字节计且截断说明预留计入、不可用说明不计入、截断仅在完整行边界、截断说明在前 / 不可用说明在后、空结果首行）、6.3 / 6.4 成功返回（含 `remember` / `forget` 标题转义）、截断说明文字与测试中的精确断言一致。
 5. **文档一致性**：`AGENT.md` 按要求更新结构图、4.5、4.7、4.8、新增 4.10、第 7 节扩展点与第 9 节非目标，且与实际导出（`src/index.ts`）、注册顺序、错误码一致；本文件状态更新为「已实现」。
 6. **约束复核**：未引入任何新依赖；未改动 `AGENT.md` 第 2 节硬约束；未实现第 1.2 节非目标；工具失败路径均转 `isError`。
-7. **并发与 fd 一致性**：写队列任务内包含容量 / id / 配额与硬上限复查，`forget` 仅不受软配额限制、仍受 32 MiB 硬上限约束（2.5、3.4、6.4 与 store 测试一致）；读写使用 `realDir` 直开 `openSync` + 同 fd `fstatSync`（不对文件先 realpath，保证 `O_NOFOLLOW` 可达）与循环 `writeSync` 处理短写；open 阶段安全失败（`MEMORY_PATH_ESCAPE` + 禁用，`ENOENT` 例外）与 write 阶段失败（`MEMORY_STORE_IO_FAILED` + 同 fd `fstatSync(fd).size` 同步 `fileBytes` + 已写字节时置 `needsNewline = true`）分工与 3.2 / 3.3 一致；目录严格子目录断言在配置与 store 两层，写入首次建目录允许最近祖先为 `projectRoot` 自身、创建后复检；`appendBytes` 记账口径（含前导 / 行尾 `\n`）与 `fileBytes` 累加一致。
-8. **注册顺序与校验口径一致性**：bootstrap 记忆工具注册发生在 MCP 暂存快照之前（6.1、7.3 与 bootstrap 测试一致）；长度校验统一使用码点计数、trim 后存储 trim 值（回放同样按 trim 判定并载入）；`MEMORY_FORBIDDEN_CHARS` 写入拒绝（错误信息带字段名与违规码点）/ 回放每次加载汇总一条告警保留 / 输出与返回标题转义三处与 2.1、2.3、2.5 一致；scope 绑定 reason（`untrusted` / `disabled` / `unavailable`）在 6.2、7.1、7.3、10.4 与测试一致且未信任恒为 `untrusted`；`MEMORY_STORE_TOO_LARGE` / `MEMORY_STORE_HARD_LIMIT` / `MEMORY_STORE_OVERSIZED` 三通道不混用；公共导出入口边界校验（7.4）与 schema `id.maxLength: 66` / `content.maxLength: 8192` 与测试一致；4.1 常量表列全配置默认 / 上限常量且 7.2 与 7.4 对各模块导入常量一致；10.4.1 压缩脚本校验规则（trim 后长度、`tags: null` 非法、`delete` 不校验 `createdAt`、`sessionId` 允许空字符串、严格 ISO、不按控制字符丢弃、保留首次 `createdAt`）与 2.3 回放硬常量一致；悬空链接处理、非 POSIX 缺口与召回预算规则（转义后字节 / 前缀 / 截断预留 / 不可用不计入）各章节一致。
+7. **并发与 fd 一致性**：写队列任务内包含容量 / id / 配额与硬上限复查，`forget` 仅不受软配额限制、仍受 32 MiB 硬上限约束（2.5、3.4、6.4 与 store 测试一致）；读写使用 `realDir` 直开 `openSync` + 同 fd `fstatSync`（不对文件先 realpath，保证 `O_NOFOLLOW` 可达）与循环 `writeSync` 处理短写；open 阶段安全失败（`MEMORY_PATH_ESCAPE` + 禁用，`ENOENT` 例外）与 write 阶段失败（`MEMORY_STORE_IO_FAILED` + 同 fd `fstatSync(fd).size` 同步 `fileBytes` + 已写字节时置 `needsNewline = true`）分工与 3.2 / 3.3 一致；`inspectMemoryDir` 逐段 `lstat` 链接判定（悬空 / 循环 / 父段坏链接 → `bad`）在加载 / 写入与配置解析两层一致，写入以目录当前是否存在为准（`load()` 后目录已存在仍执行 project scope 严格子目录断言）；仅 project scope 做 `projectRoot` 严格子目录断言（写入首次建目录允许最近祖先等于 `projectRoot`、创建后复检），user scope 写入不设 `projectRoot` 围栏；`appendBytes` 记账口径（含前导 / 行尾 `\n`）与 `fileBytes` 累加一致；重复 id 更新 / 删除按 `user` → `project` 顺序先命中者生效（6.3、6.4 与 store / tools 测试一致）。
+8. **注册顺序与校验口径一致性**：bootstrap 记忆工具注册发生在 MCP 暂存快照之前（6.1、7.3 与 bootstrap 测试一致）；长度校验统一使用码点计数、trim 后存储 trim 值（回放同样按 trim 判定并载入）；`MEMORY_FORBIDDEN_CHARS` 写入拒绝（错误信息带字段名与违规码点）/ 回放每次加载汇总一条告警保留（模板 2.3 与 6.5 唯一一致）/ 输出与返回标题转义三处与 2.1、2.3、2.5 一致；scope 绑定 reason（`untrusted` / `disabled` / `unavailable`）在 6.2、7.1、7.3、10.4 与测试一致且未信任恒为 `untrusted`；`MEMORY_STORE_TOO_LARGE` / `MEMORY_STORE_HARD_LIMIT` / `MEMORY_STORE_OVERSIZED` 三通道不混用，`MEMORY_STORE_HARD_LIMIT` 作用于任何 append（含 `forget`，无豁免）；公共导出入口边界校验（7.4，含 `scope: 'project'` 必填 `projectRoot`）与 schema `id.maxLength: 66` / `content.maxLength: 8192` 与测试一致；4.1 常量表列全配置默认 / 上限常量且 7.2 与 7.4 对各模块导入常量一致；10.4.1 压缩脚本校验规则（trim 后长度、`tags: null` 非法、`delete` 不校验 `createdAt`、`sessionId` 允许空字符串、严格 ISO、不按控制字符丢弃、保留首次 `createdAt` 且遇 `delete` 重置首次记录）与 2.3 回放硬常量一致；索引卡与召回预算均按完整行边界回退、极端预算分支（非空候选全淘汰只输出截断说明、不出现 `No memories matched.`、不尝试后续更短条目）在 5.2、6.2 与测试一致；非 POSIX 缺口与各章节一致。
