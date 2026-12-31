@@ -119,6 +119,33 @@ export interface ToolsConfig {
   builtin?: BuiltinToolsConfig;
 }
 
+export interface MemoryRecallConfig {
+  /** 默认返回条数与单次上限；默认 8，上限 20。 */
+  limit?: number;
+  /** 单次召回输出总字节上限；默认 16384，上限 65536。 */
+  maxBytes?: number;
+}
+
+export interface MemoryUserConfig {
+  /** 用户级记忆目录；仅用户层 / 显式层可设置。 */
+  dir?: string;
+}
+
+export interface MemoryProjectConfig {
+  enabled?: boolean;
+  dir?: string;
+}
+
+export interface MemoryConfig {
+  enabled?: boolean;
+  indexMaxBytes?: number;
+  maxEntryBytes?: number;
+  maxEntries?: number;
+  recall?: MemoryRecallConfig;
+  user?: MemoryUserConfig;
+  project?: MemoryProjectConfig;
+}
+
 /** 运行时预设：选择模型并可覆盖其他配置段。 */
 export interface ProfileConfig {
   model?: string;
@@ -126,6 +153,7 @@ export interface ProfileConfig {
   session?: SessionConfig;
   skills?: SkillsConfig;
   mcp?: McpConfig;
+  memory?: MemoryConfig;
 }
 
 /** 单层归一化并合并后的配置数据；路径字段已转为绝对路径。 */
@@ -140,6 +168,7 @@ export interface NormalizedConfig {
   skills?: SkillsConfig;
   mcp?: McpConfig;
   tools?: ToolsConfig;
+  memory?: MemoryConfig;
 }
 
 export interface ResolvedModelConfig {
@@ -232,6 +261,16 @@ export interface ResolvedToolsConfig {
   builtin: ResolvedBuiltinToolsConfig;
 }
 
+export interface ResolvedMemoryConfig {
+  enabled: boolean;
+  indexMaxBytes: number;
+  maxEntryBytes: number;
+  maxEntries: number;
+  recall: { limit: number; maxBytes: number };
+  user: { dir: string };
+  project: { enabled: boolean; dir: string };
+}
+
 /** 合并、校验、解析后的只读配置；运行时装配的唯一输入。 */
 export interface ResolvedConfig {
   version: 1;
@@ -242,6 +281,9 @@ export interface ResolvedConfig {
   skills: ResolvedSkillsConfig;
   mcp: ResolvedMcpConfig;
   tools: ResolvedToolsConfig;
+  memory: ResolvedMemoryConfig;
+  /** 配置发现阶段确定的项目根目录，用于会话、记忆与 Skills 的路径边界。 */
+  projectRoot: string;
   /** 是否显式信任仓库内配置（project / local 层）中的模型连接、Skills 提示词与可执行扩展。 */
   trustProject: boolean;
   sources: ConfigSourceInfo[];

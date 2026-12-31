@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { ConfigError } from './errors.ts';
 import type { ConfigErrorCode } from './errors.ts';
@@ -24,6 +24,7 @@ import type {
   ResolvedConfig,
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
+  ResolvedMemoryConfig,
   ResolvedModelConfig,
   ResolvedSessionConfig,
   ResolvedSkillsConfig,
@@ -33,6 +34,16 @@ import type {
 const DEFAULT_MAX_STEPS = 16;
 export const DEFAULT_SKILLS_INDEX_MAX_BYTES = 16_384;
 export const MAX_SKILLS_INDEX_MAX_BYTES = 65_536;
+export const DEFAULT_MEMORY_INDEX_MAX_BYTES = 8_192;
+export const MAX_MEMORY_INDEX_MAX_BYTES = 32_768;
+export const DEFAULT_MEMORY_MAX_ENTRY_BYTES = 2_048;
+export const MAX_MEMORY_MAX_ENTRY_BYTES = 8_192;
+export const DEFAULT_MEMORY_MAX_ENTRIES = 200;
+export const MAX_MEMORY_MAX_ENTRIES = 1_000;
+export const DEFAULT_MEMORY_RECALL_LIMIT = 8;
+export const MAX_MEMORY_RECALL_LIMIT = 20;
+export const DEFAULT_MEMORY_RECALL_MAX_BYTES = 16_384;
+export const MAX_MEMORY_RECALL_MAX_BYTES = 65_536;
 
 export interface ResolveContext {
   env: NodeJS.ProcessEnv;
@@ -97,6 +108,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
   const skills = resolveSkills(data, context);
   const mcp = resolveMcp(data, context);
   const tools = resolveTools(data);
+  const memory = resolveMemory(data, context);
 
   const resolved: ResolvedConfig = {
     version: 1,
@@ -107,6 +119,8 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
     skills,
     mcp,
     tools,
+    memory,
+    projectRoot: context.projectRoot,
     trustProject: context.trustProject,
     sources: context.sources.map((source) => ({ ...source })),
     warnings: context.warnings.map((warning) => ({ ...warning })),
@@ -505,6 +519,155 @@ function resolveTools(data: NormalizedConfig): ResolvedToolsConfig {
     },
   };
   return { builtin };
+}
+
+function resolveMemory(data: NormalizedConfig, context: ResolveContext): ResolvedMemoryConfig {
+  const memoryData = data.memory ?? {};
+  const recallData = memoryData.recall ?? {};
+  const projectData = memoryData.project ?? {};
+  const defaultUserDir = path.join(context.home, '.harness', 'memory');
+  const defaultProjectDir = path.join(context.projectRoot, '.harness', 'memory');
+  const realProjectRoot = resolveRealPath(context.projectRoot);
+
+  const configuredUserDir = memoryData.user?.dir ?? defaultUserDir;
+  const userParsed = inspectMemoryPath(configuredUserDir);
+  let userDir = configuredUserDir;
+  let userEffective: string;
+  if (userParsed.kind === 'bad') {
+    context.warnings.push({
+      code: 'CONFIG_PROJECT_SCOPE_RESTRICTED',
+      message: `memory.user.dir 指向坏链接、非目录或不可访问路径，已回退默认目录 ${defaultUserDir}：${configuredUserDir}`,
+    });
+    userDir = defaultUserDir;
+    userEffective = strictMemoryPath(inspectMemoryPath(defaultUserDir), defaultUserDir);
+  } else {
+    userEffective = inspectedMemoryPath(userParsed);
+  }
+
+  const configuredProjectDir = projectData.dir ?? defaultProjectDir;
+  const projectParsed = inspectMemoryPath(configuredProjectDir);
+  let projectDir: string;
+  if (projectParsed.kind === 'bad') {
+    projectDir = defaultProjectDir;
+    context.warnings.push({
+      code: 'CONFIG_PROJECT_SCOPE_RESTRICTED',
+      message: `memory.project.dir 指向坏链接、非目录或不可访问路径，已回退默认目录 ${defaultProjectDir}：${configuredProjectDir}`,
+    });
+  } else {
+    const candidate = inspectedMemoryPath(projectParsed);
+    if (isPathWithin(context.projectRoot, candidate) && candidate !== realProjectRoot) {
+      projectDir = candidate;
+    } else {
+      projectDir = defaultProjectDir;
+      context.warnings.push({
+        code: 'CONFIG_PROJECT_SCOPE_RESTRICTED',
+        message: `memory.project.dir 必须是项目根目录的严格子目录，已回退默认目录 ${defaultProjectDir}：${configuredProjectDir}`,
+      });
+    }
+  }
+
+  let projectEnabled = projectData.enabled ?? true;
+  const projectEffective = strictMemoryPath(inspectMemoryPath(projectDir), projectDir);
+  if (projectEnabled && userEffective === projectEffective) {
+    projectEnabled = false;
+    context.warnings.push({
+      code: 'CONFIG_PROJECT_SCOPE_RESTRICTED',
+      message: `memory.user.dir 与 memory.project.dir 指向同一目录 ${projectEffective}，已禁用项目记忆 scope`,
+    });
+  }
+
+  return {
+    enabled: memoryData.enabled ?? true,
+    indexMaxBytes: memoryData.indexMaxBytes ?? DEFAULT_MEMORY_INDEX_MAX_BYTES,
+    maxEntryBytes: memoryData.maxEntryBytes ?? DEFAULT_MEMORY_MAX_ENTRY_BYTES,
+    maxEntries: memoryData.maxEntries ?? DEFAULT_MEMORY_MAX_ENTRIES,
+    recall: {
+      limit: recallData.limit ?? DEFAULT_MEMORY_RECALL_LIMIT,
+      maxBytes: recallData.maxBytes ?? DEFAULT_MEMORY_RECALL_MAX_BYTES,
+    },
+    user: { dir: userDir },
+    project: { enabled: projectEnabled, dir: projectDir },
+  };
+}
+
+/** 目录路径判定的三态结果：ok / 尚不存在的尾段 / 坏链接或文件系统异常。 */
+export type InspectedMemoryPath =
+  | { kind: 'ok'; realDir: string }
+  | { kind: 'missing'; realPrefix: string; tail: string[] }
+  | { kind: 'bad'; reason: 'link' | 'fs' };
+
+/**
+ * 配置层私有的严格路径解析：逐段 lstat 并解析符号链接，坏链接不会被当作待创建尾段拼回。
+ * 与 store 层的 inspectMemoryDir 独立实现但口径一致，由共享 fixture 保证两层判定一致。
+ */
+export function inspectMemoryPath(input: string): InspectedMemoryPath {
+  const resolved = path.resolve(input);
+  const root = path.parse(resolved).root;
+  let realPrefix: string;
+  try {
+    realPrefix = realpathSync(root);
+  } catch {
+    return { kind: 'bad', reason: 'fs' };
+  }
+  const segments = resolved
+    .slice(root.length)
+    .split(path.sep)
+    .filter((segment) => segment !== '');
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index] as string;
+    const candidate = path.join(realPrefix, segment);
+    let stats;
+    try {
+      stats = lstatSync(candidate);
+    } catch (error) {
+      if (isErrnoError(error, 'ENOENT')) {
+        return { kind: 'missing', realPrefix, tail: segments.slice(index) };
+      }
+      return { kind: 'bad', reason: 'fs' };
+    }
+    if (stats.isSymbolicLink()) {
+      let target: string;
+      try {
+        target = realpathSync(candidate);
+        if (!statSync(target).isDirectory()) {
+          return { kind: 'bad', reason: 'link' };
+        }
+      } catch {
+        return { kind: 'bad', reason: 'link' };
+      }
+      realPrefix = target;
+      continue;
+    }
+    if (!stats.isDirectory()) {
+      return { kind: 'bad', reason: 'fs' };
+    }
+    try {
+      realPrefix = realpathSync(candidate);
+    } catch {
+      return { kind: 'bad', reason: 'fs' };
+    }
+  }
+  return { kind: 'ok', realDir: realPrefix };
+}
+
+function inspectedMemoryPath(result: Exclude<InspectedMemoryPath, { kind: 'bad' }>): string {
+  return result.kind === 'ok' ? result.realDir : path.join(result.realPrefix, ...result.tail);
+}
+
+function strictMemoryPath(result: InspectedMemoryPath, fallback: string): string {
+  if (result.kind === 'bad') {
+    return fallback;
+  }
+  return inspectedMemoryPath(result);
+}
+
+function isErrnoError(error: unknown, code: string): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    (error as { code?: unknown }).code === code
+  );
 }
 
 function hasProjectOrigin(originLayers: Map<string, ConfigLayerName>, fieldBase: string): boolean {

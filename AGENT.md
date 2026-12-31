@@ -107,6 +107,12 @@ types / errors
 │   │   ├── resources.ts         # 资源清单与 NUL 二进制判定
 │   │   ├── tools.ts             # skill__use / skill__read_file / skill__run_script
 │   │   └── index.ts
+│   ├── memory/
+│   │   ├── types.ts             # Memory 数据模型、硬常量与校验/转义辅助
+│   │   ├── store.ts             # FileMemoryStore：回放、索引、写队列、路径围栏、告警
+│   │   ├── prompt.ts            # renderMemoryPrompt：索引卡渲染与预算截断
+│   │   ├── tools.ts             # createMemoryTools：memory__recall / remember / forget
+│   │   └── index.ts
 │   ├── mcp/
 │   │   ├── types.ts             # MCP 传输抽象
 │   │   ├── protocol.ts          # JSON-RPC 辅助
@@ -289,7 +295,8 @@ export interface SessionFactory {
 export interface AgentOptions {
   provider: Provider;
   tools?: ToolRegistry;
-  system?: string;
+  /** 静态字符串，或每次构建模型请求时重新求值的 getter；返回 undefined 时不传 system。 */
+  system?: string | (() => string | undefined);
   maxSteps?: number; // 默认 16
   session?: Session; // 默认 InMemorySession
   maxTokens?: number;
@@ -327,6 +334,7 @@ Agent loop 约定：
 4. 若本轮无工具调用：把 assistant 消息写入会话，发出 `step_end` 和 `run_end`（`completed`），结束。
 5. `maxSteps` 是模型调用次数上限：若最后一步仍有工具调用，仍执行完工具并把结果写入会话，但不再调用模型，发出 `run_end`（`max_steps`），保证会话中 `tool_use` 与 `tool_result` 始终配对。
 6. 致命错误（Provider 错误等）直接由 `run()` 抛出，不伪造 assistant 消息；`AbortSignal` 触发时抛出 `AbortError`（`error.name === 'AbortError'`），Provider 请求与工具执行都应响应 `signal`。
+7. `AgentOptions.system` 支持 `string | (() => string | undefined)`：`buildRequest()` 每次调用时求值（`typeof this.system === 'function' ? this.system() : this.system`），仅当结果 `!== undefined` 时写入 `ChatRequest.system`；静态字符串行为保持不变，getter 返回 `undefined` 时不传 `system`（bootstrap 在记忆启用时借此实时渲染索引卡）。
 
 ### 4.6 错误
 
@@ -341,7 +349,7 @@ Agent loop 约定：
 
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
-- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）、`agent.system`（含 profile 内覆盖）与 `tools` 整段忽略并告警；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入索引卡、不注册技能工具）；`skills.indexMaxBytes`、`skills.scripts`（含解释器登记与环境变量透传）与 `skills.files` 整段忽略并告警（含 profile 内覆盖），只保留 `skills.enabled` / `skills.disabled` 过滤；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
+- 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）、`agent.system`（含 profile 内覆盖）、`tools` 与 `memory`（含 profile 内覆盖）整段忽略并告警；项目 / 本地层（无论是否受信任）设置的 `memory.user.dir` 逐字段剥离并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`（不丢用户层值），`memory.project.dir` 必须是 `projectRoot` 的严格子目录（真实路径且不等于 `projectRoot` 自身，越界 / 坏链接 / 非目录回退默认并告警），配置层与 store 层双重校验；user 与 project 目录真实路径重合（含 `home === projectRoot`）时禁用 project scope 并告警，`memory.*` 数值上限越界按可信 / 未信任规则截断或忽略（`indexMaxBytes` 默认 8192 / 上限 32768、`maxEntryBytes` 默认 2048 / 上限 8192、`maxEntries` 默认 200 / 上限 1000、`recall.limit` 默认 8 / 上限 20、`recall.maxBytes` 默认 16384 / 上限 65536）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入索引卡、不注册技能工具）；`skills.indexMaxBytes`、`skills.scripts`（含解释器登记与环境变量透传）与 `skills.files` 整段忽略并告警（含 profile 内覆盖），只保留 `skills.enabled` / `skills.disabled` 过滤；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
 - 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
@@ -355,7 +363,7 @@ Agent loop 约定：
 - 工作区根目录取 `tools.builtin.workspaceRoot`（配置层解析为绝对路径），缺省取 `deps.cwd ?? process.cwd()`；启动时校验目录存在并做 `realpath`。文件工具只能操作工作区内路径，通过真实路径比较拒绝 `../`、兄弟前缀目录与符号链接逃逸；写入 / 编辑 / 删除拒绝符号链接，删除只允许普通文件且不递归目录。路径围栏只防越界，不防工作区内改写：未信任仓库中四个文件工具仍默认启用且可写可删（`delete_file` 不可恢复），信任闸门只约束仓库配置权限、不代表内容可信；敏感环境通过用户级配置 `tools.builtin.enabled: false` 关闭全部内置工具或在隔离工作区运行。
 - 工作区围栏不是 Shell 沙箱：`run_shell` 可在当前用户权限下执行任意命令，默认只透传基础环境变量（`inheritEnv: true` 才继承完整 `process.env`），POSIX 下仅在 `SHELL` 为已知 POSIX shell（sh/bash/zsh/dash/ksh/mksh/ash）时采用、否则回退 `/bin/sh`，超时或取消时终止整个进程组；同组后台进程重定向 stdio 后工具立即返回并在输出附残留进程 note。工具失败抛 `HarnessError` 由 agent 回填 `isError`；取消抛 `AbortError`。
 - `tools.builtin` 配置参与信任闸门：未信任的项目 / 本地层整段忽略并告警。可信层超上限时截断并告警：`maxReadBytes` 默认 262144 / 上限 4194304，`readDefaultLimit` 默认 1000 / 上限 2000（`read_file` 未传 `limit` 时的默认读取行数），`maxOutputBytes` 默认 131072 / 上限 1048576，`shell.timeoutMs` 默认 120000 / 上限 600000。
-- 注册顺序：自定义注入工具（`deps.tools`）与内置工具先进入注册表，随后是 Skills、MCP；内置工具与已有工具同名时启动期抛 `TOOL_ALREADY_REGISTERED`，提示通过 `tools.builtin.enabled: false` 关闭内置工具，不静默覆盖。
+- 注册顺序：自定义注入工具（`deps.tools`）→ 内置工具 → 记忆工具（`memory.enabled` 时）→ MCP 暂存快照 → Skills → MCP；记忆工具必须在建立 MCP 暂存快照之前注册，内置工具 / 记忆工具与已有工具同名时启动期抛 `TOOL_ALREADY_REGISTERED`，不静默覆盖。
 - 详细契约、错误码与测试要求见 [docs/builtin-tools-design.md](docs/builtin-tools-design.md)。
 
 ### 4.9 Skills（原生 Agent Skills）
@@ -367,6 +375,17 @@ Agent loop 约定：
 - 配置新增 `skills.indexMaxBytes`、`skills.scripts.{enabled,timeoutMs,maxOutputBytes,interpreters,envPassthrough}` 与 `skills.files.{maxReadBytes,defaultLimit}`，遵循可信层生效、超限截断告警（`CONFIG_VALUE_CLAMPED`）与未信任项目 / 本地层忽略告警（`CONFIG_UNTRUSTED_PROJECT_IGNORED`）；`interpreters` 不可覆盖内置扩展名。
 - 安全边界：脚本与 `run_shell` 一样不是沙箱，权限等同当前用户；共享进程内核在 `src/tools/builtin/process.ts`，只做通用生命周期管理，不包含 Skill 分支。
 - 完整设计与契约见 [docs/agent-skills-native-design-v3.md](docs/agent-skills-native-design-v3.md)。
+
+### 4.10 记忆系统
+
+- 数据模型：条目字段 `id`（`m_` + 随机 UUID，格式 `^m_[A-Za-z0-9-]{1,64}$`，最长 66）、`scope`（`user` / `project`）、`kind`（`preference` / `fact` / `decision` / `lesson`）、`title`（trim 后 ≤120 码点）、`content`（trim 后单条 UTF-8 字节 ≤ `memory.maxEntryBytes`，默认 2048 / 上限 8192）、`tags`（trim 去重 ≤8 项、每项 ≤32 码点）、`createdAt` / `updatedAt`（ISO 8601）、`source.sessionId`。写入拒绝 `MEMORY_FORBIDDEN_CHARS`（C0 / DEL / C1 / 零宽与双向格式符，`content` 仅允许 `\n`、`\t`）与四条高置信度密钥模式；历史含控制字符的合法条目回放时保留并汇总告警 `MEMORY_ENTRY_UNSAFE_CHARS`，展示 / 返回标题与召回报文均转义为 `\uXXXX`。
+- 存储与作用域：`FileMemoryStore` 以追加式 JSONL（`<dir>/entries.jsonl`）为唯一事实源，启动回放合并 `upsert` / `delete` 事件（同 id 覆盖保留 `createdAt`，`delete` 静默删除），损坏行 / 非法字段行告警跳过，末尾无换行或半截行在下一次追加前补 `\n`；目录 0700、文件 0600，文件读写基于 `realDir` 直开 `O_NOFOLLOW` + 同 fd `fstatSync` + 循环 `writeSync`，不先对文件 realpath / lstat；进程内 Promise 写队列串行执行并复查条目存在性 / `maxEntries` / 配额；4 MiB 写入软配额（50% / 80% 各告警一次，触顶后新建 / 更新报 `MEMORY_STORE_TOO_LARGE`，`recall` / `forget` 仍可用且 `forget` 不减小文件体积）+ 32 MiB 读取 / append 硬上限（加载超限 `MEMORY_STORE_OVERSIZED` 禁用 scope，任何 append 含 `forget` 超限报 `MEMORY_STORE_HARD_LIMIT`）。
+- 信任与路径围栏：默认 user 级 `~/.harness/memory` 与 project 级 `<projectRoot>/.harness/memory`；未信任仓库跳过项目 scope（恒 `untrusted`，与 `project.enabled` 无关）并告警 `MEMORY_UNTRUSTED_PROJECT_SKIPPED`；项目 / 本地层的 `memory.user.dir` 在分层阶段剥离；project scope 目录在配置解析与 store 加载 / 写入两层均要求是 `projectRoot` 真实路径的严格子目录（拒绝 `realDir === projectRoot` 或符号链接逃逸，坏链接 / 非目录回退或禁用并告警 `MEMORY_PATH_ESCAPE` / `MEMORY_SCOPE_DISABLED`）；user / project 目录真实路径重合时禁用 project scope；配置层 `inspectMemoryPath` 与 store `inspectMemoryDir` 独立实现并通过共享 fixture 保证三态判定一致。
+- 配置：`memory.enabled`（默认 `true`）、`indexMaxBytes`、`maxEntryBytes`、`maxEntries`、`recall.{limit,maxBytes}`、`user.dir`、`project.{enabled,dir}`，支持 profile 覆盖；`ResolvedConfig` 新增 `memory: ResolvedMemoryConfig` 与必填 `projectRoot: string`。
+- 工具：`memory` 启用时注册三个全局工具（内置工具之后、MCP 暂存快照之前），均 `additionalProperties: false`、默认开启标量字符串归一化：`memory__recall`（query / kind / tags / scope / limit，跨可用 scope 合并打分与过滤，转义输出、正文每行 `| ` 前缀防伪造条目头、按 `recall.maxBytes` 完整行边界截断并预留截断说明字节，缺省 scope 时末尾按 `user` → `project` 追加 `(<scope> scope unavailable: <reason>)`）、`memory__remember`（新建默认 user scope，传 `id` 时忽略 `scope` 并按 `user` → `project` 定位原条目整体覆盖）、`memory__forget`（软删除只追加 delete 事件，`user` → `project` 优先）。
+- 动态 system 与提示词：`renderMemoryPrompt(entries, indexMaxBytes)` 合并可用 store 的条目，按 `updatedAt` 倒序 / 同时间 project 优先 / id 升序输出索引卡（只含 scope、kind、标题、id，不含正文与 tags），超预算按完整条目行截断并追加截断说明（极小预算仅输出 `## Memory` + 截断说明）；bootstrap 在 memory 启用时向 `createAgent` 传 getter，每次构建请求按 `agent.system` → Memory → Skills 顺序拼接（空片段跳过，全空返回 `undefined`），并按 sha256 签名对 `MEMORY_INDEX_TRUNCATED` 去重告警。
+- 错误码：`MEMORY_ENTRY_INVALID`、`MEMORY_ENTRY_NOT_FOUND`、`MEMORY_LIMIT_REACHED`、`MEMORY_STORE_TOO_LARGE`、`MEMORY_STORE_HARD_LIMIT`、`MEMORY_SECRET_REJECTED`、`MEMORY_PATH_ESCAPE`、`MEMORY_SCOPE_UNAVAILABLE`、`MEMORY_STORE_IO_FAILED`（工具调用路径，均回填 `isError`），公共构造入口 `MEMORY_INVALID_OPTIONS`（不属工具调用路径）；运行期告警 `MEMORY_ENTRY_SKIPPED`、`MEMORY_ENTRY_UNSAFE_CHARS`、`MEMORY_STORE_NEAR_LIMIT`、`MEMORY_STORE_OVERSIZED`、`MEMORY_SCOPE_DISABLED`、`MEMORY_PATH_ESCAPE`、`MEMORY_INDEX_TRUNCATED`、`MEMORY_UNTRUSTED_PROJECT_SKIPPED`。
+- 完整设计与手工压缩 / 排查步骤见 [docs/agent-memory-design-v1.md](docs/agent-memory-design-v1.md)。
 
 ## 5. 开发命令
 
@@ -400,6 +419,7 @@ Agent loop 约定：
 - **Skills**：遵循官方 Agent Skills 目录规范，`<skill>/SKILL.md` 提供 frontmatter（`name` / `description` 必填，`license` / `compatibility` / `metadata` / `allowed-tools` 可选）与正文，`scripts/`、`references/`、`assets/` 按需放置；由 `SkillRegistry` 加载为索引卡与三个全局工具，脚本通过 `skill__run_script` 以子进程执行；不加载任何 Skill 侧模块（`tools.mjs` 只告警忽略）。未信任的仓库内 Skills 目录整体跳过加载。
 - **MCP**：服务在 `mcp.servers` 配置，`enabled: true` 时由 `McpManager` 并发连接（`tools/list` 跟随 `nextCursor` 分页拉取，工具按配置顺序注册，`inputSchema` 形态自检不通过则告警跳过该工具；来自仓库内配置层的 stdio / HTTP 服务均需 `trustProject` 才连接）；`ToolContext.signal` 透传到 `tools/call`（stdio 拒绝 pending 请求、HTTP abort fetch）；stdio 子进程默认只透传基础环境变量，可用 `inheritEnv: true` 继承完整 `process.env`，stdout 非 JSON 日志行只告警忽略；HTTP 传输兼容 JSON 与 SSE 响应并在关闭时发送 DELETE 终止会话；新增传输实现 `McpTransport` 接口即可（当前 stdio / HTTP）。已知边界：当前为纯 request/response，协议版本固定 `2024-11-05`，尚未实现 `Last-Event-ID`、GET 订阅与协议版本协商。
 - **可观测性**：消费 `AgentEvent` 流，不在 agent 内部耦合日志或 UI。
+- **记忆数据**：用户级 / 项目级记忆以 `entries.jsonl` 事件日志只追加保存，可直接手工编辑或按步骤压缩；手工压缩与隐私删除步骤见 [docs/agent-memory-design-v1.md](docs/agent-memory-design-v1.md) 10.4.1。
 
 ## 8. 路线图与验收标准
 
@@ -426,6 +446,7 @@ Agent loop 约定：
 - 数据库形式的会话存储（当前仅支持 JSONL 文件会话）
 - 权限审批系统
 - 上下文压缩、摘要、历史裁剪
+- 记忆自动反思提取、向量检索、自动压缩
 - 工具并行执行
 - 内置网络工具、二进制文件读写、目录递归删除、回收站、OS 沙箱与容器执行（当前仅内置五个文本文件 / 命令工具）
 - 多模态输入、多运行模式

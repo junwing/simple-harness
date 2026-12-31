@@ -697,3 +697,93 @@ test('回放存在悬空 tool_use 的会话时，请求自动补 isError tool_re
     },
   ]);
 });
+
+test('system getter 在创建时不求值，每次模型请求重新求值并看到工具写入后的变化', async () => {
+  const registry = new ToolRegistry();
+  const marker = { text: '初始' };
+  registry.register({
+    name: 'remember_like',
+    description: '模拟写入记忆',
+    inputSchema: { type: 'object' },
+    execute: () => {
+      marker.text = '已更新';
+      return 'ok';
+    },
+  });
+  const call = { id: 'call_memory', name: 'remember_like', input: {} };
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  let evaluations = 0;
+  const agent = createAgent({
+    provider,
+    tools: registry,
+    system: () => {
+      evaluations += 1;
+      return `索引:${marker.text}`;
+    },
+  });
+
+  assert.equal(evaluations, 0);
+  await collect(agent.run('记住一件事'));
+  assert.equal(evaluations, 2);
+  assert.equal(provider.requests[0]?.system, '索引:初始');
+  assert.equal(provider.requests[1]?.system, '索引:已更新');
+});
+
+test('system getter 返回 undefined 时不传 system，返回空字符串时保留空串', async () => {
+  const undefinedProvider = new FakeProvider([
+    [
+      { type: 'text_delta', text: 'ok' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const undefinedAgent = createAgent({ provider: undefinedProvider, system: () => undefined });
+  await collect(undefinedAgent.run('hi'));
+  assert.equal('system' in (undefinedProvider.requests[0] ?? {}), false);
+
+  const emptyProvider = new FakeProvider([
+    [
+      { type: 'text_delta', text: 'ok' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const emptyAgent = createAgent({ provider: emptyProvider, system: () => '' });
+  await collect(emptyAgent.run('hi'));
+  assert.equal(emptyProvider.requests[0]?.system, '');
+});
+
+test('system getter 跨 run 实时变化，静态字符串行为保持向后兼容', async () => {
+  let current = '第一版';
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: 'a' },
+      { type: 'finish', reason: 'stop' },
+    ],
+    [
+      { type: 'text_delta', text: 'b' },
+      { type: 'finish', reason: 'stop' },
+    ],
+    [
+      { type: 'text_delta', text: 'c' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const dynamicAgent = createAgent({ provider, system: () => current });
+  await collect(dynamicAgent.run('1'));
+  current = '第二版';
+  await collect(dynamicAgent.run('2'));
+  assert.equal(provider.requests[0]?.system, '第一版');
+  assert.equal(provider.requests[1]?.system, '第二版');
+
+  const staticAgent = createAgent({ provider, system: '固定提示' });
+  await collect(staticAgent.run('3'));
+  assert.equal(provider.requests[2]?.system, '固定提示');
+});

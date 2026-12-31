@@ -9,6 +9,10 @@ import type {
   ConfigLayer,
   McpConfig,
   McpServerConfig,
+  MemoryConfig,
+  MemoryProjectConfig,
+  MemoryRecallConfig,
+  MemoryUserConfig,
   ModelConfig,
   NormalizedConfig,
   ProfileConfig,
@@ -31,6 +35,7 @@ const TOP_LEVEL_KEYS = [
   'skills',
   'mcp',
   'tools',
+  'memory',
 ] as const;
 
 const MODEL_KEYS = [
@@ -82,7 +87,19 @@ const BUILTIN_TOOLS_KEYS = [
   'shell',
 ] as const;
 const SHELL_TOOLS_KEYS = ['enabled', 'timeoutMs', 'inheritEnv'] as const;
-const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp'] as const;
+const MEMORY_KEYS = [
+  'enabled',
+  'indexMaxBytes',
+  'maxEntryBytes',
+  'maxEntries',
+  'recall',
+  'user',
+  'project',
+] as const;
+const MEMORY_RECALL_KEYS = ['limit', 'maxBytes'] as const;
+const MEMORY_USER_KEYS = ['dir'] as const;
+const MEMORY_PROJECT_KEYS = ['enabled', 'dir'] as const;
+const PROFILE_KEYS = ['model', 'agent', 'session', 'skills', 'mcp', 'memory'] as const;
 const PROFILE_FORBIDDEN_KEYS = ['version', 'models', 'profiles'] as const;
 
 // 单层校验只约束类型与已有字段的非空性；必填字段完整性在合并后的 Resolve 阶段校验，
@@ -203,6 +220,42 @@ const SHELL_TOOLS_SCHEMA: JsonSchema = {
   },
 };
 
+const MEMORY_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    indexMaxBytes: { type: 'integer' },
+    maxEntryBytes: { type: 'integer' },
+    maxEntries: { type: 'integer' },
+    recall: { type: 'object' },
+    user: { type: 'object' },
+    project: { type: 'object' },
+  },
+};
+
+const MEMORY_RECALL_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    limit: { type: 'integer' },
+    maxBytes: { type: 'integer' },
+  },
+};
+
+const MEMORY_USER_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    dir: { type: 'string' },
+  },
+};
+
+const MEMORY_PROJECT_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    dir: { type: 'string' },
+  },
+};
+
 export interface NormalizeLayerOptions {
   /** 未信任的项目 / 本地层：结构上允许字面量 apiKey 通过，交由信任闸门剥离并告警。 */
   untrusted?: boolean;
@@ -261,6 +314,9 @@ export function normalizeLayer(
   }
   if (cleaned.tools !== undefined) {
     result.tools = normalizeTools(layer, 'tools', cleaned.tools, home);
+  }
+  if (cleaned.memory !== undefined) {
+    result.memory = normalizeMemory(layer, 'memory', cleaned.memory, home);
   }
   return result;
 }
@@ -384,6 +440,9 @@ function normalizeProfiles(
     }
     if (rawProfile.mcp !== undefined) {
       profile.mcp = normalizeMcp(layer, `${fieldPath}.mcp`, rawProfile.mcp);
+    }
+    if (rawProfile.memory !== undefined) {
+      profile.memory = normalizeMemory(layer, `${fieldPath}.memory`, rawProfile.memory, home);
     }
     result[name] = profile;
   }
@@ -732,6 +791,115 @@ function normalizeBuiltinTools(
   }
   if (value.shell !== undefined) {
     result.shell = normalizeShellTools(layer, `${fieldPath}.shell`, value.shell);
+  }
+  return result;
+}
+
+function normalizeMemory(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): MemoryConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'memory 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MEMORY_KEYS);
+  assertSchema(layer, fieldPath, MEMORY_SCHEMA, value);
+
+  const result: MemoryConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.indexMaxBytes !== undefined) {
+    result.indexMaxBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.indexMaxBytes`,
+      value.indexMaxBytes,
+    );
+  }
+  if (value.maxEntryBytes !== undefined) {
+    result.maxEntryBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.maxEntryBytes`,
+      value.maxEntryBytes,
+    );
+  }
+  if (value.maxEntries !== undefined) {
+    result.maxEntries = takePositiveInteger(layer, `${fieldPath}.maxEntries`, value.maxEntries);
+  }
+  if (value.recall !== undefined) {
+    result.recall = normalizeMemoryRecall(layer, `${fieldPath}.recall`, value.recall);
+  }
+  if (value.user !== undefined) {
+    result.user = normalizeMemoryUser(layer, `${fieldPath}.user`, value.user, home);
+  }
+  if (value.project !== undefined) {
+    result.project = normalizeMemoryProject(layer, `${fieldPath}.project`, value.project, home);
+  }
+  return result;
+}
+
+function normalizeMemoryRecall(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): MemoryRecallConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'memory.recall 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MEMORY_RECALL_KEYS);
+  assertSchema(layer, fieldPath, MEMORY_RECALL_SCHEMA, value);
+
+  const result: MemoryRecallConfig = {};
+  if (value.limit !== undefined) {
+    result.limit = takePositiveInteger(layer, `${fieldPath}.limit`, value.limit);
+  }
+  if (value.maxBytes !== undefined) {
+    result.maxBytes = takePositiveInteger(layer, `${fieldPath}.maxBytes`, value.maxBytes);
+  }
+  return result;
+}
+
+function normalizeMemoryUser(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): MemoryUserConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'memory.user 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MEMORY_USER_KEYS);
+  assertSchema(layer, fieldPath, MEMORY_USER_SCHEMA, value);
+
+  const result: MemoryUserConfig = {};
+  if (value.dir !== undefined) {
+    const dir = takeNonEmptyString(layer, `${fieldPath}.dir`, value.dir);
+    result.dir = resolveConfigPath(dir, layer.root, home);
+  }
+  return result;
+}
+
+function normalizeMemoryProject(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+  home: string,
+): MemoryProjectConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'memory.project 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, MEMORY_PROJECT_KEYS);
+  assertSchema(layer, fieldPath, MEMORY_PROJECT_SCHEMA, value);
+
+  const result: MemoryProjectConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.dir !== undefined) {
+    const dir = takeNonEmptyString(layer, `${fieldPath}.dir`, value.dir);
+    result.dir = resolveConfigPath(dir, layer.root, home);
   }
   return result;
 }

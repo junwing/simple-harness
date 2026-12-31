@@ -147,14 +147,22 @@ function toolCall(id: string, name: string, input: Record<string, unknown>): Pro
   return { type: 'tool_call', call: { id, name, input } };
 }
 
-test('默认装配注册四个文件工具且不注册 run_shell', async (t) => {
+test('默认装配注册四个文件工具与三个记忆工具且不注册 run_shell', async (t) => {
   const fixture = await createRuntime(t, {
     provider: new ScriptedProvider(),
     projectConfig: MODEL_CONFIG,
   });
 
   const names = fixture.tools.list().map((tool) => tool.name);
-  assert.deepEqual(names, ['read_file', 'write_file', 'edit_file', 'delete_file']);
+  assert.deepEqual(names, [
+    'read_file',
+    'write_file',
+    'edit_file',
+    'delete_file',
+    'memory__recall',
+    'memory__remember',
+    'memory__forget',
+  ]);
   await fixture.runtime.close();
 });
 
