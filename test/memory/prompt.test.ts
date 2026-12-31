@@ -192,3 +192,12 @@ test('公共入口非法参数抛 MEMORY_INVALID_OPTIONS', () => {
     expectInvalidOptions(() => renderMemoryPrompt(entries as never, 8192));
   }
 });
+
+test('entries 稀疏数组 hole 视为非法项抛 MEMORY_INVALID_OPTIONS（不抛 TypeError）', () => {
+  const sparse = new Array(3);
+  sparse[1] = entry({ id: 'm_mid' });
+  expectInvalidOptions(() => renderMemoryPrompt(sparse as never, 8192));
+
+  const withHole = [entry({ id: 'm_a' }), , entry({ id: 'm_c' })] as unknown as MemoryEntry[];
+  expectInvalidOptions(() => renderMemoryPrompt(withHole, 8192));
+});

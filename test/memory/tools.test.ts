@@ -301,6 +301,32 @@ test('非法 id 报 MEMORY_ENTRY_INVALID，合法格式但不存在报 MEMORY_EN
   await expectRejectsCode(forget.execute({ id: 'm_missing' }, CTX), 'MEMORY_ENTRY_NOT_FOUND');
 });
 
+test('传 id 时先做字段校验与密钥扫描，再判存在性', async (t) => {
+  const env = createEnv(t);
+  const tools = setupTools(env);
+  const remember = getTool(tools, 'memory__remember');
+  await expectRejectsCode(
+    remember.execute(
+      {
+        id: 'm_zzzzzzzz',
+        kind: 'fact',
+        title: 't',
+        content: 'sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ123',
+      },
+      CTX,
+    ),
+    'MEMORY_SECRET_REJECTED',
+  );
+  await expectRejectsCode(
+    remember.execute({ id: 'm_zzzzzzzz', kind: 'fact', title: '   ', content: 'x' }, CTX),
+    'MEMORY_ENTRY_INVALID',
+  );
+  await expectRejectsCode(
+    remember.execute({ id: 'm_zzzzzzzz', kind: 'fact', title: 't', content: 'x' }, CTX),
+    'MEMORY_ENTRY_NOT_FOUND',
+  );
+});
+
 test('remember 透传 store 校验：密钥扫描与内容字节上限拒绝', async (t) => {
   const env = createEnv(t);
   const tools = setupTools(env, baseConfig({ maxEntryBytes: 2048 }));
@@ -628,6 +654,43 @@ test('recall 首次块放不下时按完整行回退（保留转义前缀行）�
   assert.equal(tinyOutput.includes('No memories matched'), false);
 });
 
+test('recall 截断输出在 maxBytes 全区间内不超过预算（预留截断说明与分隔符）', (t) => {
+  const env = createEnv(t);
+  const lines = Array.from({ length: 8 }, (_, index) =>
+    upsertEvent({
+      id: `m_cn${index}`,
+      title: `中文标题${index}`,
+      content: `中文正文内容${'汉字'.repeat(100)}`,
+      updatedAt: `2026-12-30T08:00:0${index}.000Z`,
+    }),
+  );
+  writeEntries(env.userDir, lines);
+  env.userStore.load();
+  env.projectStore.load();
+  const scopes = { user: { store: env.userStore }, project: { store: env.projectStore } };
+  const noteFor = (bytes: number) =>
+    `[recall output truncated at ${bytes} bytes; narrow the query or raise memory.recall.maxBytes]`;
+
+  let truncatedCount = 0;
+  for (let maxBytes = 90; maxBytes <= 2000; maxBytes += 1) {
+    const tools = createMemoryTools({
+      scopes,
+      config: baseConfig({ recall: { limit: 8, maxBytes } }),
+    });
+    const output = getTool(tools, 'memory__recall').execute({}, CTX) as string;
+    if (output.includes('truncated')) {
+      truncatedCount += 1;
+    }
+    const outputBytes = Buffer.byteLength(output, 'utf8');
+    if (outputBytes > maxBytes) {
+      // 唯一允许超出预算的极端分支：截断说明本身都放不下时仍输出完整说明。
+      assert.equal(output, noteFor(maxBytes), `maxBytes=${maxBytes} 超出预算`);
+      assert.ok(Buffer.byteLength(noteFor(maxBytes), 'utf8') > maxBytes);
+    }
+  }
+  assert.ok(truncatedCount > 0);
+});
+
 test('recall scope 不可用说明行不计入 maxBytes 预算', (t) => {
   const env = createEnv(t);
   writeEntries(env.userDir, [upsertEvent({ id: 'm_long', title: '长标题', content: '正'.repeat(200) })]);
@@ -691,6 +754,8 @@ test('createMemoryTools 入口参数越界或绑定非法抛 MEMORY_INVALID_OPTI
     baseConfig({ recall: { limit: 1.5, maxBytes: 16_384 } }),
     baseConfig({ recall: { limit: 8, maxBytes: 0 } }),
     baseConfig({ recall: { limit: 8, maxBytes: 65_537 } }),
+    baseConfig({ maxEntryBytes: 0 }),
+    baseConfig({ maxEntryBytes: 8193 }),
   ];
   for (const config of invalidConfigs) {
     expectSyncCode(

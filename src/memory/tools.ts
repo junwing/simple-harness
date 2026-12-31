@@ -5,7 +5,7 @@ import {
 } from '../config/validate.ts';
 import type { ResolvedMemoryConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
-import { FileMemoryStore, selectMemoryEntries } from './store.ts';
+import { FileMemoryStore, selectMemoryEntries, validateRememberInput } from './store.ts';
 import {
   MEMORY_KINDS,
   MAX_MEMORY_ID_CHARS,
@@ -109,7 +109,17 @@ export function createMemoryTools(options: MemoryToolsOptions): ToolDefinition[]
       };
 
       if (args.id !== undefined) {
-        assertValidToolMemoryId(args.id);
+        // 先完成纯字段校验与密钥扫描，再定位原条目，避免不存在的 id 掩盖字段 / 密钥错误（2.5 / 6.3）。
+        validateRememberInput(
+          {
+            id: args.id,
+            kind: args.kind,
+            title: args.title,
+            content: args.content,
+            ...(args.tags !== undefined ? { tags: args.tags } : {}),
+          },
+          config.maxEntryBytes,
+        );
         // 传 id 时忽略 scope，按 user → project 顺序在可用 scope 中定位原条目。
         const located = locateEntry(scopes, args.id, resolveBinding);
         if (located === undefined) {
@@ -216,7 +226,8 @@ function runRecall(
     return appendUnavailableLines(fullOutput, unavailableLines);
   }
 
-  const allowedBytes = maxBytes - reservedNoteBytes;
+  // 预留截断说明及其与最后一个条目块之间的单个换行分隔符（1 字节）。
+  const allowedBytes = maxBytes - reservedNoteBytes - 1;
   const keptBlocks: string[] = [];
   let usedBytes = 0;
 
@@ -401,6 +412,16 @@ function validateMemoryToolsOptions(options: MemoryToolsOptions): void {
   ) {
     throw memoryInvalidOptions(
       `config.recall.maxBytes 必须是 1–${MAX_MEMORY_RECALL_MAX_BYTES} 的整数，实际为 ${String(maxBytes)}`,
+    );
+  }
+  const maxEntryBytes = (config as { maxEntryBytes?: unknown }).maxEntryBytes;
+  if (
+    !Number.isInteger(maxEntryBytes) ||
+    (maxEntryBytes as number) < 1 ||
+    (maxEntryBytes as number) > MAX_MEMORY_MAX_ENTRY_BYTES
+  ) {
+    throw memoryInvalidOptions(
+      `config.maxEntryBytes 必须是 1–${MAX_MEMORY_MAX_ENTRY_BYTES} 的整数，实际为 ${String(maxEntryBytes)}`,
     );
   }
 }

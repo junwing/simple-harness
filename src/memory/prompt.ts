@@ -29,7 +29,10 @@ export function renderMemoryPrompt(
   if (!Array.isArray(entries)) {
     throw memoryInvalidOptions('entries 必须是数组');
   }
-  entries.forEach((entry, index) => validateEntryShape(entry, index));
+  // 使用索引循环而非 forEach：forEach 会跳过稀疏数组的 hole，导致后续访问 entry.scope 抛 TypeError。
+  for (let index = 0; index < entries.length; index += 1) {
+    validateEntryShape(entries[index], index);
+  }
   if (
     !Number.isInteger(indexMaxBytes) ||
     indexMaxBytes < 1 ||

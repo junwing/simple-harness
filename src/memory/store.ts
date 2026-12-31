@@ -64,11 +64,31 @@ export interface FileMemoryStoreOptions {
   warn?: (message: string) => void;
 }
 
-interface ValidatedRememberFields {
+export interface ValidatedRememberFields {
   kind: MemoryKind;
   title: string;
   content: string;
   tags: string[];
+}
+
+/**
+ * 入队前的纯字段校验：类型、trim 后空值、码点长度、控制字符、字节上限、id 格式与密钥扫描。
+ * 与依赖活动集合的存在性 / 容量 / 配额校验分离，工具层可在定位条目之前先调用。
+ */
+export function validateRememberInput(
+  input: MemoryRememberInput,
+  maxEntryBytes: number,
+): ValidatedRememberFields {
+  if (input === null || typeof input !== 'object') {
+    throw memoryError('MEMORY_ENTRY_INVALID', '记忆入参必须是对象');
+  }
+  if (input.id !== undefined && !isValidMemoryId(input.id)) {
+    throw memoryError(
+      'MEMORY_ENTRY_INVALID',
+      `id 格式非法，需匹配 ^m_[A-Za-z0-9-]{1,64}$ 且不超过 ${MAX_MEMORY_ID_CHARS} 字符`,
+    );
+  }
+  return validateRememberFields(input, maxEntryBytes);
 }
 
 /**
@@ -219,16 +239,7 @@ export class FileMemoryStore {
    * 存在性 / 容量 / 配额校验与追加写入在写队列任务内基于最新状态执行。
    */
   async remember(input: MemoryRememberInput, context: MemoryWriteContext): Promise<MemoryEntry> {
-    if (input === null || typeof input !== 'object') {
-      throw memoryError('MEMORY_ENTRY_INVALID', '记忆入参必须是对象');
-    }
-    if (input.id !== undefined && !isValidMemoryId(input.id)) {
-      throw memoryError(
-        'MEMORY_ENTRY_INVALID',
-        `id 格式非法，需匹配 ^m_[A-Za-z0-9-]{1,64}$ 且不超过 ${MAX_MEMORY_ID_CHARS} 字符`,
-      );
-    }
-    const fields = this.validateRememberFields(input);
+    const fields = validateRememberInput(input, this.maxEntryBytes);
     const updateId = input.id;
 
     return this.enqueue(async () => {
@@ -321,95 +332,6 @@ export class FileMemoryStore {
       this.checkNearLimit();
       return existing;
     });
-  }
-
-  private validateRememberFields(input: MemoryRememberInput): ValidatedRememberFields {
-    if (!isMemoryKind(input.kind)) {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'kind 必须是 preference / fact / decision / lesson 之一');
-    }
-
-    if (typeof input.title !== 'string') {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'title 必须是字符串');
-    }
-    const title = input.title.trim();
-    if (title === '') {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'title 不能为空');
-    }
-    if (codePointLength(title) > MAX_MEMORY_TITLE_CHARS) {
-      throw memoryError(
-        'MEMORY_ENTRY_INVALID',
-        `title 超过 ${MAX_MEMORY_TITLE_CHARS} 个字符上限`,
-      );
-    }
-    const titleHit = findForbiddenChar(title);
-    if (titleHit !== undefined) {
-      throw memoryError(
-        'MEMORY_ENTRY_INVALID',
-        `title 含被禁控制字符 ${formatForbiddenCodePoint(titleHit.codePoint)}`,
-      );
-    }
-
-    if (typeof input.content !== 'string') {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'content 必须是字符串');
-    }
-    const content = input.content.trim();
-    if (content === '') {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'content 不能为空');
-    }
-    const contentHit = findForbiddenChar(content, { allowNewlines: true });
-    if (contentHit !== undefined) {
-      throw memoryError(
-        'MEMORY_ENTRY_INVALID',
-        `content 含被禁控制字符 ${formatForbiddenCodePoint(contentHit.codePoint)}`,
-      );
-    }
-    const contentBytes = Buffer.byteLength(content, 'utf8');
-    if (contentBytes > this.maxEntryBytes) {
-      throw memoryError(
-        'MEMORY_ENTRY_INVALID',
-        `content 超过 ${this.maxEntryBytes} 字节上限（当前 ${contentBytes} 字节），请精简后重试`,
-      );
-    }
-
-    const rawTags: unknown = input.tags === undefined ? [] : input.tags;
-    if (!Array.isArray(rawTags)) {
-      throw memoryError('MEMORY_ENTRY_INVALID', 'tags 必须是字符串数组');
-    }
-    const tags: string[] = [];
-    for (const rawTag of rawTags) {
-      if (typeof rawTag !== 'string') {
-        throw memoryError('MEMORY_ENTRY_INVALID', 'tags 必须全部为字符串');
-      }
-      const tag = rawTag.trim();
-      if (tag === '') {
-        throw memoryError('MEMORY_ENTRY_INVALID', 'tags 不能包含空标签');
-      }
-      if (codePointLength(tag) > MAX_MEMORY_TAG_CHARS) {
-        throw memoryError(
-          'MEMORY_ENTRY_INVALID',
-          `tags 单项超过 ${MAX_MEMORY_TAG_CHARS} 个字符上限`,
-        );
-      }
-      const tagHit = findForbiddenChar(tag);
-      if (tagHit !== undefined) {
-        throw memoryError(
-          'MEMORY_ENTRY_INVALID',
-          `tags 含被禁控制字符 ${formatForbiddenCodePoint(tagHit.codePoint)}`,
-        );
-      }
-      if (!tags.includes(tag)) {
-        tags.push(tag);
-      }
-    }
-    if (tags.length > MAX_MEMORY_TAGS) {
-      throw memoryError('MEMORY_ENTRY_INVALID', `tags 最多允许 ${MAX_MEMORY_TAGS} 项`);
-    }
-
-    const secretText = `${title}\n${content}\n${tags.join(' ')}`;
-    if (SECRET_PATTERNS.some((pattern) => pattern.test(secretText))) {
-      throw memoryError('MEMORY_SECRET_REJECTED', '记忆内容疑似包含凭据，请去掉凭据后改写重试');
-    }
-    return { kind: input.kind, title, content, tags };
   }
 
   private buildChunk(event: MemoryEvent): string {
@@ -692,6 +614,98 @@ export class FileMemoryStore {
   }
 }
 
+function validateRememberFields(
+  input: MemoryRememberInput,
+  maxEntryBytes: number,
+): ValidatedRememberFields {
+  if (!isMemoryKind(input.kind)) {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'kind 必须是 preference / fact / decision / lesson 之一');
+  }
+
+  if (typeof input.title !== 'string') {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'title 必须是字符串');
+  }
+  const title = input.title.trim();
+  if (title === '') {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'title 不能为空');
+  }
+  if (codePointLength(title) > MAX_MEMORY_TITLE_CHARS) {
+    throw memoryError(
+      'MEMORY_ENTRY_INVALID',
+      `title 超过 ${MAX_MEMORY_TITLE_CHARS} 个字符上限`,
+    );
+  }
+  const titleHit = findForbiddenChar(title);
+  if (titleHit !== undefined) {
+    throw memoryError(
+      'MEMORY_ENTRY_INVALID',
+      `title 含被禁控制字符 ${formatForbiddenCodePoint(titleHit.codePoint)}`,
+    );
+  }
+
+  if (typeof input.content !== 'string') {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'content 必须是字符串');
+  }
+  const content = input.content.trim();
+  if (content === '') {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'content 不能为空');
+  }
+  const contentHit = findForbiddenChar(content, { allowNewlines: true });
+  if (contentHit !== undefined) {
+    throw memoryError(
+      'MEMORY_ENTRY_INVALID',
+      `content 含被禁控制字符 ${formatForbiddenCodePoint(contentHit.codePoint)}`,
+    );
+  }
+  const contentBytes = Buffer.byteLength(content, 'utf8');
+  if (contentBytes > maxEntryBytes) {
+    throw memoryError(
+      'MEMORY_ENTRY_INVALID',
+      `content 超过 ${maxEntryBytes} 字节上限（当前 ${contentBytes} 字节），请精简后重试`,
+    );
+  }
+
+  const rawTags: unknown = input.tags === undefined ? [] : input.tags;
+  if (!Array.isArray(rawTags)) {
+    throw memoryError('MEMORY_ENTRY_INVALID', 'tags 必须是字符串数组');
+  }
+  const tags: string[] = [];
+  for (const rawTag of rawTags) {
+    if (typeof rawTag !== 'string') {
+      throw memoryError('MEMORY_ENTRY_INVALID', 'tags 必须全部为字符串');
+    }
+    const tag = rawTag.trim();
+    if (tag === '') {
+      throw memoryError('MEMORY_ENTRY_INVALID', 'tags 不能包含空标签');
+    }
+    if (codePointLength(tag) > MAX_MEMORY_TAG_CHARS) {
+      throw memoryError(
+        'MEMORY_ENTRY_INVALID',
+        `tags 单项超过 ${MAX_MEMORY_TAG_CHARS} 个字符上限`,
+      );
+    }
+    const tagHit = findForbiddenChar(tag);
+    if (tagHit !== undefined) {
+      throw memoryError(
+        'MEMORY_ENTRY_INVALID',
+        `tags 含被禁控制字符 ${formatForbiddenCodePoint(tagHit.codePoint)}`,
+      );
+    }
+    if (!tags.includes(tag)) {
+      tags.push(tag);
+    }
+  }
+  if (tags.length > MAX_MEMORY_TAGS) {
+    throw memoryError('MEMORY_ENTRY_INVALID', `tags 最多允许 ${MAX_MEMORY_TAGS} 项`);
+  }
+
+  const secretText = `${title}\n${content}\n${tags.join(' ')}`;
+  if (SECRET_PATTERNS.some((pattern) => pattern.test(secretText))) {
+    throw memoryError('MEMORY_SECRET_REJECTED', '记忆内容疑似包含凭据，请去掉凭据后改写重试');
+  }
+  return { kind: input.kind, title, content, tags };
+}
+
 interface ReplayParseSuccess {
   ok: true;
   event: MemoryEvent;
@@ -702,7 +716,7 @@ interface ReplayParseFailure {
   reason: string;
 }
 
-function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFailure {
+export function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFailure {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return { ok: false, reason: '记录不是对象' };
   }
@@ -752,8 +766,8 @@ function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFail
   }
   const tags: string[] = [];
   if (record.tags !== undefined) {
-    if (!Array.isArray(record.tags) || record.tags.length > MAX_MEMORY_TAGS) {
-      return { ok: false, reason: 'tags 不是合法数组或超过数量上限' };
+    if (!Array.isArray(record.tags)) {
+      return { ok: false, reason: 'tags 不是合法数组' };
     }
     const seenTags = new Set<string>();
     for (const rawTag of record.tags) {
@@ -768,6 +782,10 @@ function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFail
         seenTags.add(tag);
         tags.push(tag);
       }
+    }
+    // 与写入路径统一：先逐项校验并去重，再按去重后的数量判定上限。
+    if (tags.length > MAX_MEMORY_TAGS) {
+      return { ok: false, reason: 'tags 去重后超过数量上限' };
     }
   }
   return {
