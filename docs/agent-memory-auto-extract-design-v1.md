@@ -76,7 +76,7 @@
 | --- | --- | --- | --- |
 | `origin` | `'tool' \| 'extraction'` | `'tool'` | 最近一次写入来源：`tool` = 工具/手工路径，`extraction` = 自动提取；工具 / `remember` 覆盖自动条目时会重置为 `'tool'`（审计口径见 7.3） |
 | `confidence` | `number` | `1` | `0`–`1` 有限数字；工具写入固定 `1`，自动提取取操作里的 `confidence` |
-| `supersedes` | `string[]` | `[]` | 本条目替代的旧条目 id 列表（`supersede` 生成 `[旧id]`；其他路径 `[]`）；逐项满足 `isValidMemoryId`，去重保序、最多 8 项 |
+| `supersedes` | `string[]` | `[]` | 本条目替代的旧条目 id 列表（`supersede` 生成去重后的 `[旧id, ...旧.supersedes]` 并截取前 8 项；其他路径 `[]`）；逐项满足 `isValidMemoryId`，去重保序、最多 8 项 |
 
 `MemoryEntry` 其余字段（`id / scope / kind / title / content / tags / createdAt / updatedAt / source`）与 A 完全一致。
 
@@ -103,11 +103,11 @@
 {"type":"upsert","id":"m_1c2d...","kind":"lesson","title":"本地 27B 模型需调大流空闲超时","content":"...","tags":["model"],"createdAt":"2026-12-31T08:00:00.000Z","updatedAt":"2026-12-31T08:00:00.000Z","source":{"sessionId":"sess-1"},"origin":"extraction","confidence":0.85}
 ```
 
-`supersede` 在同一批次内先追加旧条目删除、再追加新条目 upsert：
+`supersede` 在同一批次内先追加新条目 upsert、再追加旧条目删除（部分写入时最坏留下新旧重复，不丢新条目；模拟计数顺序见 7.1）：
 
 ```json
-{"type":"delete","id":"m_old...","updatedAt":"2026-12-31T08:01:00.000Z","source":{"sessionId":"sess-1"},"reason":"superseded"}
 {"type":"upsert","id":"m_new...","kind":"preference","title":"新偏好标题","content":"...","tags":[],"createdAt":"2026-12-31T08:01:00.000Z","updatedAt":"2026-12-31T08:01:00.000Z","source":{"sessionId":"sess-1"},"origin":"extraction","confidence":0.9,"supersedes":["m_old..."]}
+{"type":"delete","id":"m_old...","updatedAt":"2026-12-31T08:01:00.000Z","source":{"sessionId":"sess-1"},"reason":"superseded"}
 ```
 
 自动删除单条：`delete` 事件带 `"reason":"extraction"`。`reason` 枚举：`'forget' | 'superseded' | 'extraction'`。
@@ -123,9 +123,9 @@
    - `supersedes` 必须是数组，逐项满足 `isValidMemoryId`，逐项去重保序（先去重再判数量），最多 8 项；
    - `delete.reason` 必须是 `'forget' | 'superseded' | 'extraction'`。
 3. 任一字段存在但违规：按 A 回放策略告警 `[MEMORY_ENTRY_SKIPPED] <file>:<line> <原因>` 并跳过该行（不阻断加载）。
-4. `update`（同 id 再 upsert）保留原 `createdAt`；`supersedes` 以新事件为准（缺省 `[]`）；写入方（`remember` 更新分支与 `applyBatch` 的 `update`）必须把既有非空 `supersedes` 原样带入新事件以保留替代链；`origin` / `confidence` 取新事件值（事件缺省时即 `'tool'` / `1`，因此 `remember` 覆盖自动条目会把当前来源重置为 `tool`，见 7.3 审计口径）。
+4. `update`（同 id 再 upsert）保留原 `createdAt`；`supersedes` 以新事件为准（缺省 `[]`）；写入方（`remember` 更新分支与 `applyBatch` 的 `update`）必须把既有非空 `supersedes` 原样带入新事件以保留替代链；`supersede` 生成的新条目同样继承旧条目链：`dedupe([旧id, ...旧.supersedes])` 截取前 8 项（超过上限丢弃最早项）；`origin` / `confidence` 取新事件值（事件缺省时即 `'tool'` / `1`，因此 `remember` 覆盖自动条目会把当前来源重置为 `tool`，见 7.3 审计口径）。
 5. `delete` 对不存在的 id 仍静默忽略。
-6. 压缩脚本规则：每个 id 保留最后一条合法事件；`upsert` 输出时保留事件中的 `origin` / `confidence` / `supersedes` 原值（不补默认字段、不主动删除）；`delete` 保留 `reason` 原值；校验规则与回放一致；仍保持「首次 `createdAt`」与遇合法 `delete` 重置首次记录的既有语义。
+6. 压缩脚本规则：每个 id 保留最后一条合法事件；`upsert` 输出时保留事件中的 `origin` / `confidence` / `supersedes` 原值（不补默认字段、不主动删除）；`delete` 保留 `reason` 原值；校验规则与回放一致；仍保持「首次 `createdAt`」与遇合法 `delete` 重置首次记录的既有语义。**处置差异**：压缩脚本对非法行（`JSON.parse` 失败或新字段校验失败）是**静默丢弃**（与方案 A 10.4.1 一致），回放则跳过非法行并告警 `MEMORY_ENTRY_SKIPPED`（其余行保留）；新增字段扩大了会被丢弃的非法行范围（如手工写入 `confidence: 1.5`），因此执行压缩前**必须先备份 `entries.jsonl`** 并核对丢弃数量。
 
 ### 2.4 校验复用
 
@@ -214,7 +214,7 @@ memory:
 
 1. **上限处理**：`applyMemoryLimits` 扩展，对 `memory.autoExtract` 与 `profiles.*.memory.autoExtract` 做可信层 clamp（越界截断并告警 `CONFIG_VALUE_CLAMPED`；未信任层已整段剥离，属一致性兜底）：
    - 整数上限：`minInputBytes ≤ 4096`、`maxInputBytes ≤ 32768`、`maxExistingIndexBytes ≤ 16384`、`maxOpsPerRun ≤ 10`、`maxOutputTokens ≤ 8192`、`concurrency ≤ 4`、`maxPending ≤ 32`、`closeTimeoutMs ≤ 120000`；复用现有 `limitValue`（仅上界）与 `assignLimit` 泛型（需扩展到 autoExtract 的字段键）。
-   - 小数钳制：`minConfidence` 钳制到 `[0, 1]`、`temperature` 钳制到 `[0, 2]`。现有 `limitValue` 只支持上界、`assignLimit` 泛型仅覆盖 5 个字段，`takeFiniteNumber` 也不拒绝负数，因此**需新增区间钳制 helper**（如 `limitRangeValue(value, min, max, ...)` 或给 `limitValue` 增加下限参数）：可信层越界截断到最近边界并告警 `CONFIG_VALUE_CLAMPED`；未信任层若走到该步骤按现规则删除字段并记录 `CONFIG_UNTRUSTED_PROJECT_IGNORED`（正常已被整段剥离兜底）。
+   - 小数钳制：`minConfidence` 钳制到 `[0, 1]`、`temperature` 钳制到 `[0, 2]`。现有 `limitValue` 只支持上界、`assignLimit` 泛型仅覆盖 5 个字段，`takeFiniteNumber` 也不拒绝负数，因此**需新增区间钳制 helper**（如 `limitRangeValue(value, min, max, ...)` 或给 `limitValue` 增加下限参数；区间端点引用 3.5 的 `MIN_MEMORY_AUTO_EXTRACT_*` / `MAX_MEMORY_AUTO_EXTRACT_*` 常量）：可信层越界截断到最近边界并告警 `CONFIG_VALUE_CLAMPED`；未信任层若走到该步骤按现规则删除字段并记录 `CONFIG_UNTRUSTED_PROJECT_IGNORED`（正常已被整段剥离兜底）。
 2. **交叉校验**：`minInputBytes > maxInputBytes` 在 `resolveMemory` 阶段抛 `ConfigError`：`code: 'CONFIG_VALIDATION_ERROR'`，`fieldPath: 'memory.autoExtract.minInputBytes'`，消息说明必须不大于 `maxInputBytes`；发生在 profile 叠加与可信层 clamp 之后，按最终有效值判断。
 3. **未信任层**：方案 A 已把未信任项目 / 本地层（含 profile 内覆盖）的整个 `memory` 段剥离并记录 `CONFIG_UNTRUSTED_PROJECT_IGNORED`，`autoExtract` 自动随之忽略；不需新增信任代码。项目 / 本地层剥离 `memory.user.dir` 的规则保持不变。
 4. **`memory.autoExtract.model` 的信任含义**：它是模型 id 引用，不含连接信息与密钥；未信任层无法写入该字段（整段已剥离）。引用目标模型本身的连接字段仍受既有 `stripUntrustedModels` 管理——未信任层提供的残缺模型不参与解析。
@@ -269,7 +269,7 @@ export interface ResolvedMemoryAutoExtractConfig {
 
 - `src/config/types.ts`：`MemoryConfig` 增加 `autoExtract?: MemoryAutoExtractConfig`；新增 `MemoryAutoExtractConfig`、`ResolvedMemoryAutoExtractConfig`；`ResolvedMemoryConfig` 增加 `autoExtract: ResolvedMemoryAutoExtractConfig`。
 - `src/config/index.ts` 重导出新类型；`src/index.ts` 导出 `ResolvedMemoryAutoExtractConfig`（与 `ResolvedMemoryConfig` 并列）。
-- 数值默认 / 上限常量放在 `src/config/validate.ts`，命名 `DEFAULT_MEMORY_AUTO_EXTRACT_*` / `MAX_MEMORY_AUTO_EXTRACT_*`（与 A 的常量风格一致）；`config` 仍不导入 `memory`。
+- 数值默认 / 上限 / 下界常量放在 `src/config/validate.ts`：`DEFAULT_MEMORY_AUTO_EXTRACT_*`、`MAX_MEMORY_AUTO_EXTRACT_*`、`MIN_MEMORY_AUTO_EXTRACT_*`（如 `MIN_MEMORY_AUTO_EXTRACT_MIN_CONFIDENCE = 0`、`MAX_MEMORY_AUTO_EXTRACT_MIN_CONFIDENCE = 1`、`MIN_MEMORY_AUTO_EXTRACT_TEMPERATURE = 0`、`MAX_MEMORY_AUTO_EXTRACT_TEMPERATURE = 2`，非负整数字段下界 0；与 A 的常量风格一致）；`config` 仍不导入 `memory`。
 
 ---
 
@@ -282,8 +282,8 @@ export interface ResolvedMemoryAutoExtractConfig {
 - 暴露 `get session()` 透传原始 `agent.session`；
 - `run(input, options)` 开始前记录 `startIndex = agent.session.messages.length`；
 - `for await` 透传原始 agent 的每一个事件（不改任何事件、不额外 yield）；
-- 当收到 `event.type === 'run_end' && event.reason === 'completed'` 时，取 `messages = agent.session.messages.slice(startIndex)`，调用 `schedule({ sessionId: agent.session.id, messages })`，随后继续 `yield event`；
-- 其他结束方式均不调度：`run_end` 的 `reason === 'max_steps'`、`run()` 抛错（Provider 错误）、`AbortSignal` 取消；
+- 当收到 `event.type === 'run_end' && event.reason === 'completed'` 时，取 `messages = agent.session.messages.slice(startIndex)`，**在 `try/catch` 内**调用 `schedule({ sessionId: agent.session.id, messages })`，随后继续 `yield event`。`schedule` 自身或 `warn` 回调的同步异常绝不能从包装器 `run` 泄漏或阻断 `run_end` yield：`MemoryAutoExtractor` 内部所有告警统一走 `safeWarn(message)`（`try { warn(message) } catch { console.warn(...) }`），`schedule` 外层 catch 后降级 `safeWarn` 并继续 `yield event`；
+- 其他结束方式均不调度：`run_end` 的 `reason === 'max_steps'`、`run()` 抛错（Provider 错误）、`AbortSignal` 取消；消费方提前 `break` / `return()` 结束 `for await` 时观测不到 `run_end`，同样不调度（与未包装 agent 行为一致）；
 - `options.signal` 原样传给原始 agent；提取任务使用独立 `AbortController`（只受 `close()` 控制），不受单轮 `signal` 影响。
 
 说明：原始 `agent.ts` 在产出 `run_end` 前已把最终 assistant 消息写入会话，因此 `run_end` 时刻的 `slice(startIndex)` 即完整本轮消息。包装只发生在 bootstrap；`createAgent` 直接使用方不启用自动提取（保持核心库简单；如需可自行使用导出的 `MemoryAutoExtractor`）。
@@ -293,13 +293,14 @@ export interface ResolvedMemoryAutoExtractConfig {
 `MemoryAutoExtractor` 内部维护 FIFO 队列与在途集合：
 
 - `schedule(turn)`：若已 `closed`，告警 `[MEMORY_EXTRACT_SKIPPED] pipeline is closed` 并丢弃；否则若排队数 `>= config.maxPending`，弹出最旧排队任务、告警 `[MEMORY_EXTRACT_QUEUE_FULL] dropped oldest pending task (maxPending=<n>)`，再把新任务入队；调用 `pump()`。
-- `pump()`：当在途数 `< config.concurrency` 且队列非空时取任务启动；每个任务带独立 `AbortController`；任务内部捕获所有异常并转告警，保证 Promise 不 reject、不产生未处理拒绝；结束后从在途集合移除再 `pump()`。
+- `pump()`：当在途数 `< config.concurrency` 且队列非空时取任务启动；每个任务带独立 `AbortController`；任务内部捕获所有异常并转告警（所有 `warn` 调用统一经 `safeWarn`，`warn` 回调抛错时降级到 `console.warn`，不向外传播），保证 Promise 不 reject、不产生未处理拒绝；结束后从在途集合移除再 `pump()`。
 - `close()`（幂等）：
   1. 置 `closed = true`（后续 `schedule` 跳过）；
-  2. 若 `closeTimeoutMs === 0`：立即 abort 所有在途任务、清空排队（告警丢弃数量），**不等待在途 Promise settle 立即返回**；在途任务的 Promise 已在任务内部 catch，不能产生未处理拒绝；
+  2. 若 `closeTimeoutMs === 0`：立即 abort 所有在途任务、清空排队，若存在被 abort 或丢弃任务则告警 `[MEMORY_EXTRACT_CLOSED] aborted=<n> dropped=<n>`（否则不告警），**不等待在途 Promise settle 立即返回**；在途任务的 Promise 已在任务内部 catch，不能产生未处理拒绝；
   3. 否则等待所有排队 + 在途任务完成，最多 `closeTimeoutMs`；等待采用总预算截止时间（不是每任务各算一份）；
   4. 超时：abort 所有在途任务、清空尚未开始的排队任务并告警 `[MEMORY_EXTRACT_CLOSE_TIMEOUT] timeout=<ms> aborted=<n> dropped=<n>`，**不 await 被 abort 任务的 settle，立即返回**（不把 `close()` 的耗时变成「`closeTimeoutMs` + Provider 响应 abort 的时间」；Provider 不响应 signal 时也不会挂死）；
   5. 不向外抛错（清理性告警即可）。
+- **关闭超时的成本影响**：超时或 `closeTimeoutMs === 0` 立即关闭后，不响应 abort 的 Provider 可能仍会完成 1 次在途调用并计费（关闭后不再落盘）；本地模型场景影响有限。
 - **Provider 契约**：提取 Provider 的 `stream(request, signal)` 必须在 `signal` abort 后尽快结束（停止读取并抛 `AbortError` 或正常收尾）；内置 openai-compatible / anthropic Provider 已满足，`Provider.stream` 的 `signal` 在类型上虽为可选参数，提取场景必须传入独立 `AbortController.signal`。`close()` 不依赖 Provider 配合才能返回。
 - **关闭后不落盘**：任务在拿到模型输出后、调用 `store.applyBatch` 前检查 `closed || controller.signal.aborted`，为真则跳过写入并返回（避免忽略 abort 的慢 Provider 在 `close()` 返回后迟到写入）；`dryRun` 摘要日志同样不再输出。
 - 任务被 abort 导致的 `AbortError` 视为正常取消，不告警 `MEMORY_EXTRACT_FAILED`。
@@ -351,9 +352,10 @@ export interface ResolvedMemoryAutoExtractConfig {
 
 - `name` 由本轮已出现的 `tool_use.id → name` 映射得到；找不到映射时用 `toolUseId`。
 - 所有渲染文本先经 `sanitizeForOutput(text, { allowNewlines: true })` 处理被禁控制字符（换行 / 制表符保留），防止终端 / 双向符干扰；`JSON.stringify(input)` 失败时退化为 `String(input)`。
-- 单项超限：按 Unicode 码点截断到「预算 - 后缀字节」并追加 `…[truncated]`（不切断代理对 / 不按字节切 UTF-8）。
+- **固定常量**：渲染前后缀与截断文案必须定义为 `extract.ts` 导出常量（预算计算、生产代码与测试共用，不散落字面量）：`EXTRACTION_PREFIX_USER = 'User: '`、`EXTRACTION_PREFIX_ASSISTANT = 'Assistant: '`、`EXTRACTION_PREFIX_TOOL_CALL = 'Tool call '`、`EXTRACTION_PREFIX_TOOL_RESULT = 'Tool result '`、`EXTRACTION_TOOL_RESULT_ERROR_SUFFIX = '[ error]: '`、`EXTRACTION_TRUNCATION_SUFFIX = '…[truncated]'`（14 UTF-8 字节）、`EXTRACTION_TRANSCRIPT_TRUNCATION_NOTICE = '[earlier transcript truncated due to memory.autoExtract.maxInputBytes]'`（70 UTF-8 字节）、`EXTRACTION_MIN_TRANSCRIPT_BYTES = 70`（等于 notice 字节数，测试断言）。
+- 单项超限：按 Unicode 码点截断到「预算 - `EXTRACTION_TRUNCATION_SUFFIX` 字节」并追加 `EXTRACTION_TRUNCATION_SUFFIX`（不切断代理对 / 不按字节切 UTF-8）。
 - 空文本块跳过。
-- **总预算 `maxInputBytes`**：若拼接后超过预算，按「保留最新内容」原则从最早的完整行开始丢弃，并在最前面加一行 `[earlier transcript truncated due to memory.autoExtract.maxInputBytes]`（该说明计入预算）；若最新单行本身超过剩余预算，则按码点截断该行并保留末尾 `…[truncated]`。保证最终 transcript UTF-8 字节数 ≤ `maxInputBytes`。
+- **总预算 `maxInputBytes`**：若拼接后超过预算，按「保留最新内容」原则从最早的完整行开始丢弃，并在最前面加一行 `EXTRACTION_TRANSCRIPT_TRUNCATION_NOTICE`（该说明计入预算）；若最新单行本身超过剩余预算，则按码点截断该行并保留末尾 `EXTRACTION_TRUNCATION_SUFFIX`。**极小预算降级**：当 `maxInputBytes < EXTRACTION_MIN_TRANSCRIPT_BYTES`（或无法容纳 notice + 任意可渲染单元）时，不输出任何消息行，transcript 只输出 `EXTRACTION_TRANSCRIPT_TRUNCATION_NOTICE` 一行；最终 transcript 的 UTF-8 字节数上界为 `max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES)`（正常预算下 ≤ `maxInputBytes`，极小预算下 = 70 字节固定说明行）。
 
 ### 5.2 已有记忆索引（供模型判断重复 / 冲突）
 
@@ -364,7 +366,7 @@ export interface ResolvedMemoryAutoExtractConfig {
   - 没有条目 → 不输出条目行，输出 `(no existing memories)`；
   - 超出预算 → 按完整行回退（保留能放下的前缀行），并追加 `[existing memory index truncated]`；极端预算下允许一行都放不下，此时只输出表头 + 截断说明。
 - scope 不可用时，在索引后附说明行：`(<scope> scope unavailable: <reason>)`，`reason` 与 A 工具层一致（`untrusted` / `disabled` / `unavailable`）；并在系统提示中要求「不可用 scope 不要输出对应操作」。
-- **整条 user 消息的总字节上限**：`maxInputBytes`（transcript，含其截断说明）+ `maxExistingIndexBytes`（索引条目行）+ 固定模板开销常量（§5.3 表头、分隔符与上述固定说明行的最大字节数，实现中定义为 `EXTRACTION_TEMPLATE_OVERHEAD_BYTES` 或在测试中按模板实际常量断言）。总分隔符与提示行不再由其他预算隐式兜底；测试断言整条 user 消息 UTF-8 字节数不超过三者之和。
+- **整条 user 消息的总字节上限**：`max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES)`（transcript，含截断说明与极小预算降级）+ `maxExistingIndexBytes`（索引条目行）+ `EXTRACTION_TEMPLATE_OVERHEAD_BYTES`（必须由 `extract.ts` 导出：由 §5.3 表头、分隔符与固定说明行字面量计算出的固定开销常量，生产代码与测试共用同一值；不再用「或在测试中按模板实际常量断言」的二义表述）。总分隔符与提示行不再由其他预算隐式兜底；测试断言整条 user 消息 UTF-8 字节数不超过该计算上限。
 
 ### 5.3 用户消息拼装
 
@@ -439,21 +441,21 @@ TRANSCRIPT>>>
 | --- | --- | --- | --- |
 | `add` | `scope`、`kind`、`title`、`content`、`confidence` | `tags` | 新建条目（`origin: extraction`） |
 | `update` | `id`、`kind`、`title`、`content`、`confidence` | `tags` | 整体覆盖同 id 条目（保留 `createdAt`、原 `supersedes`） |
-| `supersede` | `id`、`kind`、`title`、`content`、`confidence` | `tags` | 删除旧条目（`reason: superseded`）并新建同 scope 条目（`supersedes: [旧id]`） |
+| `supersede` | `id`、`kind`、`title`、`content`、`confidence` | `tags` | 新建同 scope 条目（`supersedes: dedupe([旧id, ...旧.supersedes])` 截取前 8 项）并软删除旧条目（`reason: superseded`）；事件顺序先 upsert 后 delete（2.2 / 7.1） |
 | `delete` | `id` | — | 软删除条目（`reason: extraction`） |
 
-- `update` / `supersede` / `delete` 不读 `scope`（由 id 定位的条目决定所属 scope）；`add` 必须显式给 `scope`。
+- `update` / `supersede` / `delete` 不读 `scope`（由 id 定位的条目决定所属 scope）；`add` 必须显式给 `scope`，且其值必须为 `'user' | 'project'` 枚举（非法归 `invalid_fields`，管线侧另做防御，见 7.2）。
 - 解析器忽略每个操作对象中的未知多余键（宽容模型输出），但必需字段缺失 / 类型错误一律跳过该操作。
 
 ### 6.2 解析与逐条校验步骤（`parseExtractionOutput`）
 
-输入为提取模型累计文本 + `minConfidence` + `maxOpsPerRun`，返回 `{ ops, skipped }`（纯函数、可离线测试）：
+输入为提取模型累计文本 + 选项对象 `{ minConfidence, maxOpsPerRun, maxEntryBytes }`（`maxEntryBytes` 取自 `config.memory.maxEntryBytes`，与 2.4 / 9.2 一致），返回 `{ ops, skipped }`（纯函数、可离线测试）：
 
 1. **取 JSON**：`trim()`；若整体被 ```json / ``` 代码围栏包裹（`^```(?:json)?\s*\n([\s\S]*?)\n```$`）则取围栏内文本；`JSON.parse` 失败 → 返回解析失败（整体按 `MEMORY_EXTRACT_INVALID_OUTPUT` 处理，本轮不写入）。
 2. **结构校验**：根必须是普通对象且 `operations` 是数组；否则解析失败。`operations` 为空数组 → 合法无操作。
 3. **逐条操作校验**（按数组顺序，单条失败只跳过该条并记 `skipped` 原因）：
    - 非对象、`op` 未知 → `unknown_op`；
-   - 按 6.1 检查必需字段存在性与类型；
+   - 按 6.1 检查必需字段存在性与类型；其中 `add` 的 `scope` 必须为 `'user' | 'project'` 枚举（否则 `invalid_fields`）；
    - `id`（`update` / `supersede` / `delete`）必须满足 `isValidMemoryId`；
    - `confidence`（`add` / `update` / `supersede`）必须为有限数字且 `0 <= confidence <= 1`；
    - `kind` 必须为 `MEMORY_KINDS` 枚举；`title` / `content` / `tags` 复用 `validateRememberInput`（trim、码点长度、`MEMORY_FORBIDDEN_CHARS`、`content` 字节上限、`tags` 去重与上限、密钥扫描）；失败按 `invalid_fields`，其中 `HarnessError.code === 'MEMORY_SECRET_REJECTED'` 时原因记 `secret_rejected`；
@@ -469,7 +471,7 @@ TRANSCRIPT>>>
 
 ### 7.1 存储批处理接口 `applyBatch`
 
-`FileMemoryStore` 新增：
+`MemoryBatchOperation` 与 `AppliedMemoryOperation` 类型定义在 `src/memory/types.ts`（由 `store.ts` 与 `src/memory/index.ts` 重导出）。`FileMemoryStore` 新增：
 
 ```ts
 export type MemoryBatchOperation =
@@ -497,7 +499,7 @@ applyBatch(operations: readonly MemoryBatchOperation[], context: MemoryWriteCont
 2. **入队后（写队列内、基于最新 Map 的模拟）**：在 `enqueue` 任务内复制一份临时 `Map`，按顺序逐条模拟：
    - `add`：若临时活动数 ≥ `maxEntries` → 抛 `MEMORY_LIMIT_REACHED`；生成 `m_${randomUUID()}`，`origin: 'extraction'`、`confidence`、`supersedes: []`，`createdAt = updatedAt = now`；
    - `update`：查临时 Map，不存在 → `MEMORY_ENTRY_NOT_FOUND`；保留 `createdAt` 与既有 `supersedes`，替换 `kind/title/content/tags`，`updatedAt = now`，`origin: 'extraction'`、`confidence` 取 op；
-   - `supersede`：查旧条目不存在 → `MEMORY_ENTRY_NOT_FOUND`；生成删除事件（`reason: 'superseded'`）+ 新条目 upsert（新 id、`supersedes: [旧id]`、`origin: 'extraction'`、`confidence`、`createdAt = updatedAt = now`）；临时 Map 移除旧 id、加入新 id；
+   - `supersede`：查旧条目不存在 → `MEMORY_ENTRY_NOT_FOUND`；新条目 `supersedes = dedupe([旧id, ...旧.supersedes]).slice(0, 8)`（继承既有替代链，去重保序，最多 8 项）；**模拟顺序**按「先移除旧 id、再加入新 id」计算 `maxEntries`（等价于释放一个名额）；**写入事件顺序**与模拟解耦，固定先生成新条目 upsert（新 id、`supersedes`、`origin: 'extraction'`、`confidence`、`createdAt = updatedAt = now`）、再生成旧条目 delete（`reason: 'superseded'`），使部分写最坏留下新旧重复而非丢失新条目；临时 Map 移除旧 id、加入新 id；
    - `delete`：查旧条目不存在 → `MEMORY_ENTRY_NOT_FOUND`；生成删除事件（`reason: 'extraction'`）；临时 Map 移除。
    - 任一操作失败 → **整批不写、不更新内存 Map、`fileBytes` 不变**，错误抛给调用方（这是该 scope 的批级失败，不退化为单条跳过）。
 3. **事件序列化**：按 2.2 的可选字段规则生成各行 JSON（默认值省略）；`now` 在同一批次内统一取一次 `new Date().toISOString()`；`source.sessionId = context.sessionId`。
@@ -506,7 +508,7 @@ applyBatch(operations: readonly MemoryBatchOperation[], context: MemoryWriteCont
    - 复用抽出的 `appendChunk(chunk)`（同 fd `O_NOFOLLOW`、`fstatSync` 普通文件校验、循环 `writeSync`）。**`fileBytes` 与 `needsNewline` 只由 `appendChunk` 内部维护**，调用方（`applyBatch` / `remember` / `forget`）不得再重复累加 `fileBytes`、复位 `needsNewline` 或改变其失败处理，避免双计与口径分裂。
    - `appendChunk` 成功：`fileBytes += buffer.length`、`needsNewline = false`；失败：同一 fd 关闭前 `fstatSync(fd).size` 同步 `fileBytes`，**仅当本次已写入字节数 > 0 时置 `needsNewline = true`**；0 字节写入保持原状态（与方案 A 3.2 一致）。
    - **成功路径**：`appendChunk` 返回后，一次性把临时 Map 中受影响的条目同步到正式 Map，并调用 `checkNearLimit()`。
-   - **I/O 失败路径（收敛）**：正式 Map 在写盘前不得发生任何修改；捕获 `appendChunk` 的失败后，调用 `this.load()` 从磁盘重新回放，重建 `entries` / `fileBytes` / `needsNewline` / `available`（若回放发现完整写入的行则纳入，半截行按 A 规则跳过并告警，恢复后的 Map 与重启回放一致）；随后仍向调用方抛出原始 I/O 错误（`MEMORY_STORE_IO_FAILED` / `MEMORY_PATH_ESCAPE`），由管线告警。`load()` 自身若读失败会按 A 规则禁用 scope 并告警。单条 `remember` / `forget` 的 chunk 只有一行，按 A 3.2 保持既有语义（失败时 Map 不更新、scope 保持可用，`fileBytes` / `needsNewline` 由 `appendChunk` 同步；极端情况下留下的半截行或末尾无换行的完整行由 A 的补换行与回放规则兜底），不在本次范围额外 reload。
+   - **I/O 失败路径（收敛）**：正式 Map 在写盘前不得发生任何修改；捕获 `appendChunk` 的失败后，调用 `this.load()` 从磁盘重新回放，重建 `entries` / `fileBytes` / `needsNewline` / `available`（若回放发现完整写入的行则纳入，半截行按 A 规则跳过并告警，恢复后的 Map 与重启回放一致）；随后仍向调用方抛出原始 I/O 错误（`MEMORY_STORE_IO_FAILED` / `MEMORY_PATH_ESCAPE`），由管线告警。`load()` 自身若读失败会按 A 规则禁用 scope 并告警。**阻塞影响**：`load()` 为同步全量读 + 回放（文件硬上限 32 MiB），仅发生在罕见 I/O 失败路径；会短暂阻塞该 scope 写队列与事件循环，当前接受该权衡，后续如需可评估异步化或只重放受影响尾部。单条 `remember` / `forget` 的 chunk 只有一行，按 A 3.2 保持既有语义（失败时 Map 不更新、scope 保持可用，`fileBytes` / `needsNewline` 由 `appendChunk` 同步；极端情况下留下的半截行或末尾无换行的完整行由 A 的补换行与回放规则兜底），不在本次范围额外 reload。
 6. `remember` / `forget` 保持原行为，可复用同一内部 `appendChunk` 与事件构造逻辑（记账由 `appendChunk` 统一维护）；`remember` 新建条目为 `origin: 'tool'`、`confidence: 1`、`supersedes: []`（JSON 中不出现这些默认字段）；`remember` 更新分支保留既有 `createdAt`，当既有 `supersedes` 非空时带入新事件（事件出现 `supersedes`），`origin` 回到 `'tool'`、`confidence` 回到 `1`（不落盘，覆盖自动条目后当前来源即变为 `tool`，历史审计口径见 7.3）；`forget` 产生缺省 `reason`（不落盘）。
 7. 取消：`enqueue` 任务开头 `context.signal?.throwIfAborted()`。
 
@@ -514,13 +516,13 @@ applyBatch(operations: readonly MemoryBatchOperation[], context: MemoryWriteCont
 
 任务拿到通过 6.2 的候选 `validOps` 后：
 
-0. **共享绑定解析**：把 `src/memory/tools.ts` 闭包内的 `resolveBinding` 抽成导出函数（如 `resolveMemoryBinding(binding)` 返回 `{ store } | { reason }`），工具层与提取器共用同一套 `untrusted` / `disabled` / `unavailable`（`store.available === false`）判定，避免两处口径漂移。
+0. **共享绑定解析**：把 `src/memory/tools.ts` 闭包内的 `resolveBinding` 抽成导出函数（如 `resolveMemoryBinding(binding)` 返回 `BindingResolution`），并同步导出私有类型 `BindingResolution` 与 `UnavailableReason`（`src/memory/tools.ts:35/58`）；工具层与提取器共用同一套 `untrusted` / `disabled` / `unavailable`（`store.available === false`）判定，避免两处口径漂移。
 1. **解析目标 scope**（复用 A 的固定顺序）：
-   - `add`：目标 scope = 操作声明的 `scope`；若该 scope 绑定不可用（`untrusted` / `disabled`）或 `store.available === false` → 跳过（`scope_unavailable`）。
+   - `add`：目标 scope = 操作声明的 `scope`；**防御**：若 `scope` 非 `'user' | 'project'`（理论上已被 6.2 拦截，不直接索引 `scopes[op.scope]` 避免 TypeError）或该 scope 绑定不可用（`untrusted` / `disabled`）或 `store.available === false` → 跳过（`scope_unavailable`）。
    - `update` / `supersede` / `delete`：按 `user` → `project` 顺序在可用 store 的 `get(id)` 中查找，先命中者生效（与 A 工具层 `locateEntry` 一致，解决重复 id 时只作用于 `user` 侧）；找不到 → 跳过（`id_not_found`）。
 2. **精确去重**（仅 `add`）：将 `add` 的 trim 后 `title + '\n' + content` 与目标 scope 当前活动条目、以及本批次已接受的 `add` 比较，完全一致 → 跳过（`duplicate`）。`update` / `supersede` 不做精确去重（由模型语义决策）。
 3. **分组**：按目标 scope 分组并保持各自组内原始顺序；处理顺序固定 `user` → `project`。
-4. **dryRun**：`dryRun === true` 时仍完整执行 6.2 的解析/字段校验/置信度/数量上限以及步骤 1–2 的 scope 解析、存在性与去重（仅计算），但绝不调用 `applyBatch`、不创建目录；随后输出一行 `[MEMORY_AUTO_DRYRUN] session=<id> ops=<n> add=<n> update=<n> supersede=<n> delete=<n> skipped=<n>`（附 skipped 原因聚合计数；不输出正文），然后结束。
+4. **dryRun**：`dryRun === true` 时仍完整执行 6.2 的解析/字段校验/置信度/数量上限以及步骤 1–2 的 scope 解析、存在性与去重（仅计算），但绝不调用 `applyBatch`、不创建目录；随后输出一行 `[MEMORY_AUTO_DRYRUN] session=<id> ops=<n> add=<n> update=<n> supersede=<n> delete=<n> skipped=<n>`，可追加 `skipped_reasons=<reason>:<count>,...`（按枚举顺序聚合）；**不输出任何 title / id / content / tags 或候选摘要**，然后结束（与 8.3 字段定义一致）。
 5. **执行**：对每个非空分组调用 `store.applyBatch(ops, { sessionId, signal })`；调用前检查 `closed || signal.aborted`，已关闭/取消则跳过写盘。某 scope 整批失败（如并发写入导致 id 失效 / 容量 / 配额；这是 `applyBatch` 的批级失败，不是单条跳过）只告警 `[MEMORY_AUTO_APPLY_FAILED] scope=<scope> code=<error.code> message=<截断消息>`，继续尝试另一个 scope。两阶段语义见 7.1 与 11.2：单条 `id_not_found` / `scope_unavailable` / `duplicate` 在第 1–2 步管线预检跳过；进入 `applyBatch` 后的任何失败按整批回滚。
 6. **汇总日志**：非 `dryRun` 且存在成功应用或跳过时，输出一行 `[MEMORY_AUTO_APPLIED] session=<id> applied=<n> skipped=<n>`（`skipped` 含字段/置信度/上限/存在性/去重等全部跳过数；不输出记忆正文）。
 7. **不重试**：模型输出非法、Provider 失败、store 拒绝均不自动重试；下一轮对话是新的提取机会。
@@ -569,14 +571,14 @@ applyBatch(operations: readonly MemoryBatchOperation[], context: MemoryWriteCont
 | `MEMORY_EXTRACT_QUEUE_FULL` | 排队数达到 `maxPending`，丢弃最旧任务 |
 | `MEMORY_EXTRACT_FAILED` | 提取 Provider 抛错（非 abort）；消息截断 ≤ 300 字符、不得含密钥 |
 | `MEMORY_EXTRACT_INVALID_OUTPUT` | 提取输出非合法 JSON / 结构不符；只记录原因与输出长度，**不打印原始输出** |
-| `MEMORY_AUTO_DRYRUN` | 影子模式摘要（ops 计数 + 候选摘要，不含正文） |
+| `MEMORY_AUTO_DRYRUN` | 影子模式摘要：字段固定为 `session ops add update supersede delete skipped`（可附 `skipped_reasons=<reason>:<count>,...` 聚合计数），**不输出 title / id / content / tags 或候选摘要**（与 7.2 步骤 4 一致） |
 | `MEMORY_AUTO_APPLIED` | 成功应用 / 跳过摘要（计数，不含正文） |
 | `MEMORY_AUTO_APPLY_FAILED` | `applyBatch` 抛错（带 scope、错误码与截断消息） |
 | `MEMORY_EXTRACT_CLOSE_TIMEOUT` | `close()` 等待超时，abort 在途并清空排队 |
+| `MEMORY_EXTRACT_CLOSED` | `closeTimeoutMs === 0` 立即关闭且存在被 abort 的在途或清空排队任务：`aborted=<n> dropped=<n>`（无任务时不告警） |
 | `MEMORY_ENTRY_SKIPPED` | 回放遇到新增字段非法（见 2.3） |
-| `MEMORY_OP_SKIPPED` | 保留给调试模式：单条候选被跳过的原因（默认合并进 `MEMORY_AUTO_APPLIED` 计数，不逐条输出） |
 
-说明：`dryRun` 与正常应用均只输出聚合日志，避免每轮刷屏；测试通过注入 `warn` 断言上述字符串前缀与计数。
+说明：`dryRun` 与正常应用均只输出聚合日志，避免每轮刷屏；所有 `warn` 输出统一经 `safeWarn` 包装（回调抛错时降级 `console.warn`，不影响主流程）；测试通过注入 `warn` 断言上述字符串前缀与计数。
 
 ---
 
@@ -586,11 +588,11 @@ applyBatch(operations: readonly MemoryBatchOperation[], context: MemoryWriteCont
 
 ```
 src/memory/
-├── types.ts      # 扩展：origin / confidence / supersedes / delete reason / MemoryBatchOperation
-├── store.ts      # 扩展：applyBatch、parseReplayRecord 兼容新字段、appendChunk 抽出复用
+├── types.ts      # 扩展：origin / confidence / supersedes / delete reason / MemoryBatchOperation / AppliedMemoryOperation
+├── store.ts      # 扩展：applyBatch、parseReplayRecord 兼容新字段、appendChunk 抽出复用（重导出批处理类型）
 ├── prompt.ts     # 导出 compareEntriesForIndex 供 extract.ts 复用（其余不变）
-├── tools.ts      # 抽出并导出 resolveMemoryBinding；MemoryScopeBinding 类型与工具行为其余不变
-├── extract.ts    # 新增：buildExtractionInput / parseExtractionOutput / EXTRACTION_SYSTEM_PROMPT / 常量
+├── tools.ts      # 抽出并导出 resolveMemoryBinding 及类型 BindingResolution / UnavailableReason；MemoryScopeBinding 类型与工具行为其余不变
+├── extract.ts    # 新增：buildExtractionInput / parseExtractionOutput / EXTRACTION_SYSTEM_PROMPT / 导出常量（EXTRACTION_TRUNCATION_SUFFIX、EXTRACTION_MIN_TRANSCRIPT_BYTES、EXTRACTION_TEMPLATE_OVERHEAD_BYTES 等）
 ├── pipeline.ts   # 新增：MemoryAutoExtractor（队列、并发、取消、wrapAgent、close）
 └── index.ts      # 导出新增公共 API
 
@@ -607,7 +609,7 @@ scripts/compact-memory.mjs # 新字段校验与保留
 test/fixtures/memory-compact-cases.ts # 补充新字段用例
 ```
 
-依赖方向不变：`memory` 依赖 `types / errors / config（仅类型与常量） / tools/builtin 的 isPathInside`；`memory/pipeline.ts` 额外依赖 `agent.ts` 的 `Agent` 类型与 `types.ts` 的 `Provider` / `Message`；`runtime/bootstrap` 依赖 `memory`；`config` 不导入 `memory`。
+依赖方向不变：`memory` 依赖 `types / errors / config（仅类型与常量） / tools/builtin 的 isPathInside`；`memory/pipeline.ts` 以 **`import type`** 依赖 `agent.ts` 的 `Agent` 与 `types.ts` 的 `Provider` / `Message`，不形成 memory → agent 的运行时依赖或循环依赖；`runtime/bootstrap` 依赖 `memory`；`config` 不导入 `memory`。
 
 ### 9.2 bootstrap 装配顺序（在 A 基础上追加）
 
@@ -676,7 +678,7 @@ export interface MemoryAutoExtractorOptions {
 2. **信任边界**：未信任仓库整段 `memory` 配置被剥离，项目 scope 不读不写；自动提取不能越过 A 的信任模型。`memory.autoExtract.model` 引用也不受未信任层控制。
 3. **密钥与数据流前提**：提取条目的 `title/content/tags` 同样经过 A 的密钥四正则扫描，命中跳过（`secret_rejected`）；告警与日志不输出正文，不打印模型原始输出；`MEMORY_EXTRACT_FAILED` 错误信息截断并不得含密钥。**密钥扫描只覆盖落盘条目，不扫描 / 脱敏发送给提取模型的 transcript**（本轮用户 / 助手文本、工具调用与结果摘要及已有记忆标题）；这些内容会发送给所配置的提取 Provider（默认主 Provider，配置独立 `model` 时是该 Provider），因此必须把提取 Provider 视为可信数据接收方；不信任外部服务时使用本地 Provider、`dryRun: true` 或 `enabled: false`（见 0.2）。
 4. **误删与回滚**：自动 `delete` / `supersede` 只追加软删除事件，不物理改写文件；可从 `entries.jsonl` 查看历史并手工恢复（或后续 C2 提供恢复命令）。C1 允许自动操作任意来源的活动条目（含工具写入），如后续发现误删偏多，可在 C2 增加「仅 `origin: extraction` 可被自动 delete」开关。
-5. **成本上限**：每轮最多 1 次提取调用；`maxOutputTokens`、`minInputBytes`、`maxPending`、`maxOpsPerRun` 限制开销与放大效应；本地单模型部署时可关闭自动提取或使用第二个 Provider。
+5. **成本上限**：每轮最多 1 次提取调用；`maxOutputTokens`、`minInputBytes`、`maxPending`、`maxOpsPerRun` 限制开销与放大效应；本地单模型部署时可关闭自动提取或使用第二个 Provider。`close()` 超时后不响应 abort 的 Provider 可能仍完成 1 次在途调用计费（见 4.2）。
 6. **可观测性**：聚合日志 + 条目 `origin/confidence/supersedes` + 文件本身；不新增事件协议，不改变既有工具事件可见性。
 7. **已知局限**：后台提取结果不出现在 `AgentEvent` / Web 事件流（仅 `warn` 日志）；多进程共享同一记忆目录时仍为「后写入者生效」；提取与下一轮对话可能并发占用模型（`concurrency: 1` 只限制提取任务之间）。
 
@@ -690,25 +692,26 @@ export interface MemoryAutoExtractorOptions {
 
 | 测试文件 | 覆盖点 |
 | --- | --- |
-| `test/memory/batch.test.ts`（新增；`test/memory/store.test.ts` 仅回归 A 旧行为） | `applyBatch`：add / update / supersede / delete 顺序语义；旧条目删除 + 新条目 upsert 的 `superseded` 标记与 `supersedes`；`update` 保留 `createdAt` 与原 `supersedes`；整批校验 / 模拟失败不写盘、不改 Map 与 `fileBytes`（存在性 / 容量 / 配额 / 字段 / 密钥 / 非法 id）；空数组 no-op；`maxEntries` 满时 add 拒绝、update/delete 仍可执行、批次内 delete 后 add 计数正确；软配额含 upsert 生效、纯 delete 豁免、32 MiB 硬上限生效；单次 `appendChunk` 落多行；`fileBytes` / `needsNewline` 仅由 `appendChunk` 记账且不双计；模拟 append 中途失败（已写入若干完整行 / 半行 / 0 字节）后 reload 收敛且内存 Map 与回放一致、原错误仍抛出；默认字段不落盘（工具写入事件 JSON 与 A 完全一致）；回放旧数据补默认字段；新字段存在但非法跳过；`delete.reason` 默认与三种取值 |
-| `test/memory/compact.test.ts` + `test/fixtures/memory-compact-cases.ts`（扩展） | 压缩保留 `origin` / `confidence` / `supersedes` / `delete.reason`；新字段非法判定与 `parseReplayRecord` 一致；保留首次 `createdAt` 与 delete 重置语义不回归 |
-| `test/memory/extract.test.ts`（新增） | `buildExtractionInput`：user/assistant 文本、tool_use（id→name 映射、args 截断）、tool_result（错误标记、内容截断）、控制字符转义、单项码点截断不切坏 UTF-8、总预算保留最新行、已有记忆索引预算 / 截断 / 0 预算只输出 disabled 说明 / 固定说明不计入索引预算 / 不可用 scope 说明、整条 user 消息总字节不超过 `maxInputBytes + maxExistingIndexBytes + EXTRACTION_TEMPLATE_OVERHEAD_BYTES`、分隔符格式；`parseExtractionOutput`：合法 JSON、围栏 JSON、空 operations、非法 JSON、非对象根、未知 op、缺字段、非法 id、非法 kind、超长 title/content、控制字符、密钥命中、置信度越界 / 低于阈值、tags 去重、多余键忽略、`maxOpsPerRun` 截取、跳过原因计数 |
-| `test/memory/pipeline.test.ts`（新增） | 触发：仅 `completed` 调度；`max_steps` / 抛错 / abort 不调度；`enabled: false` 不包装；`minInputBytes` 边界（等于通过、少 1 跳过、0 关闭过滤）；`dryRun` 不写盘并输出 DRYRUN 告警；队列：`concurrency` 限制、`maxPending` 丢弃最旧、`close()` 等待完成 / 超时 abort / 幂等 / 关闭后调度被忽略 / `closeTimeoutMs: 0` 立即 abort；`close()` 总耗时受 `closeTimeoutMs` 约束，fake Provider 忽略 signal 时也不挂死，且关闭后迟到输出不再 `applyBatch`；Provider 失败告警且不影响主 `run` 事件顺序；`tool_call` 事件忽略；两 scope 都不可用跳过；作用域不可用（未信任 project）跳过 project 操作；update/supersede/delete 的 user→project 定位与 id 不存在预检单条跳过；预检通过后 `applyBatch` 整批失败只告警不抛出；重复 add 去重；事件 JSON 含 `origin: 'extraction'` 与 `confidence` |
-| `test/config/memory.test.ts`（扩展） | `autoExtract` 默认值、字段类型错误、未知键、上限 clamp 告警、`minConfidence` / `temperature` 上下界钳制告警、`minInputBytes > maxInputBytes` 报错、profile 深合并覆盖单字段、未信任层整段剥离含 `autoExtract`、第二 Provider：缺省 / 同主模型 id 复用（无 `modelConfig`）/ 不同 id 解析出 `modelConfig`（含超时重试字段、apiKeyEnv 解析、不应用 `HARNESS_*` 覆盖，且 `HARNESS_API_KEY` 存在时缺 key 仍报 `CONFIG_SECRET_MISSING` 并带专用文案）/ 不存在 id 在启用时报 `CONFIG_MODEL_NOT_FOUND` / 缺 key 在启用时报 `CONFIG_SECRET_MISSING` / `enabled: false` 时不解析引用与密钥（不存在 id、缺 key 不报错）但残缺模型仍按既有全量完整性校验报 `CONFIG_VALIDATION_ERROR` / `redactConfig` 同时脱敏主模型与提取模型的 `apiKey` |
+| `test/memory/batch.test.ts`（新增；`test/memory/store.test.ts` 仅回归 A 旧行为） | `applyBatch`：add / update / supersede / delete 顺序语义；`supersede` 事件顺序先新条目 upsert、后旧条目 delete，旧条目标记 `superseded`，新条目 `supersedes = dedupe([旧id, ...旧.supersedes])` 截取前 8 项（连续替代链保留）；`update` 保留 `createdAt` 与原 `supersedes`；整批校验 / 模拟失败不写盘、不改 Map 与 `fileBytes`（存在性 / 容量 / 配额 / 字段 / 密钥 / 非法 id）；空数组 no-op；`maxEntries` 满时 add 拒绝、update/delete 仍可执行、批次内 delete 后 add 计数正确；软配额含 upsert 生效、纯 delete 豁免、32 MiB 硬上限生效；单次 `appendChunk` 落多行；`fileBytes` / `needsNewline` 仅由 `appendChunk` 记账且不双计；模拟 append 中途失败（已写入若干完整行 / 半行 / 0 字节）后 reload 收敛且内存 Map 与回放一致、原错误仍抛出；`supersede` 在 upsert 后、delete 前部分写时 reload 后新旧条目并存（不丢新条目）；默认字段不落盘（工具写入事件 JSON 与 A 完全一致）；回放旧数据补默认字段；新字段存在但非法跳过；`delete.reason` 默认与三种取值 |
+| `test/memory/compact.test.ts` + `test/fixtures/memory-compact-cases.ts`（扩展） | 压缩保留 `origin` / `confidence` / `supersedes` / `delete.reason`；新字段非法判定与 `parseReplayRecord` 一致（含非法行被静默丢弃 vs 回放告警的差异固化为 fixture）；保留首次 `createdAt` 与 delete 重置语义不回归 |
+| `test/memory/extract.test.ts`（新增） | `buildExtractionInput`：user/assistant 文本、tool_use（id→name 映射、args 截断）、tool_result（错误标记、内容截断）、控制字符转义、单项码点截断不切坏 UTF-8（常量 `EXTRACTION_TRUNCATION_SUFFIX` / 前缀常量）、总预算保留最新行、极小 `maxInputBytes`（< 70）降级为仅 notice 一行且不超过 `max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES)`、已有记忆索引预算 / 截断 / 0 预算只输出 disabled 说明 / 固定说明不计入索引预算 / 不可用 scope 说明、整条 user 消息总字节不超过 `max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES) + maxExistingIndexBytes + EXTRACTION_TEMPLATE_OVERHEAD_BYTES`、分隔符格式；`parseExtractionOutput`（`{ minConfidence, maxOpsPerRun, maxEntryBytes }`）：合法 JSON、围栏 JSON、空 operations、非法 JSON、非对象根、未知 op、缺字段、非法 id、非法 kind、超长 title/content、控制字符、密钥命中、置信度越界 / 低于阈值、`add` 的 `scope` 非 `user`/`project` 归 `invalid_fields`、tags 去重、多余键忽略、`maxOpsPerRun` 截取、跳过原因计数 |
+| `test/memory/pipeline.test.ts`（新增） | 触发：仅 `completed` 调度；`max_steps` / 抛错 / abort / 消费方提前 break 不调度；`enabled: false` 不包装；`minInputBytes` 边界（等于通过、少 1 跳过、0 关闭过滤）；`dryRun` 不写盘并输出 DRYRUN 告警（字段固定，不含 title/id/content）；队列：`concurrency` 限制、`maxPending` 丢弃最旧、`close()` 等待完成 / 超时 abort / 幂等 / 关闭后调度被忽略 / `closeTimeoutMs: 0` 立即 abort 并输出 `MEMORY_EXTRACT_CLOSED`（有任务时）；`close()` 总耗时受 `closeTimeoutMs` 约束，fake Provider 忽略 signal 时也不挂死，且关闭后迟到输出不再 `applyBatch`；注入会抛错的 `warn` 时主 `run` 事件流与 `run_end` 完整、`schedule` 异常不泄漏；Provider 失败告警且不影响主 `run` 事件顺序；`tool_call` 事件忽略；两 scope 都不可用跳过；作用域不可用（未信任 project）跳过 project 操作；未知 scope 防御性跳过；update/supersede/delete 的 user→project 定位与 id 不存在预检单条跳过；预检通过后 `applyBatch` 整批失败只告警不抛出；重复 add 去重；事件 JSON 含 `origin: 'extraction'` 与 `confidence` |
+| `test/config/memory.test.ts`（扩展） | `autoExtract` 默认值、字段类型错误、未知键、上限 clamp 告警、`minConfidence` / `temperature` 上下界钳制告警（引用 `MIN_MEMORY_AUTO_EXTRACT_*` 常量）、`minInputBytes > maxInputBytes` 报错、profile 深合并覆盖单字段、未信任层整段剥离含 `autoExtract`、第二 Provider：缺省 / 同主模型 id 复用（无 `modelConfig`）/ 不同 id 解析出 `modelConfig`（含超时重试字段、apiKeyEnv 解析、不应用 `HARNESS_*` 覆盖，且 `HARNESS_API_KEY` 存在时缺 key 仍报 `CONFIG_SECRET_MISSING` 并带专用文案）/ 不存在 id 在启用时报 `CONFIG_MODEL_NOT_FOUND` / 缺 key 在启用时报 `CONFIG_SECRET_MISSING` / `enabled: false` 时不解析引用与密钥（不存在 id、缺 key 不报错）但残缺模型仍按既有全量完整性校验报 `CONFIG_VALIDATION_ERROR` / `redactConfig` 同时脱敏主模型与提取模型的 `apiKey` |
 | `test/runtime/memory-bootstrap.test.ts`（扩展） | 自动提取启用时 `agent` 被包装、关闭时未包装；第二 Provider 用 `deps.fetch` / `deps.registry` 创建且主 `provider` 不变；同主模型复用不重复创建 Provider；`runtime.close()` 先收尾提取再关 MCP、可重复调用；动态 system 在下一次 run 能看到自动写入条目；主流程未受后台错误影响 |
 | `test/cli.test.ts`（如涉及 warn 重绘） | 注入 warn 回调原样输出消息（不额外加 `[memory]` 前缀）且不破坏输出语义（非交互模式）；交互模式下 `warn` 在 `rl` 关闭后不调用 `rl.prompt`（收尾期 `runtime.close()` 告警不抛 `ERR_USE_AFTER_CLOSE`） |
 
 ### 11.2 必测边界用例（补充）
 
 - `minInputBytes`：短中文偏好「以后都用中文回答」UTF-8 字节数 ≥ 24 不被跳过；「你好」被跳过；纯工具轮（无文本）在默认配置下被跳过（`minInputBytes: 0` 时不被跳过，tool_use / tool_result 进入 transcript）。
-- `maxInputBytes` 很小时仍能保留最新一条消息并截断到预算内（按码点，不出现替换符 / 半个字符）；`maxExistingIndexBytes: 0` 只输出 `(existing memory index disabled)`；端到端断言整条 user 消息 ≤ `maxInputBytes + maxExistingIndexBytes + EXTRACTION_TEMPLATE_OVERHEAD_BYTES`。
+- `maxInputBytes` 很小时：预算不足 `EXTRACTION_MIN_TRANSCRIPT_BYTES`（70）时 transcript 只输出 `EXTRACTION_TRANSCRIPT_TRUNCATION_NOTICE` 一行，最终大小 ≤ `max(maxInputBytes, 70)`；正常预算下保留最新一条消息并截断到预算内（按码点，不出现替换符 / 半个字符）；`maxExistingIndexBytes: 0` 只输出 `(existing memory index disabled)`；端到端断言整条 user 消息 ≤ `max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES) + maxExistingIndexBytes + EXTRACTION_TEMPLATE_OVERHEAD_BYTES`。
 - **两阶段语义（预检单条跳过 vs 批次原子失败）**：提取返回 `supersede` 指向不存在 id 时，管线预检只跳过该条（`id_not_found`），其余有效操作仍应用；若该 id 在预检后、`applyBatch` 队列执行前被并发删除，则所在 scope 整批失败（`MEMORY_AUTO_APPLY_FAILED` / `MEMORY_ENTRY_NOT_FOUND`）、不写盘不改 Map，另一 scope 仍尝试。
-- `dryRun` 下不产生任何文件写入 / 目录创建。
+- `supersede` 继承旧 `supersedes` 链：旧条目带 `[m_a, m_b]` 时新条目为 `[旧id, m_a, m_b]`（去重保序、截取前 8 项）；事件行顺序为先 upsert 后 delete，模拟计数仍按先释放旧名额再新增。
+- `dryRun` 下不产生任何文件写入 / 目录创建；DRYRUN 摘要字段固定且不含 title / id / content / tags。
 - 两个 scope 有同名内容记忆：精确去重只在目标 scope 内比较。
-- 未信任仓库：项目 scope 自动操作全部跳过（`scope_unavailable`），`user` 操作正常。
+- 未信任仓库：项目 scope 自动操作全部跳过（`scope_unavailable`），`user` 操作正常；`add` 输出未知 `scope` 值归 `invalid_fields`，管线侧也防御性跳过。
 - 同进程工具 `memory__remember` 与后台 `applyBatch` 并发：两者都在写队列内串行，最终文件无坏行、`maxEntries` 不超卖。
-- `applyBatch` 队列内模拟失败（任一操作字段 / 存在性 / 容量 / 配额）：整批拒绝、`fileBytes` 与活动 Map 不变；写盘中途 I/O 失败（模拟已写入若干完整行 / 半行 / 0 字节）：抛出原错误并按 7.1 重新 `load()` 收敛，内存 Map 与回放一致。
-- `close()` 在提取模型挂起（fake Provider 延迟）时按总预算 `closeTimeoutMs` abort 并返回；即使 fake Provider 忽略 signal，`close()` 也不等待其 settle 而能在有界时间返回，且关闭后迟到的 Provider 输出不会触发 `applyBatch`。
+- `applyBatch` 队列内模拟失败（任一操作字段 / 存在性 / 容量 / 配额）：整批拒绝、`fileBytes` 与活动 Map 不变；写盘中途 I/O 失败（模拟已写入若干完整行 / 半行 / 0 字节）：抛出原错误并按 7.1 重新 `load()` 收敛，内存 Map 与回放一致；`supersede` 在 upsert 之后、delete 之前部分写时，收敛后新旧条目并存（不丢新条目）。
+- `close()` 在提取模型挂起（fake Provider 延迟）时按总预算 `closeTimeoutMs` abort 并返回；即使 fake Provider 忽略 signal，`close()` 也不等待其 settle 而能在有界时间返回，且关闭后迟到的 Provider 输出不会触发 `applyBatch`；`warn` 回调抛错时主事件流与 `run_end` 不受影响。
 
 ### 11.3 验证命令
 
@@ -724,25 +727,25 @@ pnpm test
 pnpm build
 ```
 
-已知基线失败：`test/tools/builtin/shell.test.ts` 在 Node 24.12 环境存在 `TOOL_SHELL_FAILED` 失败，与本功能无关；验收时记录基线对比，不得掩盖新增失败。
+基线说明：不预设固定失败；以 §13.1 步骤 4 在实施前用固定 Node 24 版本实测并写入 PR 描述 / 评审归档的基线为准（当前 `main` 在 Node v24.12.0 实测 `test/tools/builtin/shell.test.ts` 17/17 通过，无已知失败）。验收时对比基线，如出现 `TOOL_SHELL_FAILED` 等失败需记录并确认是否新增，不得掩盖新增失败。
 
 ### 11.4 总验收清单
 
 - [ ] `memory.autoExtract.enabled` 默认 `true`；设为 `false` 后不创建第二 Provider、不包装 agent、不产生提取调用。
-- [ ] 正常完成的一轮对话后，后台自动提取并写入 1–2 条有效记忆；回答事件流不阻塞、不新增事件类型。
-- [ ] `max_steps` / 取消 / Provider 错误 / 文本过短（`minInputBytes`）不触发提取。
+- [ ] 正常完成的一轮对话后，后台自动提取并写入 1–2 条有效记忆；回答事件流不阻塞、不新增事件类型；`warn` 回调抛错时主事件流与 `run_end` 仍完整。
+- [ ] `max_steps` / 取消 / Provider 错误 / 文本过短（`minInputBytes`）/ 消费方提前 break 或 return 不触发提取。
 - [ ] 索引卡与 recall 在下一轮（同进程）立即看到自动写入条目；旧工具写入事件 JSON 与 A 完全一致。
-- [ ] 自动写入条目带 `origin: 'extraction'`、`confidence`；`supersede` 带 `supersedes` 且旧条目以 `reason: 'superseded'` 软删除；自动删除带 `reason: 'extraction'`。
+- [ ] 自动写入条目带 `origin: 'extraction'`、`confidence`；`supersede` 新条目 `supersedes` 继承旧链（去重截取前 8 项）、事件先 upsert 后 delete，旧条目以 `reason: 'superseded'` 软删除；自动删除带 `reason: 'extraction'`。
 - [ ] `update` 保留 `createdAt` 与既有 `supersedes`；`supersede` 新条目 `createdAt/updatedAt` 一致。
-- [ ] 批次原子性：校验 / 模拟阶段任一条失败整批不落盘、`fileBytes` 与内存 Map 不变；写盘 I/O 失败后按 7.1 重新 `load()` 收敛且原错误仍抛出；软配额只约束含 upsert 的批次，`delete` 豁免；硬上限约束所有批次。
-- [ ] `dryRun` 不写盘不建目录，只输出 `MEMORY_AUTO_DRYRUN` 摘要；`close()` 按总预算超时 abort 在途并清空排队，不等待不响应 abort 的 Provider，重复调用安全，关闭后不再落盘。
+- [ ] 批次原子性：校验 / 模拟阶段任一条失败整批不落盘、`fileBytes` 与内存 Map 不变；写盘 I/O 失败后按 7.1 重新 `load()` 收敛且原错误仍抛出；`supersede` 在 upsert 后、delete 前部分写时收敛为新旧并存、不丢新条目；软配额只约束含 upsert 的批次，`delete` 豁免；硬上限约束所有批次。
+- [ ] `dryRun` 不写盘不建目录，只输出 `MEMORY_AUTO_DRYRUN` 摘要（字段固定，不含 title / id / content / tags）；`close()` 按总预算超时 abort 在途并清空排队，不等待不响应 abort 的 Provider，重复调用安全，关闭后不再落盘；`closeTimeoutMs === 0` 且有任务时输出 `MEMORY_EXTRACT_CLOSED`。
 - [ ] 未信任仓库：项目 scope 不读不写、自动操作跳过；`memory.autoExtract.*` 来自未信任层整段忽略并告警。
 - [ ] 第二 Provider：缺省 / 与主模型相同复用主 Provider；不同 id 独立解析连接、密钥、超时与重试，不继承 `HARNESS_*` 覆盖（`HARNESS_API_KEY` 不兜底且错误文案不误导）；缺失 / 缺密钥报对应配置错误；`enabled: false` 时不解析引用与密钥（但残缺模型仍按既有全量完整性校验报错）；`redactConfig` 同时脱敏主模型与提取模型密钥。
-- [ ] 提取输出非法 JSON / 字段违规 / 低置信度 / 超上限均只告警跳过，不抛到主流程；日志不含正文与原始输出。
+- [ ] 提取输出非法 JSON / 字段违规（含 `add.scope` 非 `user`/`project`）/ 低置信度 / 超上限均只告警跳过，不抛到主流程；日志不含正文与原始输出；极小 `maxInputBytes`（< 70）降级为固定 notice 行且满足 `≤ max(maxInputBytes, EXTRACTION_MIN_TRANSCRIPT_BYTES)`。
 - [ ] 审计口径：`origin: 'extraction'` 仅表示最近一次写入来源；工具覆盖后不落盘 origin；压缩前后 grep 口径符合 7.3 说明（压缩后只反映最新事件）。
 - [ ] 回放兼容旧 `entries.jsonl`；压缩脚本与回放对新字段判定一致（共享 fixture）；手工编辑 / 恢复仍可行。
 - [ ] FAQ/排查与第 12 节 C2 登记存在；`AGENT.md` 与方案 A 文档交叉链接更新。
-- [ ] `pnpm typecheck`、`pnpm test`（除已记录基线失败）、`pnpm build` 通过；无新增依赖；不访问真实网络。
+- [ ] `pnpm typecheck`、`pnpm test`（对比 13.1 步骤 4 记录的基线，无新增失败）、`pnpm build` 通过；无新增依赖；不访问真实网络。
 
 ### 11.5 常见问题排查
 
@@ -754,9 +757,10 @@ pnpm build
 | 自动写入太频繁 / 太吵 | 提高 `minConfidence`、降低 `maxOpsPerRun`、增大 `minInputBytes`，或临时 `dryRun: true`；检查日志 `MEMORY_AUTO_APPLIED` 的 applied/skipped 计数 |
 | 自动写入后索引卡没变化 | 方案 A 的动态 system getter 依赖 bootstrap 装配；确认运行的是 `createHarnessFromConfig` 且 `memory.enabled`；检查索引预算截断告警 |
 | 后台提取把 CLI 提示符弄乱 | 确认已按 4.5 在 `createHarnessFromConfig` 之前声明 `interactive` / `rl` / `rlClosed` 并传入 `warn`，交互模式且 `!rlClosed` 时才调用 `rl.prompt(true)` 重绘；非交互模式不影响管道输出 |
-| 退出时卡在等待 | `closeTimeoutMs` 默认 15000；本地模型慢时调小该值或关闭自动提取；查看 `MEMORY_EXTRACT_CLOSE_TIMEOUT` 告警 |
+| 退出时卡在等待 | `closeTimeoutMs` 默认 15000；本地模型慢时调小该值、设为 0（立即关闭，有任务时输出 `MEMORY_EXTRACT_CLOSED`）或关闭自动提取；查看 `MEMORY_EXTRACT_CLOSE_TIMEOUT` 告警 |
 | 出现 `MEMORY_AUTO_APPLY_FAILED` | 看 `code`：`MEMORY_LIMIT_REACHED`（活动条目满，需清理）、`MEMORY_STORE_TOO_LARGE` / `MEMORY_STORE_HARD_LIMIT`（按方案 A 10.4.1 手工压缩）、`MEMORY_ENTRY_NOT_FOUND`（并发写入导致 id 失效，整批回滚，属预期容错）、`MEMORY_INVALID_OPTIONS`（编程错误，需修复） |
 | 想回滚某条自动记忆 | 用 `memory__forget` 或直接按方案 A 10.4.1 手工编辑 / 压缩 `entries.jsonl`；`origin: "extraction"` 可用于筛选自动写入条目 |
+| 手工压缩后条目变少 / 非法行消失 | 压缩脚本对 JSON 坏行或新字段非法行（如 `confidence: 1.5`）是**静默丢弃**，回放则是告警 `MEMORY_ENTRY_SKIPPED` 并跳过；压缩前必须备份 `entries.jsonl` 并核对丢弃数量 |
 
 ---
 
@@ -787,7 +791,7 @@ pnpm build
 1. 评审本文档；评审意见归档并回写本文档后再开始编码。
 2. 按仓库流程基于最新 `main` 创建语义化分支（建议 `feature/agent-memory-auto-extract`），推送并创建 Draft PR（写明目标、范围、验收标准、标签 / 里程碑 / 负责人），后续提交统一推到该分支。
 3. 版本号建议由 `0.6.0` 升至 `0.7.0`；在 PR 描述与 release notes 列出 9.3 的公共类型变更（`MemoryEntry` / `ResolvedMemoryConfig` 新增必填字段）与新增导出。
-4. 记录当前基线测试结果：用固定 Node 24 版本运行 `pnpm test`（至少记录 `test/tools/builtin/shell.test.ts` 已知失败用例名 / 数量）与 `pnpm typecheck`，把通过 / 失败汇总写入 PR 描述或评审归档（不提交原始大日志），供 11.3 / S8 复跑对比。
+4. 记录当前基线测试结果：用固定 Node 24 版本运行 `pnpm test`（逐文件记录失败用例名 / 数量；当前实测 `test/tools/builtin/shell.test.ts` 17/17 通过，不要预设固定失败）与 `pnpm typecheck`，把通过 / 失败汇总写入 PR 描述或评审归档（不提交原始大日志），供 11.3 / S8 复跑对比。
 
 ### 13.2 分步实施与每步验收
 
@@ -807,8 +811,8 @@ pnpm build
 1. **配置一致性**：3.1 字段表、`config/types.ts`、`normalize.ts`、`validate.ts` 默认值 / 上限 / 字段名逐项一致；`ResolvedMemoryAutoExtractConfig` 字段与 bootstrap / pipeline / extract 使用一致。
 2. **错误与告警一致性**：8.1–8.3 的错误码 / 告警前缀与实现字符串字面量、测试断言逐项一致，无拼写漂移；告警日志不包含记忆正文或模型原始输出。
 3. **数据模型一致性**：2.1–2.3 的字段、可选落盘条件、回放缺省值、压缩脚本校验规则与 `store.ts` / `parseReplayRecord` / `scripts/compact-memory.mjs` / 共享 fixture 一致；A 旧事件 JSON 不出现新字段。
-4. **批处理一致性**：7.1 的入队前 / 队列内校验分工、存在性 / 容量 / 软配额 / 硬上限、单次 `appendChunk`、`fileBytes` / `needsNewline` 由 `appendChunk` 单一维护（仅部分写入置 `needsNewline`、0 字节保持原状态）、批量 I/O 失败后 `load()` 收敛与实现及测试一致；`remember` / `forget` 行为不回归。
-5. **触发与关闭一致性**：4.1 的触发条件（仅 `completed`）、消息切片时间点、4.2 的 `maxPending` / `concurrency` / `close` 总预算语义（不等待不响应 abort 的 Provider、关闭后不落盘）与实现及测试一致；主 run 事件顺序与错误路径完全不被包装改变。
+4. **批处理一致性**：7.1 的入队前 / 队列内校验分工、存在性 / 容量 / 软配额 / 硬上限、单次 `appendChunk`、`fileBytes` / `needsNewline` 由 `appendChunk` 单一维护（仅部分写入置 `needsNewline`、0 字节保持原状态）、批量 I/O 失败后 `load()` 收敛、`supersede` 事件顺序（先 upsert 后 delete）与 `supersedes` 继承链与实现及测试一致；`remember` / `forget` 行为不回归。
+5. **触发与关闭一致性**：4.1 的触发条件（仅 `completed`、提前 break/return 不调度）、消息切片时间点、`schedule`/`safeWarn` 异常安全、4.2 的 `maxPending` / `concurrency` / `close` 总预算语义（`closeTimeoutMs === 0` 的 `MEMORY_EXTRACT_CLOSED` 告警、不等待不响应 abort 的 Provider、关闭后不落盘）与实现及测试一致；主 run 事件顺序与错误路径完全不被包装改变。
 6. **第二 Provider 一致性**：3.4 的解析规则（缺省 / 同 id 复用 / 不同 id 解析且不继承 `HARNESS_*`、`resolveModelApiKey` 的 `allowEnvApiKeyFallback: false` 与专用错误文案 / 未启用仅跳过引用与密钥解析、既有全量完整性校验不受开关影响）在 `validate.ts`、`bootstrap.ts`、配置测试与 bootstrap 测试中一致；过滤后的模型表由内部 helper 传入 `resolveMemory` 且不重复告警；`HarnessRuntime.provider` 始终是主 Provider；`redactConfig` 对 `memory.autoExtract.modelConfig.apiKey` 的脱敏与测试一致。
 7. **安全一致性**：5.4 提示词的数据非指令声明、6.2 密钥扫描复用、7.2 未信任 project scope 跳过、8.3 日志脱敏在实现与测试中一致；`dryRun` 确实零写盘（不建目录）。
 8. **文档一致性**：`AGENT.md` 更新内容、方案 A 文档交叉链接、本文档状态与第 12 节 C2 登记均存在且与实际导出一致。
