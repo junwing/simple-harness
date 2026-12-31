@@ -1,7 +1,7 @@
 # 思考可见性、max_tokens 处理与大工具结果治理（实现级设计 v1）
 
 - 文档状态：待评审
-- 关联事故会话：`c733dba9-765f-48e5-a3ba-2ed406d2f4a1`（`~/.harness/.harness/sessions/`）
+- 关联事故会话：`c733dba9-765f-48e5-a3ba-2ed406d2f4a1`（位于 `~/.harness/.harness/sessions/`：该用户级配置 `~/.harness/config.yaml` 中 `session.dir: .harness/sessions` 相对用户层基准目录解析所致；未配置 `session.dir` 时项目默认目录为 `<projectRoot>/.harness/sessions`）
 - 关联代码基线：`src/providers/openai-compatible.ts`、`src/agent.ts`、`src/cli.ts`、`src/session/`、`src/config/`、`packages/contract/`、`server/`
 - 文档目标：把「思考过程不可见 / 思考耗尽 max_tokens 后静默停止 / 大工具结果原样回填」三个问题收敛为可实施、可验收、可排查的三阶段设计方案（S1 / S2 / S3）
 
@@ -111,6 +111,13 @@ export type AgentEvent =
 - `reasoning_delta` 仅出现在 `step_start` 之后、同一 step 的 `text_delta` / `tool_start` / `step_end` 之前；Provider 中途产生正文后再出现思考属于异常流，按出现顺序原样转发，不重排。
 - 既有事件字段语义不变；`text_delta` 只对应模型正文。
 
+**契约版本与 Web 兼容策略**：
+
+- `packages/contract/src/events.ts` 的 `CONTRACT_VERSION` 由 `1` bump 至 `2`：新增 `thinking_delta` 事件与 `run_end.reason` 新值属于 wire 层不兼容变更；`packages/contract/src/validate.ts`、`packages/contract/test/contract.test.ts` 与 web/server 相关断言同步改为版本 `2`。
+- 服务端与 Web 前端同仓同步发布（同一部署产物），不承诺旧前端兼容新服务端。
+- Web 客户端仍按前向兼容实现：`web/src/api/sse.ts` 的 `dispatch()` 对**未知事件类型**忽略并继续读取后续事件（不抛 `ProtocolError`、不终止整条流）；对**未知 `run_end.reason`** 仍按收到 `run_end` 置 `terminal = true`；仅对非法 JSON、版本不符、事件结构非法、事件名与 `type` 不一致继续抛 `ProtocolError`。
+- `web/src/App.tsx` 对 `thinking_delta` 的最小处理为忽略渲染或累积到当前 run 的思考缓冲（不崩溃）；折叠区渲染列为可选增强。
+
 ### 3.2 `run_end.reason` 语义表
 
 | reason | 触发条件 | 会话是否写入 assistant 消息 | CLI 行为 |
@@ -123,7 +130,8 @@ export type AgentEvent =
 补充规则：
 
 - 流在无 `finish_reason` 的情况下结束且**完全没有**任何正文/工具调用时，Provider 抛 `ProviderError`（code `PROVIDER_STREAM_INCOMPLETE`），不进入 `empty_output`；CLI 按既有 `[error] ...` 输出，不写入空消息。
-- `run_end` 的 `reason` 变化同步扩展 `packages/contract/src/events.ts` 的 `run_end.reason` 联合类型与 `packages/contract/src/validate.ts` 的 `run_end` 校验分支（新增允许 `max_tokens`、`empty_output`）。
+- `run_end` 的 `reason` 变化同步扩展 `packages/contract/src/events.ts` 的 `run_end.reason` 联合类型与 `packages/contract/src/validate.ts` 的 `run_end` 校验分支（新增允许 `max_tokens`、`empty_output`）；契约版本与 Web 兼容策略见 3.1。
+- 服务端 `runs_finished_total` 指标中 `max_tokens` 与 `empty_output` 各自独立成桶；`server/src/app.ts` 的 `finishedReason` 窄联合类型同步扩展并透传真实 `reason`（见 §6）。
 
 ### 3.3 思考记录与会话接口（`src/session/types.ts`）
 
@@ -133,6 +141,7 @@ export interface ThinkingRecord {
   runId: string;
   step: number;
   /** step 从 1 开始，与该 step 的 Assistant 消息对齐。 */
+  /** 思考起止：首个 reasoning_delta 到最后一个 reasoning_delta 的时间差（不含后续正文生成时间）。 */
   durationMs: number;
   text: string;
   /** 超过 agent.thinking.maxBytes 被截断时为 true。 */
@@ -166,6 +175,8 @@ export interface Session {
   - 未知 `type` 保持既有告警行为；`thinking` 视为已知类型。
 - `agent.thinking.persist: false` 时 Agent 不调用 `appendThinking`（也不追加内存记录）；`/thinking` 只能查看本进程在本次 run 中保留的最近一次思考（见 5.3.3 的 CLI 缓存）。
 
+> **破坏性公共 API 变更（需在发布说明与 `AGENT.md` 标注）**：`Session` 接口由 `src/index.ts` 导出，新增必填成员 `thinking` 与 `appendThinking` 会让外部自定义 `Session` 实现编译失败。当前包版本为 `0.6.0`，本变更随 `v0.7.0` 发布；按 `AGENT.md` §3 DoD，实施时必须同步更新 `AGENT.md` 的 §4.4 Session（接口变化与破坏性说明）、§4.5 Agent 与事件（`reasoning_delta`、`run_end` 新 reason）、§4.7 CLI（三档展示与 `/thinking`）以及目录结构（新增 `src/tools/result-store.ts`）。
+
 ### 3.4 大工具结果外置占位文本（stub）格式
 
 超出阈值时，写入会话与 `tool_end` 事件的 `ToolResult.content` 使用下列占位文本（原文全文写入磁盘文件）：
@@ -182,8 +193,8 @@ preview (first 4096 bytes):
 
 - 第 1 行固定前缀 `[tool result stored: <总字节数> bytes]`；CLI 默认首行摘要会自然显示该行，无需改动调用块渲染。
 - 第 2 行 `file: <绝对路径>`，路径必须是已解析的 `tools.results.dir` 下的 `<sha256>.txt`。
-- 第 3 行固定 `preview (first <previewBytes> bytes):`。
-- 预览原文后若不以换行结尾补一个换行，再输出省略标记行；省略字节数 = 总字节数 − 预览字节数（以实际预览的 UTF-8 字节长度计）。
+- 第 3 行固定格式 `preview (first <N> bytes):`，其中 `<N>` 为按 5.5.2 换行对齐后的**实际预览字节数** `previewBytesActual`（≤ 配置的 `previewBytes`，未触发换行对齐时等于 `previewBytes`；3.4 示例中的 4096 即该实际值）。
+- 预览原文后若不以换行结尾补一个换行，再输出省略标记行；省略字节数 = 总字节数 − `previewBytesActual`（以实际预览的 UTF-8 字节长度计）。
 - `ToolResult.isError` 保持原工具的标记不变；错误结果同样适用外置规则。
 
 ### 3.5 续写提示词常量（`src/agent.ts`）
@@ -210,7 +221,7 @@ export const CONTINUATION_USER_PROMPT =
 | `agent.continuation.maxCount` | integer | `2` | `1..5` | 单次 run 内最多自动续写次数（每次续写消耗一个 step） |
 | `models.<id>.extraBody` | object | 无 | 序列化后 ≤ 16 KiB；不得包含保留字段 | OpenAI 兼容请求体附加字段（如 `chat_template_kwargs`），仅对 `openai-compatible` 生效 |
 | `tools.results.offloadThresholdBytes` | integer | `16384` | `0` 或 `256..1048576`；`0` 表示关闭外置 | 工具结果 UTF-8 字节数 **大于** 该值才外置 |
-| `tools.results.previewBytes` | integer | `4096` | `256..offloadThresholdBytes` | 占位文本保留的前缀字节数 |
+| `tools.results.previewBytes` | integer | 未显式配置时：阈值 > 0 取 `min(4096, offloadThresholdBytes)`，阈值 = 0 取 `4096` | `256..1048576`；显式配置且阈值 > 0 时须 ≤ `offloadThresholdBytes`（见 4.3） | 占位文本保留的前缀字节数上限 |
 | `tools.results.dir` | string | `.harness/results` | 非空；相对路径按 `projectRoot` 解析；最终必须位于 `projectRoot` 内 | 外置文件目录；`<dir>/<sha256>.txt` |
 
 补充说明：
@@ -269,27 +280,35 @@ tools:
    - `MODEL_KEYS` 增加 `'extraBody'`；`MODEL_SCHEMA` 增加 `extraBody: { type: 'object', additionalProperties: true }`；
    - `AGENT_SCHEMA` 增加嵌套对象 schema（`thinking`、`continuation` 的属性与类型）；
    - `TOOLS_KEYS` 增加 `'results'`；新增 `TOOLS_RESULTS_KEYS = ['offloadThresholdBytes','previewBytes','dir']` 与对应 schema；
-   - 单层归一化只做类型与非空校验；`models.<id>.extraBody` 若为数组/非对象由 schema 拒绝；`tools.results.dir` 非空字符串（空串报字段错误）。
+   - 单层归一化只做类型与非空校验；`models.<id>.extraBody` 若为数组/非对象由 schema 拒绝；`tools.results.dir` 非空字符串（空串报字段错误）；`tools.results.offloadThresholdBytes` 用 `takeNonNegativeInteger`（负数/非整数报 `ConfigError`，`0` 合法）；`tools.results.previewBytes`、`agent.thinking.maxBytes`、`agent.continuation.maxCount` 用 `takePositiveInteger`（0/负数/非整数报 `ConfigError`）。
 3. `src/config/validate.ts`：
-   - `resolveAgent` 补齐 `thinking: { show: 'summary', persist: true, maxBytes: 262144, ...覆盖 }` 与 `continuation: { enabled: false, maxCount: 2, ...覆盖 }`；`show` 非枚举值抛 `ConfigError(CONFIG_VALIDATION_ERROR)`；
+   - agent 解析内联在 `resolveConfig()`（`src/config/validate.ts:75-86`，当前写作 `const agent: ResolvedAgentConfig = { maxSteps: ... }`），在此处补齐默认值：`thinking: { show: agentData.thinking?.show ?? 'summary', persist: agentData.thinking?.persist ?? true, maxBytes: agentData.thinking?.maxBytes ?? 262144 }` 与 `continuation: { enabled: agentData.continuation?.enabled ?? false, maxCount: agentData.continuation?.maxCount ?? 2 }`；`show` 非枚举值抛 `ConfigError(CONFIG_VALIDATION_ERROR)`；
    - `extraBody` 校验：
      - 序列化后字节数（UTF-8）> 16384 → `ConfigError`，字段 `models.<id>.extraBody`，消息含上限值；
      - 顶层键命中保留集合 `['model','messages','stream','stream_options','tools','max_tokens','max_completion_tokens','temperature','n','stop','top_p','stream_include_usage']` 任一 → `ConfigError`，消息 `extraBody 不允许覆盖保留字段 "<key>"`；
      - 最终选中模型 `type !== 'openai-compatible'` 且配置了 `extraBody` → `ConfigError`，消息 `extraBody 仅支持 openai-compatible 模型`；
    - `resolveTools` 补齐 `results`：
-     - `offloadThresholdBytes = 0` 时跳过关系校验，`previewBytes` 仍按默认 4096 归一；
-     - `offloadThresholdBytes > 0` 且 `previewBytes > offloadThresholdBytes` → `ConfigError`，字段 `tools.results.previewBytes`；
-     - `dir` 用与 `memory.project.dir` 相同的方式解析为绝对路径（相对 `projectRoot`），并校验 realpath 位于 `projectRoot` 内，越界抛 `ConfigError`（沿用既有措辞风格）。
+     - 阈值缺省为 `16384`；`previewBytes` 未显式配置时：阈值 > 0 取 `Math.min(4096, offloadThresholdBytes)`，阈值 = 0 取 `4096`（避免用户仅调小阈值时被默认 4096 误伤，例如只配 `offloadThresholdBytes: 512` 时默认预览为 512）；
+     - 显式配置 `previewBytes` 且阈值 > 0 且 `previewBytes > offloadThresholdBytes` → `ConfigError`，字段 `tools.results.previewBytes`，消息说明 `previewBytes 不能大于 offloadThresholdBytes，可省略 previewBytes 使用默认值`；阈值 = 0 时跳过该关系校验；
+     - `dir` 用与 `memory.project.dir` 相同的方式解析为绝对路径（相对 `projectRoot`），并校验 realpath 位于 `projectRoot` 内，越界抛 `ConfigError`（沿用既有措辞风格）；该校验在配置层独立实现（示例命名 `inspectResultDir`），与 `result-store` 的围栏判定互不复用、由共享 fixture 对齐（见 5.5.2）。
 4. `src/config/index.ts`：
-   - 新增上限常量：
+   - 新增常量：
      - `MIN_THINKING_MAX_BYTES = 1024`、`MAX_THINKING_MAX_BYTES = 1_048_576`；
      - `MAX_CONTINUATION_COUNT = 5`；
      - `MAX_EXTRA_BODY_BYTES = 16_384`；
-     - `MAX_RESULT_OFFLOAD_THRESHOLD = 1_048_576`；
-   - 在 `applyAgentLimits` 中处理 `thinking.maxBytes`（沿用 `limitValue` 的「可信层越界截断并告警 / 未信任层越界忽略并告警」语义）与 `continuation.maxCount`（上限 5，0 视为非法按下限 1 处理并告警，与现有 clamp 风格保持一致：越界收敛到 `[1, MAX_CONTINUATION_COUNT]`）；
-   - 在 `applyToolsLimits` 中处理 `results.offloadThresholdBytes`（非 0 时收敛到 `[256, MAX_RESULT_OFFLOAD_THRESHOLD]`）与 `previewBytes`（收敛到 `[256, 1048576]`，最终关系校验放在 Resolve 阶段）；
+     - `MIN_RESULT_OFFLOAD_THRESHOLD = 256`、`MAX_RESULT_OFFLOAD_THRESHOLD = 1_048_576`；
+     - `MIN_RESULT_PREVIEW_BYTES = 256`、`MAX_RESULT_PREVIEW_BYTES = 1_048_576`；
+   - 现有 `limitValue(value, maximum, fieldPath, context)` 只处理上限，仓库暂无下限收敛机制；本次**新增** `limitRange(value, minimum, maximum, fieldPath, context)`（既有 `limitValue` 不动），语义与 `limitValue` 保持一致：
+     - `value === undefined` → 返回 `undefined`；
+     - `minimum <= value <= maximum` → 返回 `value`；
+     - 未信任层（`context.untrusted`）→ `recordIgnoredField` 并返回 `undefined`（字段删除，Resolve 阶段回退默认值）；
+     - 可信层越界 → 收敛为区间边界 `Math.min(Math.max(value, minimum), maximum)` 并推送 `CONFIG_VALUE_CLAMPED` 告警（消息写明原值、范围与收敛结果）。
+   - 在 `applyAgentLimits` 中：`thinking.maxBytes` 用 `limitRange` 范围 `[MIN_THINKING_MAX_BYTES, MAX_THINKING_MAX_BYTES]`；`continuation.maxCount` 用 `limitRange` 范围 `[1, MAX_CONTINUATION_COUNT]`（normalize 已保证为正整数，`>5` 时收敛为 5）。默认值在 Resolve 阶段补齐。
+   - 在 `applyToolsLimits` 中：
+     - `results.offloadThresholdBytes`：`0` 直接放行（关闭外置）；非 0 用 `limitRange` 范围 `[MIN_RESULT_OFFLOAD_THRESHOLD, MAX_RESULT_OFFLOAD_THRESHOLD]`（如可信层 `512` 保持 `512`；`100` 收敛为 `256` 并告警；未信任层越界则忽略并回退默认）；
+     - `results.previewBytes`：用 `limitRange` 范围 `[MIN_RESULT_PREVIEW_BYTES, MAX_RESULT_PREVIEW_BYTES]`；与阈值的关系校验放在 Resolve 阶段（按第 3 条规则）。
    - 同步导出新增 `Resolved*` 类型（`src/config/index.ts` 与 `src/index.ts`）。
-5. `config.example.yaml`：追加 4.2 的示例片段（注释说明默认值与关闭方式）。
+5. `.harness/config.example.yaml`：追加 4.2 的示例片段（注释说明默认值与关闭方式）。
 
 ---
 
@@ -333,12 +352,12 @@ interface OpenAIStreamChunk {
 
 在 OpenAI 兼容流循环结束后判定：
 
-- 维护 `finishReason: string | null`（既有）与 `producedOutput = textCount > 0 || pendingCalls.size > 0`（`textCount` 在每次 `text_delta` 产出时自增）。
+- 维护 `finishReason: string | null`（既有）与 `producedOutput = textCount > 0 || pendingCalls.size > 0`（`textCount` 在每次 `text_delta` 产出时自增；**思考事件 `reasoning_delta` 不计入 `producedOutput`**）。
 - 若 `finishReason === null` 且 `!producedOutput`：
   - 不产出 `finish` 事件；
   - 抛 `new ProviderError('Model stream ended without finish_reason and produced no output', { code: 'PROVIDER_STREAM_INCOMPLETE' })`。
 - 若 `finishReason === null` 且 `producedOutput`：保持现状，`finish` 映射为 `stop`。
-- Anthropic 流同理：若未收到 `stop_reason` 且未产出任何文本/工具调用/思考以外的有效输出，抛 `ProviderError(code: 'PROVIDER_STREAM_INCOMPLETE')`；有文本产出则维持现状。
+- Anthropic 流同理：**思考不计入有效输出**（与 OpenAI 侧 `producedOutput` 口径一致）；若未收到 `stop_reason` 且无任何正文文本、无工具调用，则抛 `ProviderError(code: 'PROVIDER_STREAM_INCOMPLETE')`；有正文或工具调用产出但无 `stop_reason` 时维持现状（`finish` 映射为 `stop`）。
 
 > 说明：vllm-mlx 的 `_disconnect_guard` 无 chunk 超时会静默 `break` 并补 `[DONE]`，此规则用于把该场景转成显式错误，避免再次出现「空回复 + completed」。
 
@@ -360,10 +379,10 @@ interface StepOutput {
 ```
 
 - 消费 Provider 事件时：
-  - `reasoning_delta`：首次收到时记录 `thinkingStartedAt = now()`；`thinkingText += event.text`；`yield { type: 'reasoning_delta', text: event.text }`；
+  - `reasoning_delta`：首次收到时记录 `thinkingStartedAt = now()`；每次收到都更新 `thinkingEndedAt = now()`；`thinkingText += event.text`；`yield { type: 'reasoning_delta', text: event.text }`；
   - `text_delta` / `tool_call` / `usage` 逻辑不变；
   - `finish`：记录 `finishReason = event.reason`（当前实现忽略该事件，需要改为保存）。
-- `thinkingDurationMs = thinkingStartedAt === undefined ? 0 : Math.max(0, Math.round(now() - thinkingStartedAt))`，`now` 默认 `Date.now`，可在 `AgentOptions` 注入 `now?: () => number` 以便测试确定性。
+- 计时口径：在**最后一个 `reasoning_delta`** 处停表——`thinkingDurationMs = thinkingStartedAt === undefined ? 0 : Math.max(0, Math.round((thinkingEndedAt ?? thinkingStartedAt) - thinkingStartedAt))`，只覆盖推理阶段，不把随后的正文生成时间算入（避免 7.5 中动态行与摘要耗时不符的现象）；`now` 默认 `Date.now`，可在 `AgentOptions` 注入 `now?: () => number` 以便测试确定性。
 - `thinkingText === ''` 时不产生 thinking 记录。
 
 #### 5.2.2 写入思考记录（`AgentRuntime.run` 循环内）
@@ -371,10 +390,11 @@ interface StepOutput {
 在 `streamModelTurn` 返回后、构造并写入 assistant 消息之前：
 
 1. 若 `thinkingText !== ''` 且 `this.thinkingPersist` 为 true：
-   - 按 `this.thinkingMaxBytes` 截断：`Buffer.byteLength(thinkingText, 'utf8') > maxBytes` 时，用 UTF-8 安全前缀截断（实现 `sliceUtf8Prefix`，见 5.5.4）取前 `maxBytes` 字节对应文本，`truncated = true`；否则原样，`truncated` 省略；
+   - 按 `this.thinkingMaxBytes` 截断：`Buffer.byteLength(thinkingText, 'utf8') > maxBytes` 时，用 UTF-8 安全前缀截断（实现 `sliceUtf8Prefix`，见 5.5.3）取前 `maxBytes` 字节对应文本，`truncated = true`；否则原样，`truncated` 省略；
    - 调用 `this.session.appendThinking({ runId, step, durationMs, text, ...(truncated ? { truncated: true } : {}) })`；
    - `runId` 使用本轮 `run_start` 生成的 UUID（现有 `run()` 内局部变量，需提升为可复用变量）。
 2. `thinkingPersist === false` 时不调用 `appendThinking`；当前进程内 `/thinking` 的查看由 CLI 侧通过事件流缓存实现（见 5.3.3 的 `onThinkingComplete` 回调），Agent 侧不新增额外公开接口。
+3. **异常路径同样落盘**：`run()` 把本 step 的模型调用包装为 `try/catch/finally`，并把 `thinkingText` / `thinkingStartedAt` / `thinkingEndedAt` 放在 `run()` 拥有的可变状态对象中（由 `streamModelTurn` 在产出 `reasoning_delta` 时更新，不依赖正常返回值）。当 Provider 抛错（包括 `PROVIDER_STREAM_INCOMPLETE`、流解析错误、网络错误；Abort 取消同样适用）时，在 `finally` 中、异常继续向上抛出前，若 `thinkingText !== ''` 且 `persist` 为 true，仍按第 1 条规则补写 thinking 记录（`durationMs` 按最后收到的 `reasoning_delta` 计算）。这样 300s 无 chunk 静默 `[DONE]` 等最需要复盘的场景不会丢失思考；代价是会话文件可能出现「只有 `thinking` 记录、没有对应 assistant 消息」的条目，回放与 `repairToolUsePairs` 均不受影响（`thinking` 不进入 `messages`，见 10.1 第 10 条）。
 
 注意：即使本 step 最终走 `empty_output`（见 5.4.2），只要产生了 `thinkingText` 且 `persist` 为 true，思考记录仍要写入，便于事故复盘；但不写 assistant 消息。
 
@@ -406,27 +426,37 @@ step_start → (reasoning_delta × N) → (text_delta × M / tool_start+tool_end
 
 - 在 `src/cli.ts` 格式化区新增 `formatCharCount(count: number): string`：右对齐无要求，按 3 位分组插入英文逗号（如 `1234 → "1,234"`），纯手工实现、不依赖 `toLocaleString`，便于测试确定性。
 - 字数统计：按 Unicode 码点计数。增量维护 `thinkingChars += [...delta].length`（对每个 delta 计算，避免整段重数）。
-- 动态行文本：`… 思考中 ${formatCharCount(chars)} 字 · ${formatDuration(elapsedMs)}`，用 `this.writer.columns` + 现有 `truncateByWidth` 截断，刷新间隔与清理时序复用 `StatusLine` 的 `STATUS_LINE_INTERVAL_MS` 语义（建议抽公共基类或复用同一套 hideCursor/showCursor 与 `\r\x1b[2K` 清理序列，避免与工具状态行互相覆盖；两者生命周期天然互斥：模型思考只发生在工具执行之前）。
+- 动态行文本：`… 思考中 ${formatCharCount(chars)} 字 · ${formatDuration(elapsedMs)}`，用 `this.writer.columns` + 现有 `truncateByWidth` 截断，刷新间隔与清理时序复用 `StatusLine` 的 `STATUS_LINE_INTERVAL_MS` 语义（建议抽公共基类或复用同一套 hideCursor/showCursor 与 `\r\x1b[2K` 清理序列）。**思考展示必须在 `text_delta` 与 `tool_start` 之前收尾**（见 5.3.3）：否则 `StatusLine.start()` 会与思考动态行争抢同一行，dim 样式也会泄漏到工具调用块。
+- 耗时展示统一复用既有 `formatDuration`（`src/cli.ts:295`：`<60s` 输出 `12.3s`，`≥60s` 输出 `1m18s` 且秒向下取整），不得在思考展示中另写中文单位格式；第 7 章示例与该格式一致。
+- 计数口径说明（有意设计）：展示层「字数」按 Unicode 码点统计（面向阅读体验）；持久化截断按 UTF-8 字节 `maxBytes`（面向磁盘预算），两者口径不同、互不换算。
 
 #### 5.3.3 `streamTurn` 展示状态机
 
-`StreamTurnOptions` 增加 `thinkingShow?: 'off' | 'summary' | 'full'`（默认 `'summary'`，由 `main` 从 `config.agent.thinking.show` 经 `runRepl` 透传）。
+`StreamTurnOptions` 增加：
+
+- `thinkingShow?: 'off' | 'summary' | 'full'`（默认 `'summary'`）；
+- `thinkingPersist?: boolean`（默认 `true`，用于摘要行文案区分「/thinking 查看全文」与「未持久化」）；
+- `thinkingMaxBytes?: number`（默认 `262144`，用于回调记录按与 Agent 相同的 `sliceUtf8Prefix` 截断并计算 `truncated`；`sliceUtf8Prefix` 从 `src/tools/result-store.ts` 导入纯函数，CLI → tools 方向不产生反向依赖）；
+- `onThinkingComplete?: (record: { step: number; text: string; durationMs: number; truncated: boolean }) => void`（**与 `show` 档位解耦**：只要本 step 收到过至少一个 `reasoning_delta`，无论 `off` / `summary` / `full`，都在 step 收尾时回调一次；无思考的 step 不回调）。
+
+以上选项由 `main` 从 `config.agent.thinking` 取值，经扩展后的 `RunReplOptions` 透传到 `streamTurn`（见 5.3.5）。
 
 处理事件：
 
-- `step_start`：复位 step 内思考状态（`active=false`、`fullStarted=false`）。
-- `reasoning_delta`：
-  - `off`：忽略；
+- `step_start`：复位 step 内思考状态（`active=false`、`fullStarted=false`、`chars=0`、文本缓冲清空、`hadThinking=false`）。
+- `reasoning_delta`：任何档位都先更新内部累积状态（`hadThinking=true`、码点数、文本缓冲）；展示行为按档位：
+  - `off`：不展示任何内容，但仍维护状态以保证收尾时触发 `onThinkingComplete`；
   - `summary`：TTY 下首次触发 `ThinkingLine.start(now)`，后续只累加码点数；非 TTY 只累加；
   - `full`：首次收到时写 `── 思考 ──\n` + `\x1b[2m`（非 TTY 不写 ANSI）；随后写 `escapeControlChars(text)`；记录已写字节以判断结尾换行。
 - `text_delta`：若当前处于思考展示（`summary` 动态行活跃或 `full` 未结束），先收尾思考展示（清动态行 / 补 `\x1b[0m` 与换行 / 写 `── /思考 ──\n`），再写正文。避免 dim 样式泄漏到正文。
-- `step_end` / `run_end`：若思考展示仍活跃则收尾；`summary` 输出结束摘要行（仅当本 step 有过思考）。摘要行格式：
+- `tool_start`：与 `text_delta` 执行**完全相同**的思考收尾（清动态行 / 补 `\x1b[0m` 与换行 / 写 `── /思考 ──\n`），之后才允许 `StatusLine.start()` 接管同一行。5.2.3 明确支持 `reasoning_delta → tool_start` 的无正文路径，不在此收尾会导致动态行争抢与 dim 泄漏到工具调用块。
+- `step_end` / `run_end`：若思考展示仍活跃则收尾；`summary` 输出结束摘要行（仅当本 step 有过思考）；若本 step `hadThinking`，无论 `show` 档位，均触发一次 `onThinkingComplete` 回调（回调文本先按 `thinkingMaxBytes` 用 `sliceUtf8Prefix` 截断，超出时 `truncated: true`；`durationMs` 使用 `reasoning_delta` 最后一次到达时间与首次到达时间之差）。摘要行格式：
   - 有持久化：`[思考] ${chars} 字 / ${duration}（/thinking 查看全文）`
-  - 无持久化（需 CLI 知道 `persist`，由 `main` 一并透传 `thinkingPersist?: boolean`，默认 true）：`[思考] ${chars} 字 / ${duration}（未持久化）`
-- 异常 / 取消（catch 分支）：`finally` 中必须先恢复 ANSI（`\x1b[0m`）并清理动态行/光标，再输出 `[error] ...`；禁止让终端停留在 dim 或隐藏光标状态。
+  - 无持久化（由 `thinkingPersist` 决定）：`[思考] ${chars} 字 / ${duration}（未持久化）`
+- 异常 / 取消（catch 分支）：`finally` 中必须先恢复 ANSI（`\x1b[0m`）并清理动态行/光标，再输出 `[error] ...`；禁止让终端停留在 dim 或隐藏光标状态。若异常前本 step 已有思考，仍先触发 `onThinkingComplete` 再抛错。
 - 思考全文超过终端缓冲不截断（由终端 scrollback 承担）；动态行只在 `summary` 模式生效。
 
-CLI 缓存（供 `/thinking` 使用）：**不使用模块级或全局可变状态**。`runRepl` 维护 `let lastThinking: { step: number; text: string; durationMs: number; truncated: boolean } | undefined`，通过 `StreamTurnOptions.onThinkingComplete?: (record: { step: number; text: string; durationMs: number; truncated: boolean }) => void` 回调接收每个 step 的最终思考（`streamTurn` 在该 step 思考展示收尾时回调一次；无思考的 step 不回调）。`/thinking` 读取优先级：
+CLI 缓存（供 `/thinking` 使用）：**不使用模块级或全局可变状态**。`runRepl` 维护 `let lastThinking: { step: number; text: string; durationMs: number; truncated: boolean } | undefined`，通过 `StreamTurnOptions.onThinkingComplete` 回调更新（每次回调覆盖为最近一个有思考的 step；触发条件与 `show` 档位解耦，见上）。回调记录中的 `truncated` 与截断文本由 `streamTurn` 依据 `thinkingMaxBytes` 自行计算（与 Agent 持久化规则一致），不依赖 Agent 额外事件。`/thinking` 读取优先级：
 
 1. `agent.session.thinking` 的最后一条（若存在）；
 2. 否则使用 `lastThinking` 回调缓存（覆盖 `persist: false` 的场景）；
@@ -447,9 +477,12 @@ CLI 缓存（供 `/thinking` 使用）：**不使用模块级或全局可变状�
 - 若记录的 `text` 为空字符串按无记录处理。
 - `/clear` 后 `session.thinking` 为空，`lastThinking` 同步清空（否则会展示已清空会话的旧思考）。
 
-#### 5.3.5 REPL 提示文案
+#### 5.3.5 REPL 选项透传与提示文案
 
-交互模式首行提示更新为：`输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考，行尾加 \ 可续行`；非交互模式为 `输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考`。对应同步更新 `test/cli.test.ts` 中断言提示文案的用例。
+- `RunReplOptions` 增加 `thinkingShow?: 'off' | 'summary' | 'full'`、`thinkingPersist?: boolean`、`thinkingMaxBytes?: number`；`runRepl` 调用 `streamTurn(agent, line, writers, controller.signal, { thinkingShow, thinkingPersist, thinkingMaxBytes, onThinkingComplete })`（当前调用点 `src/cli.ts:1007` 不带 options，需要同步修改）；`onThinkingComplete` 把记录写入 `runRepl` 维护的 `lastThinking`。
+- `main()` 从 `config.agent.thinking` 取值传入 `runRepl`：`thinkingShow: config.agent.thinking.show`、`thinkingPersist: config.agent.thinking.persist`、`thinkingMaxBytes: config.agent.thinking.maxBytes`。
+- `runRepl` 的 `/clear` 分支在 `agent.session.clear()` 后同时置 `lastThinking = undefined`。
+- 提示文案生成抽成可导出的纯函数：`export function buildReplHints(interactive: boolean): string`，`main()` 调用它替代内联拼接。交互模式返回 `输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考，行尾加 \ 可续行`；非交互模式返回 `输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考`。`test/cli.test.ts` 目前没有任何提示文案断言（`replHints` 仅存在于未导出的 `main()` 中），因此本次为**新增** `buildReplHints` 两个分支的用例，而不是更新既有断言。
 
 ### 5.4 S2：max_tokens、空输出与续写
 
@@ -460,7 +493,20 @@ CLI 缓存（供 `/thinking` 使用）：**不使用模块级或全局可变状�
 - `OpenAICompatibleProviderOptions` 增加 `extraBody?: Record<string, unknown>`；`buildRequestBody` 合并顺序：
   1. 先写入 `extraBody` 的所有顶层键；
   2. 再写入引擎生成的核心字段（`model`、`messages`、`stream`、`stream_options`、`tools`、`max_tokens`/`max_completion_tokens`、`temperature`），保证核心字段不会被覆盖（配置校验已拒绝保留键，这里是第二道防线）。
-- `src/providers/registry.ts` 的 `commonOptions` 透传 `extraBody` 给 OpenAI 兼容 Provider；Anthropic 工厂忽略（配置阶段已拒绝）。
+- `src/providers/registry.ts`：`commonOptions(model, deps)` 被 openai-compatible 与 anthropic 两个工厂共用，**不得**把 `extraBody` 放进 `commonOptions`（对象变量传参不做多余属性检查，会静默传入 Anthropic 工厂）。只在 openai-compatible 的 `create` 中展开：
+
+```ts
+registry.register('openai-compatible', {
+  create: (model, deps) =>
+    new OpenAICompatibleProvider({
+      ...commonOptions(model, deps),
+      ...(model.maxTokensField !== undefined ? { maxTokensField: model.maxTokensField } : {}),
+      ...(model.extraBody !== undefined ? { extraBody: model.extraBody } : {}),
+    }),
+});
+```
+
+  `commonOptions` 保持 provider 无关；Anthropic 工厂不接收 `extraBody`（配置阶段已对非 openai-compatible 模型拒绝该字段）。
 
 #### 5.4.2 Agent 决策表
 
@@ -523,17 +569,19 @@ rawContent = stringifyToolOutput(output)
 
 ```ts
 resultOffload?: {
-  /** 外置目录绝对路径（必须已解析且在 projectRoot 内） */
+  /** 外置目录绝对路径（配置阶段已解析并校验位于 projectRoot 内） */
   dir: string;
   /** UTF-8 字节阈值；0 表示关闭 */
   thresholdBytes: number;
   previewBytes: number;
+  /** 配置解析出的项目根目录，运行期 realpath 围栏复核使用（与 OffloadOptions.projectRoot 对应） */
+  projectRoot: string;
   /** 失败降级时的告警输出，默认 console.warn */
   warn?: (message: string) => void;
 };
 ```
 
-`src/runtime/bootstrap.ts` 在 `createAgent` 时由 `config.tools.results` 组装传入；`storage: memory` 的会话同样应用（内存会话 messages 里的 stub 同样利于压缩后续请求体积，且文件已落盘）。
+`src/runtime/bootstrap.ts` 在 `createAgent` 时由 `config.tools.results` 与 `config.projectRoot` 组装传入（`dir`、`thresholdBytes`、`previewBytes`、`projectRoot` 一一对应 `OffloadOptions` 同名字段）；`storage: memory` 的会话同样应用（内存会话 messages 里的 stub 同样利于压缩后续请求体积，且文件已落盘）。
 
 #### 5.5.2 外置算法（新增模块 `src/tools/result-store.ts`）
 
@@ -563,10 +611,10 @@ export function sliceUtf8Prefix(buffer: Buffer, maxBytes: number): Buffer;
 1. `bytes = Buffer.byteLength(content, 'utf8')`；若 `options.thresholdBytes <= 0 || bytes <= options.thresholdBytes` → 返回 `{ content, offloaded: false }`（等于阈值不外置）。
 2. 计算 `sha256 = createHash('sha256').update(content, 'utf8').digest('hex')`；`filePath = path.join(options.dir, `${sha256}.txt`)`。
 3. 目录与路径安全：
-   - 校验 `options.dir` 位于 `options.projectRoot` 内（与 memory store 相同做法：`resolveRealPath` 比较；`dir` 不存在时先校验其最近存在的祖先在根内，再 `mkdirSync(dir, { recursive: true, mode: 0o700 })`，创建后再次按 realpath 校验）；
-   - 若目标文件已存在：`lstatSync` 检查必须是普通文件（非符号链接、非目录），是则直接复用（内容寻址天然幂等）；
+   - **独立实现围栏，不依赖配置层**：`src/config/validate.ts` 的 `resolveRealPath` 是私有函数，且依赖方向为 `config → tools`，`src/tools/` 不能反向依赖 `src/config/`（违反 AGENT.md §4）。因此在本模块内独立实现 realpath 围栏判定（私有函数，例如 `isPathInsideRoot` / `resolveRealDir`），与配置层 `inspectResultDir` 各自实现、由共享 fixture 对齐三态判定（参照 AGENT.md §4.10 memory 的 `inspectMemoryPath` / `inspectMemoryDir` 先例）。校验 `options.dir` 位于 `options.projectRoot` 内（`dir` 不存在时先校验其最近存在的祖先在根内），再 `mkdirSync(dir, { recursive: true, mode: 0o700 })`，创建后再次按 realpath 校验；配置层负责启动期报错，运行层复核防止检查后目录被替换为符号链接；
+   - 若目标文件已存在：`lstatSync` 检查必须是普通文件（非符号链接、非目录），并读取该文件校验 `size === bytes` 且重算 `sha256` 与文件名一致；两项都匹配才复用以保持内容寻址幂等。残留文件被手工改写、截断或 0 字节导致任一不匹配时，不删除该文件，按步骤 6 降级并告警；
    - 写入使用 POSIX 安全模式：`openSync(filePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`（`O_NOFOLLOW` 与 `O_EXCL` 同用；Windows 下 `O_NOFOLLOW` 不存在时按平台省略，保持 `O_EXCL`）；写入前后用同一 fd `fstatSync` 确认是普通文件，`writeSync` 一次性写入 `Buffer.from(content, 'utf8')`，`fsyncSync` 后关闭；
-   - `EEXIST`：说明并发或已有同名文件，回到「已存在则 lstat 校验后复用」分支；若 `lstat` 发现符号链接/目录/非常规文件 → 走步骤 6 降级。
+   - `EEXIST`：说明并发或已有同名文件，回到「已存在则 lstat + 大小/哈希校验后复用」分支；若 `lstat` 发现符号链接/目录/非常规文件，或大小/哈希校验不一致 → 走步骤 6 降级。
 4. 构造预览：`previewBuf = sliceUtf8Prefix(Buffer.from(content, 'utf8').subarray(0, options.previewBytes), options.previewBytes)`；若预览中最后一个 `\n` 的位置 ≥ `previewBuf.length / 2`，截到该换行（不含换行）；再对尾部做 UTF-8 边界回退。`preview = previewBuf.toString('utf8')`；`previewBytesActual = previewBuf.length`。
 5. 生成 stub（严格按 3.4 模板）：
 
@@ -584,7 +632,7 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 ```
 
    返回 `{ content: body, offloaded: true, filePath, bytes }`。
-6. 失败降级：任何文件系统错误（权限、磁盘、路径越界、符号链接冲突等）不抛出，调用 `options.warn?.('工具结果外置失败，已回退为原样返回：<message>')`，返回 `{ content, offloaded: false }`。
+6. 失败降级：任何文件系统错误（权限、磁盘、路径越界、符号链接冲突等）或已存在文件的类型/大小/哈希校验失败不抛出，调用 `options.warn?.('工具结果外置失败，已回退为原样返回：<message>')`，返回 `{ content, offloaded: false }`。
 
 #### 5.5.3 `sliceUtf8Prefix` 规则
 
@@ -631,30 +679,31 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 | `src/types.ts` | S1/S2 | `ProviderEvent` 增 `reasoning_delta`；`AgentEvent` 增 `reasoning_delta`；`run_end.reason` 增 `max_tokens` / `empty_output` |
 | `src/providers/openai-compatible.ts` | S1/S2 | 解析 `reasoning_content` / `reasoning`；不完整流检测；`extraBody` 支持 |
 | `src/providers/anthropic.ts` | S1/S2 | `thinking_delta` → `reasoning_delta`；不完整流检测 |
-| `src/providers/registry.ts` | S2 | 透传 `extraBody` 给 OpenAI 兼容工厂 |
-| `src/session/types.ts` | S1 | `ThinkingRecord`、`Session.thinking`、`Session.appendThinking` |
+| `src/providers/registry.ts` | S2 | 仅在 openai-compatible 工厂 `create` 中展开 `extraBody`；`commonOptions` 保持 provider 无关（不向 Anthropic 工厂传递） |
+| `src/session/types.ts` | S1 | `ThinkingRecord`、`Session.thinking`、`Session.appendThinking`（破坏性公共 API 变更，随 v0.7.0 并在 AGENT.md 标注） |
 | `src/session/memory.ts` | S1 | 实现 `thinking` 列表与 `appendThinking`；`clear` 同步清空 |
 | `src/session/file.ts` | S1 | 追加/回放 `type: "thinking"` 记录；校验与告警；`clear` 语义 |
 | `src/agent.ts` | S1/S2/S3 | 转发思考事件、写思考记录；捕获 finish reason；`empty_output` / 续写；工具结果外置钩子；新增 AgentOptions 字段 |
-| `src/tools/result-store.ts`（新增） | S3 | `offloadToolResult`、`sliceUtf8Prefix`、安全写盘与降级 |
-| `src/cli.ts` | S1/S2 | `formatCharCount`；思考三档展示与动态行收尾；`/thinking`；`run_end` 新提示；提示文案 |
+| `src/tools/result-store.ts`（新增） | S3 | `offloadToolResult`、`sliceUtf8Prefix`、独立 realpath 围栏、安全写盘（大小/哈希复核）与降级 |
+| `src/cli.ts` | S1/S2 | `formatCharCount`；思考三档展示与 `text_delta` / `tool_start` 收尾、`show: off` 仍回调；`onThinkingComplete` 缓存；`buildReplHints` 纯函数；扩展 `RunReplOptions` 并让 `runRepl` / `main` 透传 `thinkingShow/Persist/MaxBytes`；`/thinking`；`run_end` 新提示 |
 | `src/config/types.ts` | S1/S2/S3 | 新增配置类型与 Resolved 类型 |
 | `src/config/normalize.ts` | S1/S2/S3 | 新增键列表与 schema |
-| `src/config/validate.ts` | S1/S2/S3 | 默认值、关系校验、`extraBody` 保留字段与 provider 限制、`dir` 围栏 |
-| `src/config/index.ts` | S1/S2/S3 | 新增上限常量；`applyAgentLimits` / `applyToolsLimits` 扩展；导出类型 |
-| `src/runtime/bootstrap.ts` | S1/S2/S3 | 向 Agent 传 thinking / continuation / resultOffload 配置 |
+| `src/config/validate.ts` | S1/S2/S3 | `resolveConfig()` 内联 agent 解析处补齐 `thinking` / `continuation` 默认值；`extraBody` 保留字段与 provider 限制；`resolveTools` 补 `results` 默认值与 `previewBytes` 关系校验、独立 `inspectResultDir` 围栏 |
+| `src/config/index.ts` | S1/S2/S3 | 新增范围常量与 `limitRange` 区间收敛辅助（既有 `limitValue` 不动）；`applyAgentLimits` / `applyToolsLimits` 扩展；导出类型 |
+| `src/runtime/bootstrap.ts` | S1/S2/S3 | 向 Agent 传 thinking / continuation 配置；`resultOffload` 传入 `dir` / `thresholdBytes` / `previewBytes` / `projectRoot` |
 | `src/index.ts` | S1/S2/S3 | 导出新类型（`ThinkingRecord`、相关 Resolved 类型）与 `offloadToolResult`（按需） |
-| `packages/contract/src/events.ts` | S1/S2 | 增 `thinking_delta` 事件类型与 payload `{ text: string }`；`run_end.reason` 扩展 `max_tokens` / `empty_output` |
-| `packages/contract/src/validate.ts` | S1/S2 | 校验 `thinking_delta` payload 与新的 `run_end.reason` |
-| `server/src/app.ts` | S1/S2 | `mapAgentEvent` 增加 `reasoning_delta → thinking_delta` 分支；`mapAgentEvent` 返回类型不再缺少分支；run 状态记录兼容新 `run_end.reason` |
-| `server/src/ops/metrics.ts` | S2 | 检查 `run_end.reason` 统计分组，纳入新 reason（如仅按成功/失败归类，明确 `max_tokens`/`empty_output` 的归类） |
-| `server/test/runs.test.ts`、`packages/contract/test/contract.test.ts` | S1/S2 | 新增事件映射与契约校验用例 |
-| `web/src/types.ts`、`web/src/api/sse.ts` | S1 | 同步事件联合类型；解析 `thinking_delta` 不抛错 |
-| `web/src/App.tsx`、`web/src/components/MessageList.tsx` | S1（最小） | 处理 `thinking_delta`：最小实现为累积到当前 run 的思考缓冲并忽略渲染；推荐可选实现为折叠区（`<details>`）展示 |
-| `config.example.yaml` | S1/S2/S3 | 追加示例配置段 |
+| `AGENT.md` | S1/S2/S3 | 按 §3 DoD 同步 §4.4 Session（新成员与破坏性变更）、§4.5 Agent 与事件（`reasoning_delta`、`run_end` 新 reason）、§4.7 CLI（三档展示与 `/thinking`）、目录结构新增 `src/tools/result-store.ts` |
+| `packages/contract/src/events.ts` | S1/S2 | `CONTRACT_VERSION` 1→2；增 `thinking_delta` 事件类型与 payload `{ text: string }`；`run_end.reason` 扩展 `max_tokens` / `empty_output` |
+| `packages/contract/src/validate.ts` | S1/S2 | 校验 `thinking_delta` payload 与新的 `run_end.reason`；版本断言更新为 2 |
+| `server/src/app.ts` | S1/S2 | `mapAgentEvent` 增加 `reasoning_delta → thinking_delta` 分支；扩展 `finishedReason` 窄联合类型（`src/app.ts:564`）为 `'completed' \| 'max_steps' \| 'max_tokens' \| 'empty_output' \| 'error' \| 'cancelled'`，`event.reason` 直接透传，落日志（`:685`）记录真实 `reason` |
+| `server/src/ops/metrics.ts` | S2 | **必改**：`render()` 的固定数组（`src/ops/metrics.ts:100`）追加 `'max_tokens'`、`'empty_output'`，两个新 reason **各自独立成桶**（不并入 `completed` 或 `error`）；同步指标测试 |
+| `server/test/runs.test.ts`、`packages/contract/test/contract.test.ts`、server 指标测试 | S1/S2 | 新增事件映射、契约版本 2、新 reason 与新指标桶用例 |
+| `web/src/types.ts`、`web/src/api/sse.ts`、`web/test/*` | S1/S2 | 同步事件联合类型与版本 2；`dispatch()` 前向兼容：未知事件类型忽略并继续（不抛 `ProtocolError`、不终止流），未知 `run_end.reason` 仍置 `terminal`；补兼容用例 |
+| `web/src/App.tsx`、`web/src/components/MessageList.tsx` | S1（最小） | 忽略 `thinking_delta` 或累积到当前 run 思考缓冲，不参与正文渲染且不崩溃；折叠区渲染可选 |
+| `.harness/config.example.yaml` | S1/S2/S3 | 追加示例配置段 |
 | `.gitignore` | S3 | 追加 `.harness/results/` |
 | `test/agent.test.ts`、`test/cli.test.ts`、`test/session.test.ts`、`test/config.test.ts`、`test/providers/*.test.ts` | S1/S2 | 扩充既有用例（见第 8 章） |
-| `test/tools/result-store.test.ts`（新增） | S3 | 外置逻辑单测 |
+| `test/tools/result-store.test.ts`（新增） | S3 | 外置逻辑单测；与 config 层目录围栏共享 fixture 对齐三态判定 |
 
 ### 6.1 不改动范围
 
@@ -670,15 +719,15 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 
 ```text
 ── Step 4 ──
-[4] run_shell 完成 1.2秒
+[4] run_shell 完成 1.2s
     curl -s -X POST https://i.weread.qq.com/api/agent/gateway ...
     → {"readTimes":{"1796054400":4617,...
-… 思考中 2,140 字 · 18.2秒
-[思考] 12,480 字 / 1分18.4秒（/thinking 查看全文）
+… 思考中 2,140 字 · 18.2s
+[思考] 12,480 字 / 1m18s（/thinking 查看全文）
 昨天（2026-12-30）你共阅读 58 分钟，主要读了《……》。
 ```
 
-（动态行在 TTY 中被清除，仅留下 `[思考] …` 摘要行；答案随后出现在 stdout。）
+（动态行在 TTY 中被清除，仅留下 `[思考] …` 摘要行；上面的 `思考中` 行为思考中途快照，结束时以摘要行的最终字数与耗时为准；答案随后出现在 stdout。）
 
 ### 7.2 S1：TTY + `show: full`
 
@@ -700,7 +749,7 @@ $ harness < input.txt
 # stderr：
 ── Step 4 ──
 ...
-[思考] 12,480 字 / 1分18.4秒（未持久化）
+[思考] 12,480 字 / 1m18s（未持久化）
 ```
 
 （stdout 无任何思考内容，可安全重定向。）
@@ -709,7 +758,7 @@ $ harness < input.txt
 
 ```text
 > /thinking
-── 思考（Step 4 · 12,480 字 · 1分18.4秒）──
+── 思考（Step 4 · 12,480 字 · 1m18s）──
 用户问的是"昨天"，今天是 2026-12-31，所以昨天是 2026-12-30……
 ── /思考 ──
 ```
@@ -718,8 +767,8 @@ $ harness < input.txt
 
 ```text
 ── Step 4 ──
-… 思考中 26,900 字 · 8分42.1秒
-[思考] 32,768 字 / 8分44.0秒（/thinking 查看全文）
+… 思考中 32,768 字 · 8m44s
+[思考] 32,768 字 / 8m44s（/thinking 查看全文）
 [agent] 模型未产生正文就结束了（可能思考耗尽 maxTokens 或服务端超时）；空回复未写入会话
 ```
 
@@ -739,7 +788,7 @@ $ harness < input.txt
 CLI 调用块：
 
 ```text
-[4] run_shell 完成 1.3秒
+[4] run_shell 完成 1.3s
     curl -s -X POST https://i.weread.qq.com/api/agent/gateway ...
     → [tool result stored: 21621 bytes]
 ```
@@ -769,7 +818,7 @@ preview (first 4096 bytes):
 5. 流只有 `[DONE]`、无 `finish_reason`、无输出 → 抛 `ProviderError.code === 'PROVIDER_STREAM_INCOMPLETE'`。
 6. 流有正文、无 `finish_reason` → 维持 `stop`，不抛错。
 7. `extraBody` 合并：顶层自定义键出现在请求体；核心字段（`model`/`messages`/`stream`/`max_tokens`）不被覆盖。
-8. Anthropic `thinking_delta` → `reasoning_delta`；`signature_delta` 被忽略；`redacted_thinking` 不报错。
+8. Anthropic `thinking_delta` → `reasoning_delta`；`signature_delta` 被忽略；`redacted_thinking` 不报错；无 `stop_reason` 且仅有思考（无正文、无工具调用）→ 抛 `PROVIDER_STREAM_INCOMPLETE`（思考不计入有效输出）。
 
 ### 8.2 Agent（`test/agent.test.ts`）
 
@@ -784,6 +833,8 @@ preview (first 4096 bytes):
 9. 工具结果外置：结果字节数 > 阈值时 `tool_end.result.content` 为 stub、会话中为 stub、磁盘文件内容等于原文；等于阈值时不外置；`thresholdBytes: 0` 关闭。
 10. 外置失败降级：注入不可写目录 / 目标为符号链接时返回原文并调用 `warn`，run 正常完成。
 11. 既有工具错误结果路径（未注册工具、参数校验失败）不经过外置。
+12. 思考耗时停表：假时钟在 reasoning 事件之后、text 事件之前推进，断言 `thinkingDurationMs` 只计算到最后一个 `reasoning_delta`，不包含正文生成时间。
+13. Provider 异常路径：流中途抛 `PROVIDER_STREAM_INCOMPLETE` 或解析错误时，已收到的思考仍写入 `session.thinking`（`persist: true`），异常继续向上抛出；`persist: false` 时不写入。
 
 ### 8.3 Session（`test/session.test.ts`）
 
@@ -794,39 +845,41 @@ preview (first 4096 bytes):
 
 ### 8.4 CLI（`test/cli.test.ts`）
 
-1. `show: off`：任何事件组合均不向 stderr/stdout 输出思考文本。
-2. `show: summary` + 假 TTY writer：动态行序列、结束清行、摘要行文本与 `formatCharCount` 结果符合预期（注入假时钟固定耗时）。
+1. `show: off`：任何事件组合均不向 stderr/stdout 输出思考展示文本，但仍触发 `onThinkingComplete` 回调（回调缓存可被 `/thinking` 使用）。
+2. `show: summary` + 假 TTY writer：动态行序列、结束清行、摘要行文本与 `formatCharCount` / `formatDuration` 结果符合预期（注入假时钟固定耗时）。
 3. `show: summary` + 非 TTY：无动态行无 ANSI，仅有摘要行。
 4. `show: full` + 假 TTY：`── 思考 ──` / dim 起止 / `── /思考 ──` 顺序与 ANSI 配对；思考未以换行结尾时仍正确补换行。
 5. `full` 中思考文本含 `\x1b[31m` 等控制字符：被转义不原样写入。
-6. 思考中途抛错 / Abort：ANSI 已恢复（输出包含 `\x1b[0m`）且先清动态行再输出 `[error]`。
-7. `reasoning_delta` 后紧跟 `text_delta`：思考收尾完成后再写正文，正文不带 dim 残留。
-8. `/thinking`：有记录时输出标题与全文；无记录输出 `暂无思考记录`；`persist: false` 时通过回调缓存仍可查看；`/clear` 后清空。
+6. 思考中途抛错 / Abort：ANSI 已恢复（输出包含 `\x1b[0m`）且先清动态行再输出 `[error]`；若异常前已有思考，`onThinkingComplete` 仍被调用一次。
+7. `reasoning_delta` 后紧跟 `text_delta` 或 `tool_start`：两种路径都先完成思考收尾（清动态行 / 恢复 ANSI / 写 `── /思考 ──`），再写正文或启动工具状态行，正文与工具块不带 dim 残留。
+8. `/thinking`：有记录时输出标题与全文；无记录输出 `暂无思考记录`；`persist: false` 时通过回调缓存仍可查看；思考文本超过 `thinkingMaxBytes` 时缓存按 UTF-8 前缀截断并带 `truncated: true`；`/clear` 后清空。
 9. `run_end` 新 reason 的 CLI 提示文案；`completed` / `max_steps` 行为回归。
-10. 新提示文案断言更新。
+10. 新增 `buildReplHints(interactive)` 两个分支的文案用例（`test/cli.test.ts` 原无提示文案断言，本次为新增用例）。
 
 ### 8.5 Config（`test/config.test.ts`）
 
-1. 新配置项默认值（`show=summary`、`persist=true`、`maxBytes=262144`、续写默认关闭且默认 `maxCount=2`、`offloadThresholdBytes=16384`、`previewBytes=4096`、`dir=<projectRoot>/.harness/results`）。
-2. 非法取值报错：`show: 'verbose'`、`previewBytes > offloadThresholdBytes`（阈值非 0）、`offloadThresholdBytes` 非 0 且 < 256、`extraBody` 含保留字段、`extraBody` 超 16KiB、anthropic 模型配置 `extraBody`、`tools.results.dir` 越出 projectRoot。
-3. 边界与收敛：`maxBytes` 越界时可信层截断告警 / 未信任层忽略告警；`continuation.maxCount` 收敛 `[1,5]`；`offloadThresholdBytes: 0` 合法且关闭外置。
+1. 新配置项默认值（`show=summary`、`persist=true`、`maxBytes=262144`、续写默认关闭且默认 `maxCount=2`、`offloadThresholdBytes=16384`、`previewBytes=4096`、`dir=<projectRoot>/.harness/results`）；`previewBytes` 缺省时的联动：仅配 `offloadThresholdBytes: 512` 时默认 `previewBytes=512`，阈值 `0` 时默认 `previewBytes=4096`。
+2. 非法取值报错：`show: 'verbose'`、显式 `previewBytes > offloadThresholdBytes`（阈值非 0）、`offloadThresholdBytes` 为负数/非整数、`previewBytes` 为 0/负数、`maxBytes` / `maxCount` 为非正整数、`extraBody` 含保留字段、`extraBody` 超 16KiB、anthropic 模型配置 `extraBody`、`tools.results.dir` 越出 projectRoot。
+3. 范围收敛与忽略（按 4.3 的 `limitRange` 语义）：`maxBytes` / `offloadThresholdBytes` / `previewBytes` 可信层越界收敛到边界并告警、未信任层越界忽略并回退默认；`continuation.maxCount` > 5 收敛为 5；`offloadThresholdBytes: 100` 可信层收敛为 256 并告警、未信任层忽略；`offloadThresholdBytes: 0` 合法且关闭外置。
 4. 未信任项目层：`tools.results` 被整段剥离并告警；项目层模型 `extraBody` 不生效。
 5. profile 层覆盖 `agent.thinking.show` / `agent.continuation.enabled` 生效。
 6. `tools.results.dir` 相对路径按 projectRoot 解析为绝对路径。
 
 ### 8.6 契约与服务端（`packages/contract/test/contract.test.ts`、`server/test/runs.test.ts`、`web/test/*`）
 
-1. `thinking_delta` 信封通过 `isRunEventEnvelope`；非法 payload（非字符串 text）被拒绝。
+1. `CONTRACT_VERSION` 为 2；`v: 2` 的 `thinking_delta` 信封通过 `isRunEventEnvelope`，`v: 1` 被拒；非法 payload（非字符串 text）被拒绝。
 2. `run_end` reason 为 `max_tokens` / `empty_output` 时校验通过；旧值仍通过；未知值拒绝。
-3. `mapAgentEvent` 对 `reasoning_delta` 产出 `thinking_delta` 信封；服务端转发流不中断。
-4. web 构建与单测通过（未知事件类型不抛错）。
+3. `mapAgentEvent` 对 `reasoning_delta` 产出 `thinking_delta` 信封；`finishedReason` 可接受并透传两个新 reason，落日志记录真实 `reason`；服务端转发流不中断。
+4. `metrics.render()` 输出包含 `max_tokens` 与 `empty_output` 两个独立桶（计数值分别正确，不合并进其他桶）。
+5. web 兼容用例：`dispatch()` 忽略未知事件类型且流不中断；未知 `run_end.reason` 仍置 `terminal = true`；非法 JSON / 版本不符 / 结构非法仍抛 `ProtocolError`；web 构建与既有单测通过。
 
 ### 8.7 外置模块单测（`test/tools/result-store.test.ts`）
 
 1. `sliceUtf8Prefix`：ASCII、2/3/4 字节边界、`maxBytes=0`、`buffer.length <= maxBytes`、不产生 U+FFFD。
-2. `offloadToolResult`：阈值边界（等于/大于）、sha256 文件名、重复调用复用同一文件、stub 格式逐字符断言、预览按换行对齐规则、`previewBytes` 与省略字节数一致性。
+2. `offloadToolResult`：阈值边界（等于/大于）、sha256 文件名、重复调用复用同一文件、stub 格式逐字符断言、预览按换行对齐规则、`previewBytesActual` 与省略字节数一致性；已有同名文件被截断/改写导致大小或哈希不匹配时降级并 `warn`。
 3. 符号链接目标 / 非常规文件存在时降级并告警。
 4. 目录不存在时自动创建且权限为 `0o700`，文件权限 `0o600`。
+5. 独立 realpath 围栏判定与配置层 `inspectResultDir` 使用共享 fixture（根目录内、根目录外、符号链接逃逸三态）得到一致结论；`result-store.ts` 不导入 `src/config/*`（可静态检查或依赖方向测试）。
 
 ---
 
@@ -839,14 +892,15 @@ preview (first 4096 bytes):
 | 步骤 | 操作 | 完成标志 / 验收 |
 | --- | --- | --- |
 | 1.1 | 修改 `src/types.ts` 事件类型；同步更新所有 exhaustive switch 的编译报错位置（`src/agent.ts`、`src/cli.ts`、`server/src/app.ts`） | `pnpm typecheck` 通过 |
-| 1.2 | 扩展 `src/session/types.ts`、`memory.ts`、`file.ts`：`ThinkingRecord`、`appendThinking`、`thinking` 回放与 `clear` | 8.3 用例通过 |
-| 1.3 | 扩展 Provider 解析思考字段（`openai-compatible.ts`、`anthropic.ts`） | 8.1 的 1–4、8 用例通过 |
-| 1.4 | 扩展 `AgentRuntime`：转发 `reasoning_delta`、记录 `thinking`、支持 `AgentOptions` 的 thinking 配置与 `now` 注入 | 8.2 的 1–3 用例通过；原有 Agent 用例全绿 |
-| 1.5 | 扩展配置 `agent.thinking` 与 `applyAgentLimits` | 8.5 中与 thinking 相关用例通过 |
-| 1.6 | 扩展契约与服务端映射（`thinking_delta`），web 最小适配 | 8.6 的 1、3、4 用例通过 |
-| 1.7 | 实现 CLI 三档展示、`formatCharCount`、`/thinking`、提示文案 | 8.4 的 1–8、10 用例通过 |
-| 1.8 | 更新 `config.example.yaml` | 示例与 4.2 一致 |
-| 1.9 | 人工验收：启动本地 vllm-mlx + `show: summary` 发送带工具调用的问题 | TTY 下能看到动态行与摘要行；`/thinking` 输出完整思考；stdout 正文干净；回答正常出现 |
+| 1.2 | 扩展 `src/session/types.ts`、`memory.ts`、`file.ts`：`ThinkingRecord`、`appendThinking`、`thinking` 回放与 `clear`；记录 `Session` 破坏性变更 | 8.3 用例通过 |
+| 1.3 | 扩展 Provider 解析思考字段（`openai-compatible.ts`、`anthropic.ts`） | 8.1 的 1–4 用例通过 |
+| 1.4 | 扩展 `AgentRuntime`：转发 `reasoning_delta`、记录 `thinking`（含异常路径 `finally` 落盘与最后 `reasoning_delta` 停表）、支持 `AgentOptions` 的 thinking 配置与 `now` 注入 | 8.2 的 1–3、12、13 用例通过（13 可先用任意 ProviderError 桩验证）；原有 Agent 用例全绿 |
+| 1.5 | 扩展配置 `agent.thinking`、新增 `limitRange` 并接入 `applyAgentLimits` | 8.5 中与 thinking 相关用例通过 |
+| 1.6 | 契约 `CONTRACT_VERSION` 1→2、新增 `thinking_delta` 与服务端映射；web 前向兼容（未知事件/未知 reason）与最小适配 | 8.6 的 1、3、5 用例通过 |
+| 1.7 | 实现 CLI 三档展示（`text_delta` / `tool_start` 收尾、`show: off` 仍回调）、`formatCharCount`、`onThinkingComplete` 缓存、`RunReplOptions` 透传、`buildReplHints`、`/thinking` | 8.4 的 1–8、10 用例通过 |
+| 1.8 | 更新 `.harness/config.example.yaml` | 示例与 4.2 一致 |
+| 1.9 | 更新 `AGENT.md`：§4.4 Session（新成员与破坏性变更）、§4.5 事件与 `run_end`、§4.7 CLI | 文档内容与实现一致，无遗漏公共契约 |
+| 1.10 | 人工验收：启动本地 vllm-mlx + `show: summary` 发送带工具调用的问题 | TTY 下能看到动态行与摘要行；`/thinking` 输出完整思考；stdout 正文干净；回答正常出现 |
 
 S1 验收标准：
 
@@ -854,6 +908,7 @@ S1 验收标准：
 2. 思考内容不出现在模型下一轮请求体中（检查抓包/假 fetch 断言），会话 `messages` 中不存在思考文本。
 3. `/thinking` 能查看最近一次完整思考；`--session` 续接旧会话后仍可查看已持久化的思考。
 4. 非 TTY 下 stdout 输出与改动前完全一致。
+5. `CONTRACT_VERSION` 已升至 2，契约 / 服务端 / Web 同步联调通过；Web 对未知事件类型与未知 `run_end.reason` 前向兼容；`AGENT.md` §4.4 / §4.5 / §4.7 已同步并标注 `Session` 破坏性变更（随 `v0.7.0`）。
 
 ### 阶段 S2：max_tokens、空输出与续写
 
@@ -863,7 +918,7 @@ S1 验收标准：
 | 2.2 | `AgentRuntime` 捕获 `finishReason`，实现 5.4.2 决策表与 `empty_output` / `max_tokens` 两个 `run_end` 原因 | 8.2 的 4、5、8 用例通过 |
 | 2.3 | 实现续写流程（`agent.continuation` 配置、`CONTINUATION_USER_PROMPT`、次数与步数边界） | 8.2 的 6、7 用例通过 |
 | 2.4 | 配置层：`agent.continuation`、`models.<id>.extraBody`（含保留字段与类型校验）、Provider registry 透传 | 8.5 的 1、2、4、5 与 8.1 的 7 用例通过 |
-| 2.5 | 同步契约 `run_end.reason`、服务端 metrics 归类与 web 类型 | 8.6 的 2 用例通过 |
+| 2.5 | 同步契约 `run_end.reason`；`server/src/app.ts` 的 `finishedReason` 联合类型与日志 `reason`；`metrics.ts` 固定数组新增 `max_tokens` / `empty_output` 独立桶；web 类型与未知 reason 容忍 | 8.6 的 2、3、4、5 用例通过 |
 | 2.6 | CLI 新增 `max_tokens` / `empty_output` 提示 | 8.4 的 9 用例通过 |
 | 2.7 | 人工验收：复原事故场景（大工具结果 + 本地思考模型 + `maxTokens: 32768`） | 不再出现"静默 500 秒后 completed"；结束原因是 `empty_output` 且 CLI 有明确提示；会话不产生空 assistant 消息 |
 | 2.8 | 人工验收：给 qwen35 配置 `extraBody.chat_template_kwargs.enable_thinking: false` 后重复 2.7 问题 | 模型不再长时间思考，能正常输出正文结论文本 |
@@ -874,18 +929,20 @@ S2 验收标准：
 2. `empty_output` 不污染会话历史（重新 `--session` 后不存在 `content: []` 的 assistant 消息）。
 3. 续写功能在假流测试中次数、步数、消息顺序均符合 5.4.3 定义；默认关闭，不影响现有行为。
 4. `extraBody` 可成功关闭本地模型思考或传递思考预算参数；保留字段被拒且报错字段路径准确。
+5. `runs_finished_total` 能看到 `max_tokens` 与 `empty_output` 两个独立桶；服务端与 Web 在 `CONTRACT_VERSION = 2` 下同仓联调通过。
 
 ### 阶段 S3：大工具结果外置
 
 | 步骤 | 操作 | 完成标志 / 验收 |
 | --- | --- | --- |
-| 3.1 | 新增 `src/tools/result-store.ts` 实现 `sliceUtf8Prefix` 与 `offloadToolResult`（含安全写盘与降级） | 8.7 全量用例通过 |
-| 3.2 | 配置层 `tools.results`（归一化、默认值、上限、dir 围栏） | 8.5 中与 results 相关用例通过 |
-| 3.3 | `AgentRuntime` 集成外置钩子；`bootstrap` 注入 `resultOffload`；`src/index.ts` 按需导出 | 8.2 的 9–11 用例通过 |
-| 3.4 | `.gitignore` 追加 `.harness/results/`；`config.example.yaml` 增加 `tools.results` 示例 | git status 不出现外置产物 |
+| 3.1 | 新增 `src/tools/result-store.ts` 实现 `sliceUtf8Prefix` 与 `offloadToolResult`（含独立 realpath 围栏、大小/哈希复核、安全写盘与降级） | 8.7 全量用例通过 |
+| 3.2 | 配置层 `tools.results`（归一化、默认值与 `previewBytes` 联动、`limitRange` 范围收敛、独立 `inspectResultDir` 围栏） | 8.5 中与 results 相关用例通过；与 3.1 共享围栏 fixture 结论一致 |
+| 3.3 | `AgentRuntime` 集成外置钩子；`bootstrap` 注入含 `projectRoot` 的 `resultOffload`；`src/index.ts` 按需导出 | 8.2 的 9–11 用例通过 |
+| 3.4 | `.gitignore` 追加 `.harness/results/`；`.harness/config.example.yaml` 增加 `tools.results` 示例 | git status 不出现外置产物 |
 | 3.5 | 按 5.5.5 更新本地 Skill 文档（`~/.harness/skills/weread-skills/readdata.md` 等）并验证投影脚本 | 同一问题一次 `run_shell` 输出 ≤ 16KB 且结论正确 |
 | 3.6 | 人工验收：再次触发微信读书问题，观察会话文件 | 会话中该 tool_result 为 stub；`.harness/results/<sha256>.txt` 保存完整原文；模型按需读取后可正确作答 |
 | 3.7 | 回归验收：普通小结果（`date`、`read_file` 等）路径不变 | 既有工具调用块与结果内容完全一致 |
+| 3.8 | 更新 `AGENT.md` 目录结构，登记 `src/tools/result-store.ts` | 目录结构文档与仓库一致 |
 
 S3 验收标准：
 
@@ -893,6 +950,7 @@ S3 验收标准：
 2. 外置文件权限、目录围栏、符号链接防护符合 5.5.2；任何写盘异常均触发降级且不影响本轮完成。
 3. 阈值边界（等于/大于/0 关闭）行为与文档一致。
 4. 微信读书类大结果场景下，模型首轮请求不再携带 21KB 原始 JSON。
+5. `result-store.ts` 不依赖 `src/config/*`，与配置层目录围栏共享 fixture 得到一致三态判定；`AGENT.md` 目录结构已登记该模块。
 
 ---
 
@@ -900,7 +958,7 @@ S3 验收标准：
 
 ### 10.1 注意事项
 
-1. **不要回灌思考**：任何情况下不要为了"提高多轮一致性"把 `thinking` 写回 OpenAI/Anthropic 请求消息；Anthropic 的思考回放需要签名且跨模型不兼容，本设计明确排除。
+1. **不要回灌思考**：任何情况下不要为了"提高多轮一致性"把 `thinking` 写回 OpenAI/Anthropic 请求消息；本设计明确排除。Anthropic 官方行为边界：丢弃**全部** thinking 块不会 400（只是丢失推理）；只有保留部分块、重排块、签名校验失败、或保留 thinking 却丢弃 `redacted_thinking` 时才可能 400。因此「整段不回灌」是安全取舍；代价是同一 turn 内工具调用后模型会失去前置推理，后续不要为了补回推理而"顺手保留部分块"。
 2. **dim 样式必须成对**：`full` 模式下所有早退路径（异常、Abort、step 切换）都要在 `finally` 输出 `\x1b[0m`，并沿用现有 `hiddenCursorWriters` 机制恢复光标。
 3. **不要污染 stdout**：思考、摘要行、`/thinking` 输出、`run_end` 提示全部走 stderr；只有模型正文 `text_delta` 走 stdout。
 4. **`empty_output` 不落消息**：保持会话最后一条消息仍为 user 消息，确保下一次请求消息交替合法；`repairToolUsePairs` 无需改动。
@@ -909,6 +967,8 @@ S3 验收标准：
 7. **`.harness/results/` 不入库**：外置文件可能包含敏感接口返回（如微信读书数据），目录权限 `0o700`、文件 `0o600`，并加入 `.gitignore`。
 8. **配置校验优先于降级**：`previewBytes > offloadThresholdBytes`、保留字段冲突等属于配置错误，启动即报错，不要留到运行时才发现。
 9. **本地模型吞吐参考**：9B 4-bit 约 65 tok/s，`maxTokens: 32768` 最坏可拖 8 分钟以上；在启用思考的本地小模型上建议把 `agent.maxTokens` 降到 4096–8192，并用 `extraBody` 控制思考，或依靠 S3 把输入变小。
+10. **异常路径的孤儿 `thinking` 记录**：Provider 抛错时仍可能写入 `thinking` 记录但没有对应 assistant 消息（见 5.2.2 第 3 条）；回放、`/thinking`、`repairToolUsePairs` 均按正常数据处理，不要在校验中要求 thinking 必须与 assistant 成对。
+11. **思考耗时与字数口径**：`durationMs` 在最后一个 `reasoning_delta` 处停表；展示「字数」按 Unicode 码点、持久化截断按 UTF-8 字节 `maxBytes`，均为有意设计，见 5.2.1 / 5.3.2。
 
 ### 10.2 常见问题排查
 
@@ -924,6 +984,9 @@ S3 验收标准：
 | 模型读不到外置文件 | `tools.results.dir` 在 `workspaceRoot` 之外被 `read_file` 围栏拒绝 | 把 `tools.results.dir` 配到 workspaceRoot 内，或让模型使用 `run_shell` 读取 |
 | `.harness/results` 占满磁盘 | 缺少自动 GC | 清空目录即可；后续可按 sha256 引用计数或按时间清理实现 GC |
 | 配置报错 `extraBody 不允许覆盖保留字段` | 误把 `max_tokens`、`messages` 等核心字段写进 `extraBody` | 仅保留给模型服务端的非核心字段（如 `chat_template_kwargs`），核心字段走既有配置项 |
+| 出现 `ProtocolError`（未知事件类型/版本不符）或 `STREAM_INTERRUPTED` | 旧版 Web 前端与新版服务端混用（`CONTRACT_VERSION` 已升为 2，新增 `thinking_delta`）；`dispatch()` 遇到未知类型抛错 | 同仓同步部署服务端与前端并刷新浏览器缓存；新版客户端已对未知事件类型与未知 `run_end.reason` 前向兼容 |
+| 运行时 warn：工具结果外置失败，已回退为原样返回 | 已有同名 `<sha256>.txt` 但大小/哈希不匹配（被改写或截断）、符号链接/非常规文件冲突、权限不足 | 检查 `tools.results.dir` 下对应文件；清理损坏残留后重试，或直接清理该目录（stub 引用会失效，可接受） |
+| 配置报错 `previewBytes 不能大于 offloadThresholdBytes` | 显式配置了大于阈值的 `previewBytes` | 省略 `previewBytes` 让其按 `min(4096, offloadThresholdBytes)` 自动取值，或把 `previewBytes` 调到不超过阈值 |
 
 ---
 
@@ -931,11 +994,14 @@ S3 验收标准：
 
 ### S1 完成前
 
-- [ ] `src/types.ts` 事件类型与契约包 `thinking_delta` 已同步，服务端 `mapAgentEvent` 无遗漏分支
+- [ ] `src/types.ts` 事件类型与契约包 `thinking_delta` 已同步，服务端 `mapAgentEvent` 无遗漏分支；`CONTRACT_VERSION` 已 bump 至 2，契约 / 服务端 / Web 同步更新
+- [ ] Web `dispatch()` 对未知事件类型忽略且不中断流、对未知 `run_end.reason` 仍置 terminal，有兼容用例
 - [ ] 思考事件不进入 `messages`；假 fetch 断言下一轮请求体不含思考文本
 - [ ] `thinking` 记录回放、非法记录告警、`clear()` 同步清空均有测试
-- [ ] `summary` / `full` 在 TTY 与非 TTY、`off`、异常中断下的输出与 ANSI 收尾有测试
-- [ ] `/thinking` 三种来源（session / 回调缓存 / 无记录）与 `/clear` 后清空有测试
+- [ ] `summary` / `full` 在 TTY 与非 TTY、`off`（仍触发 `onThinkingComplete`）、`text_delta` / `tool_start` 前收尾、异常中断下的输出与 ANSI 收尾有测试
+- [ ] 思考耗时在最后一个 `reasoning_delta` 停表；异常路径思考仍落盘均有测试
+- [ ] `/thinking` 三种来源（session / 回调缓存 / 无记录）与 `/clear` 后清空有测试；`buildReplHints` 两个分支有新增用例
+- [ ] `AGENT.md` §4.4 Session（含破坏性变更）/ §4.5 事件与 `run_end` / §4.7 CLI 已同步
 - [ ] `pnpm typecheck && pnpm test` 全绿；本地 vllm-mlx 人工验收通过
 
 ### S2 完成前
@@ -943,16 +1009,18 @@ S3 验收标准：
 - [ ] 不完整流 → `PROVIDER_STREAM_INCOMPLETE`；有输出无 `finish_reason` 保持 `stop`
 - [ ] `empty_output` 不写 assistant 消息；`max_tokens` 保留已产出消息
 - [ ] 续写次数、步数、合成 user 消息、默认关闭均有测试与文档一致
-- [ ] `extraBody` 保留字段与 anthropic 限制在配置阶段报错；合并时核心字段优先级正确
-- [ ] 契约 `run_end.reason` 校验、服务端 metrics、web 类型全部更新
+- [ ] `extraBody` 保留字段与 anthropic 限制在配置阶段报错；`commonOptions` 不携带 `extraBody`；合并时核心字段优先级正确
+- [ ] 契约 `run_end.reason` 校验更新；`server/src/app.ts` 的 `finishedReason` 联合类型与日志 `reason` 已更新；`metrics.ts` 固定数组已含 `max_tokens` / `empty_output` 独立桶；web 类型与未知 reason 容忍已更新
+- [ ] Provider 抛 `PROVIDER_STREAM_INCOMPLETE` 时已收到的思考仍落盘
 - [ ] 事故场景人工复核：不再静默结束
 
 ### S3 完成前
 
 - [ ] `offloadToolResult` 阈值边界、UTF-8 截断、预览换行对齐、stub 逐字格式均有测试
-- [ ] 外置目录围栏、`O_NOFOLLOW` + `O_EXCL`、已存在文件类型校验与失败降级路径有测试
-- [ ] `tools.results` 配置默认值、上限、`dir` 解析与未信任层剥离有测试
-- [ ] `.harness/results/` 已加入 `.gitignore`，文件/目录权限符合 `0o600` / `0o700`
+- [ ] 外置目录围栏独立实现且与 config 层共享 fixture；无 `tools → config` 依赖；`O_NOFOLLOW` + `O_EXCL`、已存在文件类型/大小/哈希校验与失败降级路径有测试
+- [ ] `tools.results` 配置默认值（含 `previewBytes` 与阈值联动）、`limitRange` 范围收敛与忽略、`dir` 解析与未信任层剥离有测试
+- [ ] `.harness/results/` 已加入 `.gitignore`，文件/目录权限符合 `0o600` / `0o700`；`.harness/config.example.yaml` 已更新
+- [ ] `AGENT.md` 目录结构已登记 `src/tools/result-store.ts`
 - [ ] 微信读书场景人工验收：会话记录为 stub，原文可查，模型结论正确；Skill 投影脚本生效
 - [ ] 全套 `pnpm typecheck && pnpm test` 与既有功能回归通过
 
