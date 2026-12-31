@@ -3,6 +3,11 @@ import type { Agent } from '../agent.ts';
 import type { ResolvedConfig } from '../config/types.ts';
 import { HarnessError } from '../errors.ts';
 import { McpManager } from '../mcp/index.ts';
+import { FileMemoryStore } from '../memory/store.ts';
+import { renderMemoryPrompt } from '../memory/prompt.ts';
+import { createMemoryTools } from '../memory/tools.ts';
+import type { MemoryScopeBinding } from '../memory/tools.ts';
+import type { MemoryEntry } from '../memory/types.ts';
 import { createDefaultProviderRegistry } from '../providers/registry.ts';
 import type { ProviderRegistry } from '../providers/registry.ts';
 import { createSessionFactory } from '../session/index.ts';
@@ -74,6 +79,63 @@ export async function createHarnessFromConfig(
       tools.register(tool);
     }
   }
+  const memoryWarn = deps.warn ?? ((message: string) => { console.warn(`[memory] ${message}`); });
+  let memoryState:
+    | {
+        scopes: { user: MemoryScopeBinding; project: MemoryScopeBinding };
+        storeList: FileMemoryStore[];
+      }
+    | undefined;
+  if (config.memory.enabled) {
+    const userStore = new FileMemoryStore({
+      scope: 'user',
+      dir: config.memory.user.dir,
+      maxEntryBytes: config.memory.maxEntryBytes,
+      maxEntries: config.memory.maxEntries,
+      warn: memoryWarn,
+    });
+    let projectBinding: MemoryScopeBinding;
+    if (!config.trustProject) {
+      // 未信任时恒为 untrusted（即使 project.enabled === false），保留信任指引。
+      memoryWarn(
+        `[MEMORY_UNTRUSTED_PROJECT_SKIPPED] 未信任项目记忆目录，跳过加载与写入：${config.memory.project.dir}（可通过 --trust-project 或 HARNESS_TRUST_PROJECT=true 信任）`,
+      );
+      projectBinding = { reason: 'untrusted' };
+    } else if (!config.memory.project.enabled) {
+      projectBinding = { reason: 'disabled' };
+    } else {
+      projectBinding = {
+        store: new FileMemoryStore({
+          scope: 'project',
+          dir: config.memory.project.dir,
+          projectRoot: config.projectRoot,
+          maxEntryBytes: config.memory.maxEntryBytes,
+          maxEntries: config.memory.maxEntries,
+          warn: memoryWarn,
+        }),
+      };
+    }
+    const scopes: { user: MemoryScopeBinding; project: MemoryScopeBinding } = {
+      user: { store: userStore },
+      project: projectBinding,
+    };
+    const memoryTools = createMemoryTools({
+      scopes,
+      config: config.memory,
+      warn: memoryWarn,
+    });
+    // 记忆工具必须在建立 MCP 暂存快照之前注册，保证同名冲突走统一判定。
+    for (const tool of memoryTools) {
+      tools.register(tool);
+    }
+    memoryState = {
+      scopes,
+      storeList: [scopes.user, scopes.project].flatMap((binding) =>
+        'store' in binding ? [binding.store] : [],
+      ),
+    };
+  }
+
   const warnOption = deps.warn !== undefined ? { warn: deps.warn } : {};
 
   const mcpManager = new McpManager({
@@ -94,12 +156,15 @@ export async function createHarnessFromConfig(
     }
   }
 
+  const memoryStoreList = memoryState?.storeList ?? [];
   let skillContributions: SkillContributions;
   try {
-    [skillContributions] = await Promise.all([
+    const loaded = await Promise.all([
+      ...memoryStoreList.map((store) => store.load()),
       new SkillRegistry(warnOption).load(config.skills),
       mcpManager.start(config.mcp, mcpTools),
     ]);
+    skillContributions = loaded[memoryStoreList.length] as SkillContributions;
   } catch (error) {
     await mcpManager.close();
     throw error;
@@ -123,12 +188,39 @@ export async function createHarnessFromConfig(
     throw error;
   }
 
-  const system = combineSystemPrompt(config.agent.system, skillContributions.systemPrompt);
+  const baseSystem = config.agent.system;
+  const skillsPrompt = skillContributions.systemPrompt;
+  let systemOption: { system: string | (() => string | undefined) } | Record<string, never>;
+  if (config.memory.enabled) {
+    let lastTruncationSignature: string | undefined;
+    systemOption = {
+      system: () => {
+        const rendered = renderMemoryPrompt(
+          collectMemoryEntries(memoryStoreList),
+          config.memory.indexMaxBytes,
+        );
+        if (rendered.truncated) {
+          if (lastTruncationSignature !== rendered.signature) {
+            lastTruncationSignature = rendered.signature;
+            memoryWarn(
+              `[MEMORY_INDEX_TRUNCATED] 记忆索引超过 memory.indexMaxBytes=${config.memory.indexMaxBytes} 字节预算，部分条目未展示`,
+            );
+          }
+        } else {
+          lastTruncationSignature = undefined;
+        }
+        return combineSystemPrompt(baseSystem, rendered.prompt, skillsPrompt);
+      },
+    };
+  } else {
+    const staticSystem = combineSystemPrompt(baseSystem, skillsPrompt);
+    systemOption = staticSystem !== undefined ? { system: staticSystem } : {};
+  }
   const agent = createAgent({
     provider,
     session,
     tools,
-    ...(system !== undefined ? { system } : {}),
+    ...systemOption,
     maxSteps: config.agent.maxSteps,
     ...(config.agent.maxTokens !== undefined ? { maxTokens: config.agent.maxTokens } : {}),
     ...(config.agent.temperature !== undefined ? { temperature: config.agent.temperature } : {}),
@@ -149,15 +241,20 @@ export async function createHarnessFromConfig(
   };
 }
 
-function combineSystemPrompt(base: string | undefined, skillsPrompt: string): string | undefined {
-  const parts: string[] = [];
-  if (base !== undefined && base.trim() !== '') {
-    parts.push(base);
+function collectMemoryEntries(stores: readonly FileMemoryStore[]): MemoryEntry[] {
+  const entries: MemoryEntry[] = [];
+  for (const store of stores) {
+    if (!store.available) {
+      continue;
+    }
+    entries.push(...store.listActive());
   }
-  if (skillsPrompt.trim() !== '') {
-    parts.push(skillsPrompt);
-  }
-  return parts.length === 0 ? undefined : parts.join('\n\n');
+  return entries;
+}
+
+function combineSystemPrompt(...parts: Array<string | undefined>): string | undefined {
+  const present = parts.filter((part): part is string => part !== undefined && part.trim() !== '');
+  return present.length === 0 ? undefined : present.join('\n\n');
 }
 
 function createSession(config: ResolvedConfig, deps: CreateHarnessDeps): Session {

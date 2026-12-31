@@ -20,6 +20,11 @@ import {
   MAX_SHELL_TIMEOUT_MS,
 } from '../tools/builtin/types.ts';
 import {
+  MAX_MEMORY_INDEX_MAX_BYTES,
+  MAX_MEMORY_MAX_ENTRIES,
+  MAX_MEMORY_MAX_ENTRY_BYTES,
+  MAX_MEMORY_RECALL_LIMIT,
+  MAX_MEMORY_RECALL_MAX_BYTES,
   MAX_SKILLS_INDEX_MAX_BYTES,
   resolveConfig,
   validateMcpServerShape,
@@ -31,6 +36,7 @@ import type {
   LoadHarnessConfigOptions,
   McpConfig,
   McpServerConfig,
+  MemoryConfig,
   ModelConfig,
   NormalizedConfig,
   ProfileConfig,
@@ -68,6 +74,10 @@ export type {
   LoadHarnessConfigOptions,
   McpConfig,
   McpServerConfig,
+  MemoryConfig,
+  MemoryProjectConfig,
+  MemoryRecallConfig,
+  MemoryUserConfig,
   ModelConfig,
   NormalizedConfig,
   ProfileConfig,
@@ -76,6 +86,7 @@ export type {
   ResolvedConfig,
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
+  ResolvedMemoryConfig,
   ResolvedModelConfig,
   ResolvedSessionConfig,
   ResolvedShellToolsConfig,
@@ -141,6 +152,8 @@ export function loadHarnessConfig(options: LoadHarnessConfigOptions = {}): Resol
     }
     if (untrusted) {
       stripUntrustedLayerFields(normalized, warnings, ignoredProjectFields);
+    } else if (isProjectControlledLayer(layer.layer)) {
+      stripProjectLayerMemoryUserDir(normalized, warnings);
     }
     applyLayerLimits(normalized, layer, untrusted, warnings, ignoredProjectFields);
     if (untrusted) {
@@ -191,6 +204,10 @@ function stripUntrustedLayerFields(
     delete config.tools;
     recordIgnoredField('tools', warnings, ignoredFields);
   }
+  if (config.memory !== undefined) {
+    delete config.memory;
+    recordIgnoredField('memory', warnings, ignoredFields);
+  }
   if (config.agent !== undefined) {
     stripUntrustedAgentSystem(config.agent, 'agent.system', warnings, ignoredFields);
     if (Object.keys(config.agent).length === 0) {
@@ -229,6 +246,37 @@ function stripUntrustedLayerFields(
         delete profile.skills;
       }
     }
+    if (profile.memory !== undefined) {
+      delete profile.memory;
+      recordIgnoredField(`profiles.${name}.memory`, warnings, ignoredFields);
+    }
+  }
+}
+
+/** 项目 / 本地层无论是否受信任都不能重定向用户级记忆目录，避免仓库配置引导写入仓库外路径。 */
+function stripProjectLayerMemoryUserDir(
+  config: NormalizedConfig,
+  warnings: ConfigWarning[],
+): void {
+  const strip = (memory: MemoryConfig | undefined, fieldPath: string): void => {
+    if (memory?.user?.dir === undefined) {
+      return;
+    }
+    delete memory.user.dir;
+    if (Object.keys(memory.user).length === 0) {
+      delete memory.user;
+    }
+    warnings.push({
+      code: 'CONFIG_PROJECT_SCOPE_RESTRICTED',
+      message: `项目 / 本地配置层不允许设置 ${fieldPath}（不能重定向用户记忆目录），已忽略`,
+    });
+  };
+  strip(config.memory, 'memory.user.dir');
+  if (config.profiles === undefined) {
+    return;
+  }
+  for (const [name, profile] of Object.entries(config.profiles)) {
+    strip(profile.memory, `profiles.${name}.memory.user.dir`);
   }
 }
 
@@ -444,11 +492,13 @@ function applyLayerLimits(
       }
       applyMcpLimits(profile.mcp, `profiles.${name}.mcp`, context);
       applySkillsLimits(profile.skills, `profiles.${name}.skills`, context);
+      applyMemoryLimits(profile.memory, `profiles.${name}.memory`, context);
     }
   }
   applyMcpLimits(config.mcp, 'mcp', context);
   applyToolsLimits(config.tools, 'tools', context);
   applySkillsLimits(config.skills, 'skills', context);
+  applyMemoryLimits(config.memory, 'memory', context);
   if (config.models === undefined) {
     return;
   }
@@ -634,6 +684,46 @@ function applySkillsFieldLimit<
     delete holder[field];
   } else {
     holder[field] = limited;
+  }
+}
+
+function applyMemoryLimits(
+  memory: MemoryConfig | undefined,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  if (memory === undefined) {
+    return;
+  }
+  assignLimit(memory, 'indexMaxBytes', MAX_MEMORY_INDEX_MAX_BYTES, `${fieldPath}.indexMaxBytes`, context);
+  assignLimit(memory, 'maxEntryBytes', MAX_MEMORY_MAX_ENTRY_BYTES, `${fieldPath}.maxEntryBytes`, context);
+  assignLimit(memory, 'maxEntries', MAX_MEMORY_MAX_ENTRIES, `${fieldPath}.maxEntries`, context);
+  if (memory.recall !== undefined) {
+    assignLimit(memory.recall, 'limit', MAX_MEMORY_RECALL_LIMIT, `${fieldPath}.recall.limit`, context);
+    assignLimit(
+      memory.recall,
+      'maxBytes',
+      MAX_MEMORY_RECALL_MAX_BYTES,
+      `${fieldPath}.recall.maxBytes`,
+      context,
+    );
+  }
+}
+
+function assignLimit<
+  T extends { indexMaxBytes?: number; maxEntryBytes?: number; maxEntries?: number; limit?: number; maxBytes?: number },
+>(
+  holder: T,
+  field: keyof T & string,
+  maximum: number,
+  fieldPath: string,
+  context: LimitContext,
+): void {
+  const limited = limitValue(holder[field] as number | undefined, maximum, fieldPath, context);
+  if (limited === undefined) {
+    delete holder[field];
+  } else {
+    (holder as Record<string, unknown>)[field] = limited;
   }
 }
 

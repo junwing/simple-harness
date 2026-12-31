@@ -19,7 +19,8 @@ import type {
 export interface AgentOptions {
   provider: Provider;
   tools?: ToolRegistry;
-  system?: string;
+  /** 静态字符串，或每次构建模型请求时重新求值的 getter（返回 undefined 时不传 system）。 */
+  system?: string | (() => string | undefined);
   /** 单次 run 内模型调用次数上限，默认 16。 */
   maxSteps?: number;
   /** 默认使用新建的 InMemorySession。 */
@@ -50,7 +51,7 @@ class AgentRuntime implements Agent {
   readonly session: Session;
   private readonly provider: Provider;
   private readonly tools: ToolRegistry | undefined;
-  private readonly system: string | undefined;
+  private readonly system: string | (() => string | undefined) | undefined;
   private readonly maxSteps: number;
   private readonly maxTokens: number | undefined;
   private readonly temperature: number | undefined;
@@ -150,8 +151,10 @@ class AgentRuntime implements Agent {
   private buildRequest(): ChatRequest {
     // 修复历史中未配对的 tool_use（例如进程被强杀后回放的会话），避免下一次请求被模型端 400 拒绝。
     const request: ChatRequest = { messages: repairToolUsePairs(this.session.messages) };
-    if (this.system !== undefined) {
-      request.system = this.system;
+    // 每次构建请求时求值，支持动态 system（如实时渲染的记忆索引卡）。
+    const system = typeof this.system === 'function' ? this.system() : this.system;
+    if (system !== undefined) {
+      request.system = system;
     }
     if (this.tools !== undefined) {
       const specs = this.tools.list();

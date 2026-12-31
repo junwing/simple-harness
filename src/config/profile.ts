@@ -66,6 +66,9 @@ export function applyProfile(base: MergeResult, options: ApplyProfileOptions): A
   if (profile.mcp !== undefined) {
     overlay.mcp = profile.mcp;
   }
+  if (profile.memory !== undefined) {
+    overlay.memory = profile.memory;
+  }
 
   const result = cloneMergeResult(base);
   if (Object.keys(overlay).length > 0 && name !== undefined) {

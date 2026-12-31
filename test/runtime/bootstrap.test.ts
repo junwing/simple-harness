@@ -411,6 +411,9 @@ skills:
       'write_file',
       'edit_file',
       'delete_file',
+      'memory__recall',
+      'memory__remember',
+      'memory__forget',
       'skill__use',
       'skill__read_file',
       'skill__run_script',
@@ -650,6 +653,9 @@ mcp:
     'write_file',
     'edit_file',
     'delete_file',
+    'memory__recall',
+    'memory__remember',
+    'memory__forget',
     'mcp__remote__echo',
   ]);
   assert.equal(runtime.session.messages.length, 4);

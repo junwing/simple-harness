@@ -30,6 +30,7 @@ export type {
   ResolvedConfig,
   ResolvedMcpConfig,
   ResolvedMcpServerConfig,
+  ResolvedMemoryConfig,
   ResolvedModelConfig,
   ResolvedBuiltinToolsConfig,
   ResolvedSessionConfig,
@@ -86,6 +87,16 @@ export type {
   SkillMetadata,
   SkillRegistryOptions,
 } from './skills/index.ts';
+
+export { FileMemoryStore, createMemoryTools, renderMemoryPrompt } from './memory/index.ts';
+export type {
+  FileMemoryStoreOptions,
+  MemoryEntry,
+  MemoryEvent,
+  MemoryKind,
+  MemoryScope,
+  MemoryToolsOptions,
+} from './memory/index.ts';
 
 export { createAgent } from './agent.ts';
 export type { Agent, AgentOptions } from './agent.ts';
