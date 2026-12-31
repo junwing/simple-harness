@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { MAX_MEMORY_INDEX_MAX_BYTES } from '../config/validate.ts';
 import { HarnessError } from '../errors.ts';
-import { sanitizeForOutput } from './types.ts';
+import { MEMORY_KINDS, sanitizeForOutput } from './types.ts';
 import type { MemoryEntry } from './types.ts';
 
 const INDEX_TITLE = '## Memory';
@@ -29,6 +29,7 @@ export function renderMemoryPrompt(
   if (!Array.isArray(entries)) {
     throw memoryInvalidOptions('entries 必须是数组');
   }
+  entries.forEach((entry, index) => validateEntryShape(entry, index));
   if (
     !Number.isInteger(indexMaxBytes) ||
     indexMaxBytes < 1 ||
@@ -102,6 +103,30 @@ export function renderMemoryPrompt(
     truncated: true,
     signature: computeSignature(indexMaxBytes, totalCount, retainedIds),
   };
+}
+
+function validateEntryShape(entry: unknown, index: number): void {
+  if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw memoryInvalidOptions(`entries[${index}] 必须是对象`);
+  }
+  const candidate = entry as Record<string, unknown>;
+  if (candidate.scope !== 'user' && candidate.scope !== 'project') {
+    throw memoryInvalidOptions(`entries[${index}].scope 必须是 'user' 或 'project'`);
+  }
+  if (typeof candidate.kind !== 'string' || !(MEMORY_KINDS as readonly string[]).includes(candidate.kind)) {
+    throw memoryInvalidOptions(
+      `entries[${index}].kind 必须是 ${MEMORY_KINDS.join(' / ')} 之一`,
+    );
+  }
+  if (typeof candidate.id !== 'string') {
+    throw memoryInvalidOptions(`entries[${index}].id 必须是字符串`);
+  }
+  if (typeof candidate.title !== 'string') {
+    throw memoryInvalidOptions(`entries[${index}].title 必须是字符串`);
+  }
+  if (typeof candidate.updatedAt !== 'string') {
+    throw memoryInvalidOptions(`entries[${index}].updatedAt 必须是字符串`);
+  }
 }
 
 function compareEntriesForIndex(left: MemoryEntry, right: MemoryEntry): number {

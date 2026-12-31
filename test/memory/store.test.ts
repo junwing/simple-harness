@@ -263,7 +263,7 @@ test('回放：末尾半截行忽略，下一次追加先补 \\n 且旧条目与
   );
 });
 
-test('回放：按 trim 后值判定长度并载入 trim 后的值，不修改磁盘行', (t) => {
+test('回放：按 trim 后值判定长度并载入 trim 后的值、tags 去重保序，不修改磁盘行', (t) => {
   const env = createEnv(t);
   const title = 'a'.repeat(120);
   const line = upsertLine({
@@ -279,7 +279,7 @@ test('回放：按 trim 后值判定长度并载入 trim 后的值，不修改�
   assert.ok(entry !== undefined);
   assert.equal(entry.title, title);
   assert.equal(entry.content, '正文');
-  assert.deepEqual(entry.tags, ['tag1', 'tag1', '标签2']);
+  assert.deepEqual(entry.tags, ['tag1', '标签2']);
   assert.equal(readFileSync(file, 'utf8'), `${line}\n`);
 });
 

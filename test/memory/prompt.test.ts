@@ -179,4 +179,16 @@ test('公共入口非法参数抛 MEMORY_INVALID_OPTIONS', () => {
     expectInvalidOptions(() => renderMemoryPrompt([], budget));
   }
   expectInvalidOptions(() => renderMemoryPrompt(null as never, 8192));
+  const invalidEntries: unknown[] = [
+    [null],
+    [{}],
+    [{ ...entry({ id: 'm_bad' }), scope: 'other' }],
+    [{ ...entry({ id: 'm_bad' }), kind: 'unknown' }],
+    [{ ...entry({ id: 'm_bad' }), title: 123 }],
+    [{ ...entry({ id: 'm_bad' }), id: undefined }],
+    [{ ...entry({ id: 'm_bad' }), updatedAt: undefined }],
+  ];
+  for (const entries of invalidEntries) {
+    expectInvalidOptions(() => renderMemoryPrompt(entries as never, 8192));
+  }
 });

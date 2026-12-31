@@ -75,7 +75,6 @@ function setupTools(
       project: overrides.project ?? { store: env.projectStore },
     },
     config,
-    warn: (message) => env.warnings.push(message),
   });
 }
 
@@ -699,8 +698,4 @@ test('createMemoryTools 入口参数越界或绑定非法抛 MEMORY_INVALID_OPTI
       'MEMORY_INVALID_OPTIONS',
     );
   }
-  expectSyncCode(
-    () => createMemoryTools({ scopes: validScopes, config: baseConfig(), warn: 'x' as never }),
-    'MEMORY_INVALID_OPTIONS',
-  );
 });

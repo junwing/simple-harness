@@ -750,11 +750,12 @@ function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFail
   if (content === '') {
     return { ok: false, reason: 'content 为空' };
   }
-  let tags: string[] = [];
+  const tags: string[] = [];
   if (record.tags !== undefined) {
     if (!Array.isArray(record.tags) || record.tags.length > MAX_MEMORY_TAGS) {
       return { ok: false, reason: 'tags 不是合法数组或超过数量上限' };
     }
+    const seenTags = new Set<string>();
     for (const rawTag of record.tags) {
       if (typeof rawTag !== 'string') {
         return { ok: false, reason: 'tags 项不是字符串' };
@@ -763,7 +764,10 @@ function parseReplayRecord(value: unknown): ReplayParseSuccess | ReplayParseFail
       if (tag === '' || codePointLength(tag) > MAX_MEMORY_TAG_CHARS) {
         return { ok: false, reason: 'tags 项为空或超过长度上限' };
       }
-      tags.push(tag);
+      if (!seenTags.has(tag)) {
+        seenTags.add(tag);
+        tags.push(tag);
+      }
     }
   }
   return {

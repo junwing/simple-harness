@@ -122,7 +122,6 @@ export async function createHarnessFromConfig(
     const memoryTools = createMemoryTools({
       scopes,
       config: config.memory,
-      warn: memoryWarn,
     });
     // 记忆工具必须在建立 MCP 暂存快照之前注册，保证同名冲突走统一判定。
     for (const tool of memoryTools) {

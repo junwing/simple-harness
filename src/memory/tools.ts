@@ -30,7 +30,6 @@ export type MemoryScopeBinding =
 export interface MemoryToolsOptions {
   scopes: { user: MemoryScopeBinding; project: MemoryScopeBinding };
   config: ResolvedMemoryConfig;
-  warn?: (message: string) => void;
 }
 
 type UnavailableReason = 'untrusted' | 'disabled' | 'unavailable';
@@ -220,7 +219,6 @@ function runRecall(
   const allowedBytes = maxBytes - reservedNoteBytes;
   const keptBlocks: string[] = [];
   let usedBytes = 0;
-  let omitted = false;
 
   for (const block of blocks) {
     const separatorBytes = keptBlocks.length > 0 ? 2 : 0;
@@ -237,7 +235,6 @@ function runRecall(
         keptBlocks.push(partial);
       }
     }
-    omitted = true;
     break;
   }
 
@@ -246,11 +243,7 @@ function runRecall(
     sections.push(keptBlocks.join('\n\n'));
   }
   sections.push(note);
-  const output = sections.join('\n');
-  if (omitted || keptBlocks.length === 0) {
-    return appendUnavailableLines(output, unavailableLines);
-  }
-  return appendUnavailableLines(output, unavailableLines);
+  return appendUnavailableLines(sections.join('\n'), unavailableLines);
 }
 
 function fitBlockLines(block: string, allowedBytes: number): string | undefined {
@@ -409,9 +402,6 @@ function validateMemoryToolsOptions(options: MemoryToolsOptions): void {
     throw memoryInvalidOptions(
       `config.recall.maxBytes 必须是 1–${MAX_MEMORY_RECALL_MAX_BYTES} 的整数，实际为 ${String(maxBytes)}`,
     );
-  }
-  if (options.warn !== undefined && typeof options.warn !== 'function') {
-    throw memoryInvalidOptions('warn 必须是函数');
   }
 }
 
