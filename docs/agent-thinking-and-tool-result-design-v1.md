@@ -117,17 +117,17 @@ export type AgentEvent =
 - **契约版本暴露点与测试甄别**：产品暴露点为 `server/src/app.ts:897` 的 `/api/meta` 响应 `contractVersion: CONTRACT_VERSION`（类型见 `packages/contract/src/api.ts:68`），bump 后该字段值变为 `2`；当前 `server/test/auth.test.ts:271` 断言 `metaBody.contractVersion === 1`，需改为 `2`（Web 端不读取该字段）；上线前确认无外部监控/客户端依赖 `=== 1`。测试文件中的版本硬编码需逐个甄别，具体见 8.6 第 1、6 条（不得全局一律替换，版本负例必须保留 `v: 1`）。
 - 服务端与 Web 前端同仓同步发布（同一部署产物），不承诺旧前端兼容新服务端。
 - **Web 前向兼容（严格校验与宽松分类分离）**：严格校验 `isRunEventEnvelope` 保持拒绝未知 `run_end.reason` 与未知事件类型（用于生产端 / 契约测试）；契约包新增宽松分类器 `classifyRunEvent(raw, expectedEvent?)`，并在 `packages/contract/src/index.ts` barrel 重导出（web/server 均从 `@harness/web-contract` 包根导入）。返回类型：
-  - `{ kind: 'valid'; event: RunEventEnvelope }`
+  - `{ kind: 'valid'; event: AnyRunEventEnvelope }`（**必须是 `AnyRunEventEnvelope`**（`events.ts:58-60`），而非默认类型参数的 `RunEventEnvelope`（`events.ts:48-56`）——后者 `type`/`payload` 均为联合、不是可辨识联合，既不能赋给 `App.tsx` 的 `onEvent`，也会让 `switch (event.type)` 收窄失效）
   - `{ kind: 'unknown_type'; type: string }`
-  - `{ kind: 'unknown_run_end_reason'; event: WidenedRunEndEnvelope }`（`payload.reason` 放宽为 `string`）
+  - `{ kind: 'unknown_run_end_reason'; event: WidenedRunEndEnvelope }`（基于 `Extract<AnyRunEventEnvelope, { type: 'run_end' }>` 将 `payload.reason` 放宽为 `string`，其余字段不变）
   - `{ kind: 'invalid'; message: string }`
 - 职责边界：`JSON.parse` 仍留在 `web/src/api/sse.ts` 的 `dispatch()`（`sse.ts:156-160`），解析失败直接抛 `ProtocolError`；`classifyRunEvent` 只接收**已解析的值**与 SSE `event:` 名（`expectedEvent`，`sse.ts:152` 的 `expectedEvent` 变量；缺省或空串时跳过事件名一致性检查）。
 - **判定顺序（固定，前序失败不得回退成后续分类）**：
   1. 版本：`raw` 非对象、缺 `v` 或 `v !== CONTRACT_VERSION` → `invalid`；
-  2. 信封必填字段：`seq` / `ts` 为数字、`runId` / `sessionId` 非空字符串、`type` 为字符串、`payload` 为对象，任一不满足 → `invalid`；
+  2. 信封必填字段：**直接复用严格校验的字段判定（`validate.ts:113-125`，抽出共享谓词避免双份实现）**——`seq` 为 **整数且 ≥ 1**、`ts` 为 `Date.parse` 可解析的**字符串**、`runId` / `sessionId` 非空字符串、`type` 字符串、`payload` 为普通对象；任一不满足 → `invalid`（注意 `ts: 123`、`seq: 0` 必须判 `invalid`）；
   3. 事件名一致性：`expectedEvent` 非空且 `raw.type !== expectedEvent` → `invalid`（例如 `event: text_delta` + `data.type: unknown` 必须判 `invalid` 而不是 `unknown_type`）；
   4. `type` 是否已知：`isRunEventType(raw.type)` 为假 → `unknown_type`；
-  5. 已知 `type` 的 payload 结构：非 `run_end` 直接走严格 `isRunEventEnvelope`（失败 → `invalid`）；`run_end` 先校验 `payload` 基础形状（`reason` 必须为字符串，`usage` 若存在须为合法对象），不合法 → `invalid`；
+  5. 已知 `type` 的 payload 结构：非 `run_end` 直接走严格 `isRunEventEnvelope`（失败 → `invalid`）；`run_end` 先校验 `payload` 基础形状（`reason` 必须为字符串；`usage` 若存在**复用严格校验的 `isUsageWire`**（`validate.ts:53-79`），不做宽松对象检查），不合法 → `invalid`；
   6. 仅对 `type === 'run_end'`：`reason` 不在已知枚举 → `unknown_run_end_reason`；否则走严格 `isRunEventEnvelope`（通过 → `valid`，失败 → `invalid`）。
   - 反例约束：`v: 1` + 未知 `type` → 第 1 步即 `invalid`；版本 / 结构非法优先于 `unknown_type`。
 - `dispatch()` 分支行为（`sse.ts:164` 的 `isRunEventType` 与 `:167-168` 的 `isRunEventEnvelope` 两道严格门由 `classifyRunEvent` 取代）：
@@ -135,7 +135,12 @@ export type AgentEvent =
   - `unknown_type` → 忽略并继续读取后续事件（不调用 `onEvent`、不抛 `ProtocolError`、不终止流）；
   - `unknown_run_end_reason` → **仍调用 `onEvent` 交付放宽后的 `run_end` 事件**（不抛错）：`streamRun` 的 `onEvent` 包装（`sse.ts:270-277`）收到 `run_end` 后置 `terminal = true`，结尾不会因 `!terminal` 抛 `StreamInterruptedError`（`:290-295`），`web/src/App.tsx:447-462` 的 `run_end` 分支可正常执行 `running: false` 与 `markAssistantDone`；未知 `reason` 原样写入 `runEndReason`（`App.tsx:455`），UI 不识别即不作特殊展示；
   - `invalid` → 抛 `ProtocolError`。
-- Web 类型放宽点：`web/src/types.ts:34` 的 `runEndReason` 由 `'completed' | 'max_steps'` 放宽为 `'completed' | 'max_steps' | 'max_tokens' | 'empty_output' | (string & {})`（保留已知值补全并允许未知原因字符串），否则 `App.tsx:455` 赋值 `event.payload.reason` 编译失败；`web/src/types.ts` 同步新增 `thinking_delta` 事件联合类型。
+- Web 类型放宽点（**三处事件交接签名必须同步放宽为 `AnyRunEventEnvelope | WidenedRunEndEnvelope`，否则 `dispatch()` 中 `onEvent(widened)` 直接编译失败**）：
+  - `web/src/types.ts:34`：`runEndReason` 由 `'completed' | 'max_steps'` 放宽为 `'completed' | 'max_steps' | 'max_tokens' | 'empty_output' | (string & {})`（保留已知值补全并允许未知原因字符串），否则 `App.tsx:455` 赋值 `event.payload.reason` 编译失败；`web/src/types.ts` 同步新增 `thinking_delta` 事件联合类型；
+  - `web/src/api/sse.ts:50`（`SseParserHandlers.onEvent` 形参）；
+  - `web/src/api/sse.ts:182`（`StreamRunOptions.onEvent` 形参）；
+  - `web/src/App.tsx:401`（`handleEvent` 形参）。
+  - 交接签名放宽只影响从 SSE 进入的入口；`App.tsx` 的 `run_end` 分支（`:447-462`）按事件 `type` 判别后访问 `payload.reason` 仍成立。
 - `web/src/App.tsx` 对 `thinking_delta` 在本期（v2）**无需生产代码改动**：既有 `switch (event.type)` 的 `default: break;`（`App.tsx:402/488`）天然忽略未知事件且不会编译报错，`MessageList.tsx:29` 只判断 `runEndReason === 'max_steps'`、与思考无关。本期仅补 8.6 第 8 条的可判定用例（不崩溃、流不中断、正文不出现思考文本）；缓冲累积与 `<details>` 折叠区渲染仅列为可选增强，S1 不验收。
 
 ### 3.2 `run_end.reason` 语义表
@@ -418,6 +423,7 @@ async *streamModelTurn(
 - 单一来源：`StepOutput` 不再包含 `thinkingText` / `thinkingDurationMs`，思考文本与起止时间只保存在 `run()` 传入的 `stepThinking` 上，避免 `StepOutput` 与 `stepThinking` 双源；`durationMs` 由 `run()` 在写入记录时根据 `stepThinking.startedAt/endedAt` 计算。
 - 计时口径：在**最后一个 `reasoning_delta`** 处停表——`durationMs = stepThinking.startedAt === undefined ? 0 : Math.max(0, Math.round((stepThinking.endedAt ?? stepThinking.startedAt) - stepThinking.startedAt))`，只覆盖推理阶段，不把随后的正文生成时间算入（避免 7.5 中动态行与摘要耗时不符的现象）。时钟使用 `Agent` 内部 `Date.now()`，**不新增公开 `AgentOptions.now` 注入**（遵循 AGENT.md §6 不做投机性抽象；同侧既有先例是 CLI 的 `StreamTurnOptions.clock`）；单元测试使用 Node 内置 `mock.timers`（`mock.timers.enable({ apis: ['Date'] })` + `mock.timers.setTime(...)`）推进时间，不依赖生产代码暴露钩子。
 - `stepThinking.text === ''` 时不产生 thinking 记录。
+- 告警注入：`AgentOptions` 增加可选 `warn?: (message: string) => void`（未提供时默认 `(m) => console.warn(\`[agent] ${m}\`)`，与 `src/session/file.ts:15-16/43` 的注入 `warn` 先例及 `OffloadOptions.warn` 保持一致），用于 `finally` 补写思考记录失败等非致命告警；Agent 内部**不直接调用裸 `console.warn`**（遵循 `AGENT.md:421`「不在 agent 内部耦合日志或 UI」）。`bootstrap` 不新增配置字段，按默认实现注入即可，测试可注入假 `warn` 断言。
 
 #### 5.2.2 写入思考记录（`AgentRuntime.run` 循环内）
 
@@ -432,10 +438,10 @@ async *streamModelTurn(
 3. **异常路径同样落盘（step 级 finally + `written` 守卫 + 异常隔离）**：`run()` 的 step 循环中，为**每一次模型流调用**新建独立 `stepThinking: StepThinkingState = { text: '', written: false }`（每轮 step 新建，作用域严格限定在单个 step 内，多 step 之间不串状态），并把该 step 的模型调用包装为 `try/catch/finally`：
    - `streamModelTurn(signal, stepThinking)` 每产出 `reasoning_delta` 时更新该对象（不依赖正常返回值；`StepOutput` 不再携带思考字段，单一来源见 5.2.1）；
    - 正常路径按第 1 条处理（先置 `written = true` 再写入）：若写入抛 `SESSION_IO_ERROR`，直接抛出该 IO 错误，`finally` 不再重试；
-   - `finally` 中仅当 `!stepThinking.written && stepThinking.text !== '' && persist` 时，按第 1 条同一套截断与记录规则补写一次，且**补写整体包在 `try/catch` 中**：补写失败（例如同样抛 `SESSION_IO_ERROR`）不覆盖当前正在抛出的原始异常，仅以 `console.warn` 记录一次（与 `result-store` 默认 warn 出口一致）；随后异常继续向上抛出。因此正常路径只写 1 条、Provider 异常路径（`PROVIDER_STREAM_INCOMPLETE`、流解析错误、网络错误、Abort 取消）也最多写 1 条，且原始异常不会被 `finally` 的二次错误替换；
+   - `finally` 中仅当 `!stepThinking.written && stepThinking.text !== '' && persist` 时，按第 1 条同一套截断与记录规则补写一次，且**补写整体包在 `try/catch` 中**：补写失败（例如同样抛 `SESSION_IO_ERROR`）不覆盖当前正在抛出的原始异常，仅通过注入的 `this.warn('思考记录补写失败：<message>')` 记录一次（默认 `[agent]` 前缀 `console.warn`，见 5.2.1；测试注入假 `warn` 断言）；随后异常继续向上抛出。因此正常路径只写 1 条、Provider 异常路径（`PROVIDER_STREAM_INCOMPLETE`、流解析错误、网络错误、Abort 取消）也最多写 1 条，且原始异常不会被 `finally` 的二次错误替换；
    - 代价是会话文件可能出现「只有 `thinking` 记录、没有对应 assistant 消息」的条目，回放与 `repairToolUsePairs` 均不受影响（`thinking` 不进入 `messages`，见 10.1 第 10 条）。
 
-注意：即使本 step 最终走 `empty_output`（见 5.4.2），只要产生了 `thinkingText` 且 `persist` 为 true，思考记录仍要写入，便于事故复盘；但不写 assistant 消息。
+注意：即使本 step 最终走 `empty_output`（见 5.4.2），只要 `stepThinking.text` 非空且 `persist` 为 true，思考记录仍要写入，便于事故复盘；但不写 assistant 消息。
 
 #### 5.2.3 事件顺序保证
 
@@ -615,12 +621,12 @@ resultOffload?: {
   previewBytes: number;
   /** 配置解析出的项目根目录，运行期 realpath 围栏复核使用（与 OffloadOptions.projectRoot 对应） */
   projectRoot: string;
-  /** 失败降级时的告警输出，默认 console.warn */
+  /** 失败降级时的告警输出；未提供时由 result-store 默认使用带 `[result-store]` 前缀的 console.warn */
   warn?: (message: string) => void;
 };
 ```
 
-`src/runtime/bootstrap.ts` 在 `createAgent` 时由 `config.tools.results` 与 `config.projectRoot` 组装传入（`dir`、`thresholdBytes`、`previewBytes`、`projectRoot` 一一对应 `OffloadOptions` 同名字段）；`storage: memory` 的会话同样应用（内存会话 messages 里的 stub 同样利于压缩后续请求体积，且文件已落盘）。
+`src/runtime/bootstrap.ts` 在 `createAgent` 时由 `config.tools.results` 与 `config.projectRoot` 组装传入（`dir`、`thresholdBytes`、`previewBytes`、`projectRoot` 一一对应 `OffloadOptions` 同名字段；`warn` 若 `AgentOptions.resultOffload` 上显式提供了则一并透传给 `offloadToolResult`，未提供则不传、由 result-store 使用默认带前缀 `console.warn`）；`storage: memory` 的会话同样应用（内存会话 messages 里的 stub 同样利于压缩后续请求体积，且文件已落盘）。
 
 #### 5.5.2 外置算法（新增模块 `src/tools/result-store.ts`）
 
@@ -632,6 +638,8 @@ export interface OffloadOptions {
   thresholdBytes: number;
   previewBytes: number;
   projectRoot: string;
+  /** 可选告警出口；未提供时模块内部使用 `(m) => console.warn(\`[result-store] ${m}\`)`（非静默） */
+  warn?: (message: string) => void;
 }
 
 export interface OffloadResult {
@@ -645,13 +653,15 @@ export function offloadToolResult(content: string, options: OffloadOptions): Off
 // 从 `./utf8.ts` 导入 `sliceUtf8Prefix(buffer, maxBytes)`（S1 已创建，不再在本模块重复实现或导出）
 ```
 
+内部先解析告警出口：`const warn = options.warn ?? ((m: string) => console.warn(\`[result-store] ${m}\`))`；下文步骤 3、6 中的 `warn(...)` 均指该已解析出口（不使用会静默的 `options.warn?.(...)`）。
+
 步骤：
 
 1. `bytes = Buffer.byteLength(content, 'utf8')`；若 `options.thresholdBytes <= 0 || bytes <= options.thresholdBytes` → 返回 `{ content, offloaded: false }`（等于阈值不外置）。
 2. 计算 `sha256 = createHash('sha256').update(content, 'utf8').digest('hex')`；`filePath = path.join(options.dir, `${sha256}.txt`)`。
 3. 目录与路径安全：
    - **独立实现围栏，不依赖配置层**：`src/config/validate.ts` 的 `resolveRealPath` 是私有函数，且依赖方向为 `config → tools`，`src/tools/` 不能反向依赖 `src/config/`（违反 AGENT.md §4）。因此在本模块内独立实现 realpath 围栏判定（私有函数，例如 `isPathInsideRoot` / `resolveRealDir`），与配置层 `inspectResultDir` 各自实现、由共享 fixture 对齐三态判定（参照 AGENT.md §4.10 memory 的 `inspectMemoryPath` / `inspectMemoryDir` 先例）。校验 `options.dir` 位于 `options.projectRoot` 内（`dir` 不存在时先校验其最近存在的祖先在根内），再 `mkdirSync(dir, { recursive: true, mode: 0o700 })`，创建后再次按 realpath 校验；配置层负责启动期报错，运行层复核防止检查后目录被替换为符号链接；
-   - 若目标文件已存在：先查模块内 `damagedPaths: Set<string>`，命中则直接按步骤 6 降级（不再读盘、不再重算、不再告警）；否则 `lstatSync` 检查必须是普通文件（非符号链接、非目录），并读取该文件校验 `size === bytes` 且重算 `sha256` 与文件名一致；两项都匹配才复用以保持内容寻址幂等。残留文件被手工改写、截断或 0 字节导致任一不匹配时：把 `filePath` 加入 `damagedPaths`，不删除该文件，调用 `warn` 一次（文案提示手工清理该残留文件，同进程内需重启进程才会重新校验），按步骤 6 降级；后续同一路径直接命中缓存静默降级。模块额外导出仅测试用复位函数 `resetDamagedPathsForTest()`（清空 `damagedPaths`，仅在 `test/tools/result-store.test.ts` 的用例间调用，生产代码禁止调用，见 10.1 第 12 条）；
+   - 若目标文件已存在：先查模块内 `damagedPaths: Set<string>`，命中则直接按步骤 6 降级（不再读盘、不再重算、不再告警）；否则 `lstatSync` 检查必须是普通文件（非符号链接、非目录），并读取该文件校验 `size === bytes` 且重算 `sha256` 与文件名一致；两项都匹配才复用以保持内容寻址幂等。残留文件被手工改写、截断或 0 字节导致任一不匹配时：把 `filePath` 加入 `damagedPaths`，不删除该文件，调用已解析的 `warn` 一次（文案提示手工清理该残留文件，同进程内需重启进程才会重新校验），按步骤 6 降级；后续同一路径直接命中缓存静默降级。模块额外导出仅测试用复位函数 `resetDamagedPathsForTest()`（清空 `damagedPaths`，仅在 `test/tools/result-store.test.ts` 的用例间调用，生产代码禁止调用，见 10.1 第 12 条）；
    - 写入使用 POSIX 安全模式：`openSync(filePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`（`O_NOFOLLOW` 与 `O_EXCL` 同用；Windows 下 `O_NOFOLLOW` 不存在时按平台省略，保持 `O_EXCL`）；写入前后用同一 fd `fstatSync` 确认是普通文件，`writeSync` 一次性写入 `Buffer.from(content, 'utf8')`，`fsyncSync` 后关闭；
    - `EEXIST`：说明并发或已有同名文件，回到「已存在则查 `damagedPaths` / lstat + 大小/哈希校验后复用」分支；若已在 `damagedPaths` 中，或 `lstat` 发现符号链接/目录/非常规文件，或大小/哈希校验不一致（记入 `damagedPaths` 并只 warn 一次）→ 走步骤 6 降级。
 4. 构造预览：`previewBuf = sliceUtf8Prefix(Buffer.from(content, 'utf8'), options.previewBytes)`（**不要先 `subarray(0, previewBytes)` 预截断**，否则 `buffer.length <= maxBytes` 快速路径会跳过多字节边界回退）；若预览中最后一个 `\n` 的位置 ≥ `previewBuf.length / 2`，截到该换行（不含换行；`\n` 为单字节 ASCII，截断后尾部天然落在字符边界，无需二次回退）。`preview = previewBuf.toString('utf8')`；`previewBytesActual = previewBuf.length`。
@@ -671,7 +681,7 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 ```
 
    返回 `{ content: body, offloaded: true, filePath, bytes }`。
-6. 失败降级：任何文件系统错误（权限、磁盘、路径越界、符号链接冲突等）或已存在文件的类型/大小/哈希校验失败不抛出，调用 `options.warn?.('工具结果外置失败，已回退为原样返回：<message>')`（`damagedPaths` 命中的后续调用静默降级、不再重复 warn），返回 `{ content, offloaded: false }`。
+6. 失败降级：任何文件系统错误（权限、磁盘、路径越界、符号链接冲突等）或已存在文件的类型/大小/哈希校验失败不抛出，调用已解析的 `warn('工具结果外置失败，已回退为原样返回：<message>')`（`damagedPaths` 命中的后续调用静默降级、不再重复 warn），返回 `{ content, offloaded: false }`。
 
 #### 5.5.3 `sliceUtf8Prefix` 规则（实现于 `src/tools/utf8.ts`，S1 创建）
 
@@ -723,25 +733,25 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 | `src/session/types.ts` | S1 | `ThinkingRecord`、`Session.thinking`、`Session.appendThinking`（破坏性公共 API 变更，随 v0.7.0 并在 AGENT.md 标注） |
 | `src/session/memory.ts` | S1 | 实现 `thinking` 列表与 `appendThinking`；`clear` 同步清空 |
 | `src/session/file.ts` | S1 | 追加/回放 `type: "thinking"` 记录；校验与告警；`clear` 语义 |
-| `src/agent.ts` | S1/S2/S3 | 转发思考事件、写思考记录（step 级 `finally` + `written` 守卫；`sliceUtf8Prefix` 来自 `src/tools/utf8.ts`）；捕获 finish reason；`empty_output` / 续写；工具结果外置钩子；新增 `AgentOptions` 仅 `thinking` / `continuation` / `resultOffload`（**不新增 `now`**，测试用 `mock.timers`） |
+| `src/agent.ts` | S1/S2/S3 | 转发思考事件、写思考记录（step 级 `finally` + `written` 守卫，补写失败经注入 `warn` 上报；`sliceUtf8Prefix` 来自 `src/tools/utf8.ts`）；捕获 finish reason；`empty_output` / 续写；工具结果外置钩子；新增 `AgentOptions` 仅 `thinking` / `continuation` / `resultOffload` / `warn`（不新增 `now`，测试用 `mock.timers`） |
 | `src/tools/utf8.ts`（新增） | S1 | 纯函数 `sliceUtf8Prefix`，供 Agent 思考截断、CLI 回调缓存截断与 S3 `result-store` 预览截断共享；不依赖其他项目模块 |
-| `src/tools/result-store.ts`（新增） | S3 | `offloadToolResult`、独立 realpath 围栏、安全写盘（大小/哈希复核）、`damagedPaths` 进程内缓存（损坏残留仅 warn 一次）、仅测试用 `resetDamagedPathsForTest()` 与降级；从 `./utf8.ts` 导入 `sliceUtf8Prefix` |
+| `src/tools/result-store.ts`（新增） | S3 | `offloadToolResult`、`OffloadOptions.warn`（未提供时默认带 `[result-store]` 前缀 `console.warn`）、独立 realpath 围栏、安全写盘（大小/哈希复核）、`damagedPaths` 进程内缓存（损坏残留仅 warn 一次）、仅测试用 `resetDamagedPathsForTest()` 与降级；从 `./utf8.ts` 导入 `sliceUtf8Prefix` |
 | `src/cli.ts` | S1/S2 | `formatCharCount`；思考三档展示与 `text_delta` / `tool_start` 收尾、`show: off` 仍回调；`onThinkingComplete` 缓存（`sliceUtf8Prefix` 来自 `src/tools/utf8.ts`）；`buildReplHints` 纯函数；扩展 `RunReplOptions` 并让 `runRepl` / `main` 透传 `thinkingShow/Persist/MaxBytes`；`/thinking`；`run_end` 新提示 |
 | `src/config/types.ts` | S1/S2/S3 | 新增配置类型与 Resolved 类型 |
 | `src/config/normalize.ts` | S1/S2/S3 | 新增键列表与 schema |
 | `src/config/validate.ts` | S1/S2/S3 | `resolveConfig()` 内联 agent 解析处补齐 `thinking` / `continuation` 默认值；`extraBody` 保留字段与 provider 限制；`resolveTools` 补 `results` 默认值与 `previewBytes` 关系校验、独立 `inspectResultDir` 围栏 |
 | `src/config/index.ts` | S1/S2/S3 | 新增范围常量与 `limitRange` 区间收敛辅助（既有 `limitValue` 不动）；`applyAgentLimits` / `applyToolsLimits` 扩展（未信任分支仅对 `agent.*` 新字段可达；`tools` 段已在 `stripUntrustedLayerFields` 整段删除，`results.*` 不走未信任分支）；导出类型 |
 | `src/runtime/bootstrap.ts` | S1/S2/S3 | 向 Agent 传 thinking / continuation 配置；`resultOffload` 传入 `dir` / `thresholdBytes` / `previewBytes` / `projectRoot` |
-| `src/index.ts` | S1/S2/S3 | 导出新类型（`ThinkingRecord`、相关 Resolved 类型）与 `offloadToolResult`（按需） |
+| `src/index.ts` | S1/S2/S3 | 导出新类型（`ThinkingRecord`、相关 Resolved 类型）与 `offloadToolResult`（按需）；**不得重导出 `resetDamagedPathsForTest`**（仅测试用，见 10.1 第 12 条） |
 | `AGENT.md` | S1/S2/S3 | 按 §3 DoD 同步 §4.4 Session（新成员与破坏性变更）、§4.5 Agent 与事件（`reasoning_delta`、`run_end` 新 reason）、§4.7 CLI（三档展示与 `/thinking`）、目录结构新增 `src/tools/utf8.ts`（S1）与 `src/tools/result-store.ts`（S3） |
 | `packages/contract/src/events.ts` | S1/S2 | `CONTRACT_VERSION` 1→2；增 `thinking_delta` 事件类型与 payload `{ text: string }`；`run_end.reason` 扩展 `max_tokens` / `empty_output` |
-| `packages/contract/src/validate.ts` | S1/S2 | 校验 `thinking_delta` payload 与新的 `run_end.reason`；版本断言更新为 2；新增宽松分类器 `classifyRunEvent(raw, expectedEvent?)`（`valid` / `unknown_type` / `unknown_run_end_reason` / `invalid`，固定判定顺序见 3.1）供 Web `dispatch()` 使用；严格 `isRunEventEnvelope` 保持拒绝未知 reason |
-| `packages/contract/src/index.ts` | S1/S2 | barrel 重导出 `classifyRunEvent` 与 `RunEventClassification` / `WidenedRunEndEnvelope`（web/server 从 `@harness/web-contract` 包根导入）；修改后须先 `pnpm --filter @harness/web-contract build` 生成被 gitignore 的 `dist/`，子包才能看到新导出 |
+| `packages/contract/src/validate.ts` | S1/S2 | 校验 `thinking_delta` payload 与新的 `run_end.reason`；版本断言更新为 2；新增宽松分类器 `classifyRunEvent(raw, expectedEvent?)`（`valid` 返回 `AnyRunEventEnvelope`；`valid` / `unknown_type` / `unknown_run_end_reason` / `invalid`，固定判定顺序见 3.1；信封字段与 `isUsageWire` 复用严格校验共享谓词）供 Web `dispatch()` 使用；严格 `isRunEventEnvelope` 保持拒绝未知 reason |
+| `packages/contract/src/index.ts` | S1/S2 | barrel 重导出 `classifyRunEvent` 与 `RunEventClassification` / `WidenedRunEndEnvelope`（web/server 从 `@harness/web-contract` 包根导入）；修改后须先执行 `pnpm build && pnpm --filter @harness/web-contract build`（根包与契约包 `dist/` 均被 gitignore；server 从 `learn-agent` 根包导入并指向根 `dist/`），子包才能看到新导出与新类型 |
 | `server/src/app.ts` | S1/S2 | `mapAgentEvent` 增加 `reasoning_delta → thinking_delta` 分支；扩展 `finishedReason` 窄联合类型（`src/app.ts:564`）为 `'completed' \| 'max_steps' \| 'max_tokens' \| 'empty_output' \| 'error' \| 'cancelled'`，`event.reason` 直接透传，落日志（`:685`）记录真实 `reason`；`/api/meta`（`:897`）的 `contractVersion: CONTRACT_VERSION` 随 bump 变为 2（更新 `server/test/auth.test.ts:271` 断言，确认无外部依赖 `=== 1`） |
 | `server/src/ops/metrics.ts` | S2 | **必改**：`render()` 的固定数组（`src/ops/metrics.ts:100`）追加 `'max_tokens'`、`'empty_output'`，两个新 reason **各自独立成桶**（不并入 `completed` 或 `error`）；同步指标测试 |
 | `server/test/runs.test.ts`、`packages/contract/test/contract.test.ts`、server 指标测试 | S1/S2 | 新增事件映射、契约版本 2、新 reason 与新指标桶用例 |
-| `web/src/types.ts`、`web/src/api/sse.ts`、`web/test/*` | S1/S2 | 同步事件联合类型与版本 2；`types.ts:34` 的 `runEndReason` 放宽为 `'completed' \| 'max_steps' \| 'max_tokens' \| 'empty_output' \| (string & {})`（允许未知 reason 原值写入 `App.tsx:455`）；`dispatch()` 调用 `classifyRunEvent(parsed, expectedEvent)` 取代 `isRunEventType`（`:164`）与 `isRunEventEnvelope`（`:167-168`）两道门：`unknown_type` 忽略并继续，`unknown_run_end_reason` **仍调用 `onEvent` 交付放宽后的 `run_end`**（使 `streamRun` 的 `onEvent` 包装置 `terminal = true`，避免结尾误抛 `StreamInterruptedError`），`invalid` 仍抛 `ProtocolError`；补兼容用例 |
-| `web/src/App.tsx`、`web/src/components/MessageList.tsx` | S1（仅测试，无生产代码改动） | 既有 `App.tsx:402/488` 的 `default: break;` 已天然忽略 `thinking_delta`，不崩溃、不中断流、不参与正文渲染；`MessageList.tsx:29` 只判断 `runEndReason === 'max_steps'`，与思考无关。本期仅补 8.6 第 8 条用例，不改生产代码；缓冲累积与 `<details>` 折叠列为可选增强，S1 不验收 |
+| `web/src/types.ts`、`web/src/api/sse.ts`、`web/test/*` | S1/S2 | 同步事件联合类型与版本 2；事件交接签名三处放宽为 `AnyRunEventEnvelope \| WidenedRunEndEnvelope`：`sse.ts:50`（`SseParserHandlers.onEvent`）、`sse.ts:182`（`StreamRunOptions.onEvent`）、`App.tsx:401`（`handleEvent` 形参）；`types.ts:34` 的 `runEndReason` 放宽为 `'completed' \| 'max_steps' \| 'max_tokens' \| 'empty_output' \| (string & {})`（允许未知 reason 原值写入 `App.tsx:455`）；`dispatch()` 调用 `classifyRunEvent(parsed, expectedEvent)` 取代 `isRunEventType`（`:164`）与 `isRunEventEnvelope`（`:167-168`）两道门：`unknown_type` 忽略并继续，`unknown_run_end_reason` **仍调用 `onEvent` 交付放宽后的 `run_end`**（使 `streamRun` 的 `onEvent` 包装置 `terminal = true`，避免结尾误抛 `StreamInterruptedError`），`invalid` 仍抛 `ProtocolError`；补兼容用例 |
+| `web/src/App.tsx`、`web/src/components/MessageList.tsx` | S1（仅 `handleEvent` 形参类型与测试，无行为改动） | `App.tsx:401` 的 `handleEvent` 形参按上条放宽为 `AnyRunEventEnvelope \| WidenedRunEndEnvelope`（类型适配，行为不变）；既有 `App.tsx:402/488` 的 `default: break;` 已天然忽略 `thinking_delta`，不崩溃、不中断流、不参与正文渲染；`MessageList.tsx:29` 只判断 `runEndReason === 'max_steps'`，与思考无关。本期仅补 8.6 第 8 条用例，不改行为；缓冲累积与 `<details>` 折叠列为可选增强，S1 不验收 |
 | `server/src/app.ts`（透传确认）、`web/src/components/ToolCard.tsx`、`web/test/*` | S3 | 确认 stub 透传/渲染无长度/结构假设：`app.ts:423` 直接透传 `event.result.content`；`ToolCard.tsx` 直接渲染文本、不做 JSON/结构解析，但其 `LongText` 以 2000 **字符**为折叠阈值（`ToolCard.tsx:5`，按 `text.length` 判定）——默认 `previewBytes = 4096` 时 stub 约 4.2K 字符，**默认配置即会折叠为前 2000 字符 + 「展开」按钮**，展开可见完整预览；补一条 stub 文本透传/渲染用例（断言渲染文本且可展开，不要断言「不折叠」） |
 | `.harness/config.example.yaml` | S1/S2/S3 | 追加示例配置段 |
 | `.gitignore` | S3 | 追加 `.harness/results/` |
@@ -851,7 +861,13 @@ preview (first 4096 bytes):
 
 ## 8. 测试计划
 
-全部测试离线执行，沿用注入假 `fetch`、假写入器、假时钟的模式。验收命令必须覆盖全部子包：先 `pnpm --filter @harness/web-contract build`（契约包 `exports` 指向已被 `.gitignore` 忽略的 `dist/`，新增导出后必须重新构建），再 `pnpm -r typecheck && pnpm -r test`（根 `pnpm typecheck` / `pnpm test` 只覆盖 `src` / `test` / `examples`，不含 `packages/contract`、`server`、`web`，单独跑会给假绿灯）。
+全部测试离线执行，沿用注入假 `fetch`、假写入器、假时钟的模式。验收必须使用全仓命令：
+
+```sh
+pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck && pnpm -r --include-workspace-root test
+```
+
+原因：① `pnpm -r` 默认不含根包（仓库无 `.npmrc`，`include-workspace-root` 默认 `false`，`pnpm -r exec` 只列出 `@harness/web-contract` / `@harness/web-client` / `@harness/web-server`），而 S1–S3 绝大部分代码在根包 `src/` + `test/`，必须加 `--include-workspace-root`；② `server/src/*` 从 `learn-agent` 导入、指向根包被 `.gitignore` 忽略的 `dist/`，只构建契约包时 server 的类型检查/测试会跑在陈旧根 `dist` 上（步骤 1.1 的 exhaustive switch 报错不会触发、8.6 第 3 条会假绿），因此必须先执行根包 `pnpm build`（顺序与 `deploy/Dockerfile` 一致）。根 `pnpm typecheck` / `pnpm test` 只覆盖根包、漏子包，同样不能作为验收依据。
 
 ### 8.1 Provider（`test/providers/openai-compatible.test.ts`、`anthropic.test.ts`）
 
@@ -875,13 +891,13 @@ preview (first 4096 bytes):
 7. 续写后命中空输出：`empty_output` 结束，部分正文保留。
 8. 纯空 `stop`（无文本无工具非 max_tokens）：`empty_output` 且不写空消息。
 9. 工具结果外置：结果字节数 > 阈值时 `tool_end.result.content` 为 stub、会话中为 stub、磁盘文件内容等于原文；等于阈值时不外置；`thresholdBytes: 0` 关闭。
-10. 外置失败降级：注入不可写目录 / 目标为符号链接时返回原文并调用 `warn`，run 正常完成。
+10. 外置失败降级：注入不可写目录 / 目标为符号链接时返回原文并通过注入的 `warn`（`AgentOptions.resultOffload.warn` 透传）告警，run 正常完成；未注入 `warn` 时降级为默认带 `[result-store]` 前缀的 `console.warn`（非静默）。
 11. 既有工具错误结果路径（未注册工具、参数校验失败）不经过外置。
-12. 思考耗时停表：用 Node 内置 `mock.timers`（`enable({ apis: ['Date'] })`）在 reasoning 事件之后、text 事件之前推进时间，断言 `thinkingDurationMs` 只计算到最后一个 `reasoning_delta`，不包含正文生成时间；不依赖任何 `AgentOptions` 注入钩子。
+12. 思考耗时停表：用 Node 内置 `mock.timers`（`enable({ apis: ['Date'] })`）在 reasoning 事件之后、text 事件之前推进时间，断言写入 `session.thinking` 记录的 `durationMs` 只计算到最后一个 `reasoning_delta`，不包含正文生成时间；不依赖任何时钟注入钩子（`AgentOptions` 不提供 `now`）。
 13. Provider 异常路径：流中途抛 `PROVIDER_STREAM_INCOMPLETE` 或解析错误时，已收到的思考仍写入 `session.thinking`（`persist: true`）且仅 1 条，异常继续向上抛出；`persist: false` 时不写入。
-14. step 级状态隔离：第 1 步正常产出思考、第 2 步抛错时，两条 thinking 记录的 `step` / `text` / `durationMs` 各自正确，不出现状态串用或重复写入；断言 `StepOutput` 不再携带思考字段（`stepThinking` 为唯一来源）。
+14. step 级状态隔离：第 1 步正常产出思考、第 2 步抛错时，两条 thinking 记录的 `step` / `text` / `durationMs` 各自正确，不出现状态串用或重复写入（`StepOutput` 无思考字段由 `typecheck` 保证，可加 `// @ts-expect-error` 编译期断言，运行时不判定）。
 15. 正常路径写入失败：`appendThinking` 抛 `SESSION_IO_ERROR` 时原样抛出该 IO 错误，`finally` 因 `written` 已提前置位不再二次写入。
-16. 异常路径写入隔离：Provider 抛错且 `finally` 补写也抛 `SESSION_IO_ERROR` 时，最终向上抛出的是原始 Provider 错误（补写失败仅 `console.warn`，不替换原异常）。
+16. 异常路径写入隔离：Provider 抛错且 `finally` 补写也抛 `SESSION_IO_ERROR` 时，最终向上抛出的是原始 Provider 错误，且注入的 `AgentOptions.warn` 被调用一次（消息含 `思考记录补写失败`）；生产默认 `warn` 带 `[agent]` 前缀输出到 `console.warn`（可用假 `warn` 或 stub `console.warn` 断言）。
 
 ### 8.3 Session（`test/session.test.ts`）
 
@@ -918,7 +934,7 @@ preview (first 4096 bytes):
 2. `run_end` reason 为 `max_tokens` / `empty_output` 时校验通过；旧值仍通过；未知值被严格 `isRunEventEnvelope` 拒绝。
 3. `mapAgentEvent` 对 `reasoning_delta` 产出 `thinking_delta` 信封；`finishedReason` 可接受并透传两个新 reason，落日志记录真实 `reason`；服务端转发流不中断。
 4. `metrics.render()` 输出包含 `max_tokens` 与 `empty_output` 两个独立桶（计数值分别正确，不合并进其他桶）。
-5. `classifyRunEvent(raw, expectedEvent?)` 分类用例按 3.1 固定顺序覆盖全部边界：合法事件 → `valid`；版本不符（`v: 1`）→ `invalid`；信封必填字段缺失/类型错误 → `invalid`；`expectedEvent` 与 `type` 不一致 → `invalid`（含 `event: text_delta` + `data.type: unknown` 判 `invalid` 而非 `unknown_type`）；`v: 1` + 未知 type → `invalid`（版本优先）；版本/信封/事件名均合法但 `type` 未知 → `unknown_type`；已知 `run_end` 未知 reason 且 payload 基础形状合法 → `unknown_run_end_reason`；`run_end` payload 基础形状非法（如 `reason` 非字符串）→ `invalid`。
+5. `classifyRunEvent(raw, expectedEvent?)` 分类用例按 3.1 固定顺序覆盖全部边界：合法事件 → `valid`（返回类型为 `AnyRunEventEnvelope`，由 `typecheck` 保证可赋给 web 的 `onEvent`）；版本不符（`v: 1`）→ `invalid`；信封必填字段缺失/类型错误 → `invalid`（含 `seq: 0`、`seq: 1.5`、`ts: 123`、`ts: 'not-a-date'`、`runId: ''`）；`expectedEvent` 与 `type` 不一致 → `invalid`（含 `event: text_delta` + `data.type: unknown` 判 `invalid` 而非 `unknown_type`）；`v: 1` + 未知 type → `invalid`（版本优先）；版本/信封/事件名均合法但 `type` 未知 → `unknown_type`；已知 `run_end` 未知 reason 且 payload 基础形状合法 → `unknown_run_end_reason`；`run_end` payload 基础形状非法（如 `reason` 非字符串，或 `usage` 不满足 `isUsageWire`）→ `invalid`。
 6. web 兼容用例（`dispatch()` 改用 `classifyRunEvent(parsed, expectedEvent)` 后）：未知 type → 忽略且流不中断、不调用 `onEvent`（覆盖原 `isRunEventType` 门）；`run_end` 未知 reason → **仍调用 `onEvent` 交付放宽事件**，`streamRun` 置 `terminal = true` 并正常结束（不抛 `StreamInterruptedError`、不抛 `ProtocolError`），`runEndReason` 保留未知 reason 原值，`App.tsx` 的 `run_end` 分支执行收尾（`running: false` / `markAssistantDone`）；非法 JSON / 版本不符 / 结构非法 / 事件名不一致仍抛 `ProtocolError`。`web/test/sse.test.ts:99`（非法 payload）改 `v: 2`，`:91` 的 `{"v":1}` 是版本负例**必须保持 `v: 1` 不变**；web 构建与既有单测通过。
 7. `/api/meta` 响应 `contractVersion` 为 2：更新 `server/test/auth.test.ts:271` 的 `1` → `2`。
 8. `web/src/App.tsx` 最小实现验收（无生产代码改动，仅新增用例）：输入 `thinking_delta` 时组件不崩溃、流不中断、正文消息区不出现思考文本（按既有 `default: break` 忽略判定，不断言缓冲累积）。
@@ -927,7 +943,7 @@ preview (first 4096 bytes):
 
 1. `sliceUtf8Prefix`（实现在 `src/tools/utf8.ts`，用例位于 `test/tools/utf8.test.ts`，**S1 交付**）：ASCII、2/3/4 字节边界、`maxBytes=0`、`buffer.length <= maxBytes`、不产生 U+FFFD。
 2. `offloadToolResult`：阈值边界（等于/大于）、sha256 文件名、重复调用复用同一文件、stub 格式逐字符断言、预览按换行对齐规则、`previewBytesActual` 与省略字节数一致性；**多字节字符恰好跨 `previewBytes` 边界时预览不含 U+FFFD**（验证未先 `subarray` 预截断）；已有同名文件被截断/改写导致大小或哈希不匹配时降级并 `warn`。
-3. 损坏残留一次性告警：每个用例前后调用 `resetDamagedPathsForTest()` 隔离模块级缓存；同一损坏路径连续两次外置，首次读取文件并 `warn` 一次，第二次命中 `damagedPaths` 直接降级（不再读盘、不重算、不再 `warn`）。
+3. 损坏残留一次性告警：每个用例前后调用 `resetDamagedPathsForTest()` 隔离模块级缓存；同一损坏路径连续两次外置，首次读取文件并 `warn` 一次，第二次命中 `damagedPaths` 直接降级（不再读盘、不重算、不再 `warn`）；未注入 `warn` 时默认经 `console.warn('[result-store] ...')` 输出（stub 全局 `console.warn` 断言非静默）。
 4. 符号链接目标 / 非常规文件存在时降级并告警。
 5. 目录不存在时自动创建且权限为 `0o700`，文件权限 `0o600`。
 6. 独立 realpath 围栏判定与配置层 `inspectResultDir` 使用共享 fixture（根目录内、根目录外、符号链接逃逸三态）得到一致结论；`result-store.ts` 不导入 `src/config/*`（可静态检查或依赖方向测试）。
@@ -936,18 +952,24 @@ preview (first 4096 bytes):
 
 ## 9. 实施步骤与验收
 
-依赖顺序：S1 → S2 → S3（S2 的不完整流检测与 S1 共用 Provider 改动，但可独立提交验证）。每个阶段完成后必须执行 `pnpm --filter @harness/web-contract build && pnpm -r typecheck && pnpm -r test`（根命令不含 `packages/contract` / `server` / `web` 子包，不能作为验收依据），并做对应人工验收。
+依赖顺序：S1 → S2 → S3（S2 的不完整流检测与 S1 共用 Provider 改动，但可独立提交验证）。每个阶段完成后必须执行全仓验收命令：
+
+```sh
+pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck && pnpm -r --include-workspace-root test
+```
+
+（必须包含根包 `pnpm build` 与 `--include-workspace-root`，原因见 §8 开头；根命令或缺少任一构建都会假绿），并做对应人工验收。
 
 ### 阶段 S1：思考可见性
 
 | 步骤 | 操作 | 完成标志 / 验收 |
 | --- | --- | --- |
-| 1.1 | 修改 `src/types.ts` 事件类型；同步更新所有 exhaustive switch 的编译报错位置（`src/agent.ts`、`src/cli.ts`、`server/src/app.ts`） | `pnpm --filter @harness/web-contract build && pnpm -r typecheck` 通过 |
+| 1.1 | 修改 `src/types.ts` 事件类型；同步更新所有 exhaustive switch 的编译报错位置（`src/agent.ts`、`src/cli.ts`、`server/src/app.ts`） | `pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck` 通过（根 `pnpm build` 让 server 看到最新根 `dist` 类型，否则 exhaustive switch 报错不会触发） |
 | 1.2 | 扩展 `src/session/types.ts`、`memory.ts`、`file.ts`：`ThinkingRecord`、`appendThinking`、`thinking` 回放与 `clear`；记录 `Session` 破坏性变更 | 8.3 用例通过 |
 | 1.3 | 扩展 Provider 解析思考字段（`openai-compatible.ts`、`anthropic.ts`） | 8.1 的 1–4 用例通过 |
-| 1.4 | 先创建 `src/tools/utf8.ts` 实现 `sliceUtf8Prefix`；再扩展 `AgentRuntime`：转发 `reasoning_delta`、step 级 `finally` + `written` 守卫与异常隔离记录 `thinking`、`stepThinking` 单一来源（`StepOutput` 去掉思考字段）、最后 `reasoning_delta` 停表（内部 `Date.now()`，不新增 `AgentOptions.now`）、支持 `AgentOptions` 的 thinking 配置 | 8.7 第 1 条（utf8）与 8.2 的 1–3、12–16 用例通过（13 可先用任意 ProviderError 桩验证）；原有 Agent 用例全绿 |
+| 1.4 | 先创建 `src/tools/utf8.ts` 实现 `sliceUtf8Prefix`；再扩展 `AgentRuntime`：转发 `reasoning_delta`、step 级 `finally` + `written` 守卫与异常隔离（补写失败经注入 `AgentOptions.warn` 上报，默认带 `[agent]` 前缀 `console.warn`）记录 `thinking`、`stepThinking` 单一来源（`StepOutput` 去掉思考字段）、最后 `reasoning_delta` 停表（内部 `Date.now()`，不新增 `AgentOptions.now`）、支持 `AgentOptions` 的 thinking 配置 | 8.7 第 1 条（utf8）与 8.2 的 1–3、12–16 用例通过（13 可先用任意 ProviderError 桩验证）；原有 Agent 用例全绿 |
 | 1.5 | 扩展配置 `agent.thinking`、新增 `limitRange` 并接入 `applyAgentLimits` | 8.5 中与 thinking 相关用例通过 |
-| 1.6 | 契约 `CONTRACT_VERSION` 1→2、新增 `thinking_delta` 与 `classifyRunEvent(raw, expectedEvent?)`（严格按 3.1 顺序）、并在 `packages/contract/src/index.ts` barrel 重导出后执行 `pnpm --filter @harness/web-contract build`（否则子包看不到新导出）；`/api/meta` 暴露点与 `server/test/auth.test.ts:271` 断言更新、服务端映射；Web `types.ts:34` 放宽 `runEndReason`、`dispatch()` 改用 `classifyRunEvent`（覆盖两道严格门）、`unknown_run_end_reason` 仍调用 `onEvent` 交付放宽事件以置 `terminal`；`App.tsx` 无生产改动，仅补用例 | 8.6 的 1、3、5、6、7、8 用例通过 |
+| 1.6 | 契约 `CONTRACT_VERSION` 1→2、新增 `thinking_delta` 与 `classifyRunEvent(raw, expectedEvent?)`（严格按 3.1 顺序，`valid` 返回 `AnyRunEventEnvelope`，信封字段与 `isUsageWire` 复用严格校验共享谓词）、并在 `packages/contract/src/index.ts` barrel 重导出后执行 `pnpm build && pnpm --filter @harness/web-contract build`（根包与契约包 `dist/` 均需重建，否则子包看不到新导出/新类型且 server 跑在陈旧根 `dist` 上）；`/api/meta` 暴露点与 `server/test/auth.test.ts:271` 断言更新、服务端映射；Web `types.ts:34` 放宽 `runEndReason`，并把 `sse.ts:50`、`sse.ts:182`、`App.tsx:401` 三处事件交接签名放宽为 `AnyRunEventEnvelope \| WidenedRunEndEnvelope`；`dispatch()` 改用 `classifyRunEvent`（覆盖两道严格门）、`unknown_run_end_reason` 仍调用 `onEvent` 交付放宽事件以置 `terminal`；`App.tsx` 除形参类型外无行为改动，仅补用例 | 8.6 的 1、3、5、6、7、8 用例通过 |
 | 1.7 | 实现 CLI 三档展示（`text_delta` / `tool_start` 收尾、`show: off` 仍回调）、`formatCharCount`、`onThinkingComplete` 缓存（截断用 `src/tools/utf8.ts`）、`RunReplOptions` 透传、`buildReplHints`、`/thinking` | 8.4 的 1–8、10 用例通过 |
 | 1.8 | 更新 `.harness/config.example.yaml` | 示例与 4.2 一致 |
 | 1.9 | 更新 `AGENT.md`：§4.4 Session（新成员与破坏性变更）、§4.5 事件与 `run_end`、§4.7 CLI | 文档内容与实现一致，无遗漏公共契约 |
@@ -986,7 +1008,7 @@ S2 验收标准：
 
 | 步骤 | 操作 | 完成标志 / 验收 |
 | --- | --- | --- |
-| 3.1 | 新增 `src/tools/result-store.ts` 实现 `offloadToolResult`（从 `./utf8.ts` 导入 `sliceUtf8Prefix`；含独立 realpath 围栏、大小/哈希复核、`damagedPaths` 一次性告警、仅测试用 `resetDamagedPathsForTest()`、安全写盘与降级） | 8.7 第 2–6 条用例通过（第 1 条已在 S1 通过） |
+| 3.1 | 新增 `src/tools/result-store.ts` 实现 `offloadToolResult`（从 `./utf8.ts` 导入 `sliceUtf8Prefix`；`OffloadOptions.warn` 未提供时默认带 `[result-store]` 前缀 `console.warn`；含独立 realpath 围栏、大小/哈希复核、`damagedPaths` 一次性告警、仅测试用 `resetDamagedPathsForTest()`、安全写盘与降级） | 8.7 第 2–6 条用例通过（第 1 条已在 S1 通过） |
 | 3.2 | 配置层 `tools.results`（归一化、默认值与 `previewBytes` 联动、`limitRange` 范围收敛、独立 `inspectResultDir` 围栏） | 8.5 中与 results 相关用例通过；与 3.1 共享围栏 fixture 结论一致 |
 | 3.3 | `AgentRuntime` 集成外置钩子；`bootstrap` 注入含 `projectRoot` 的 `resultOffload`；`src/index.ts` 按需导出 | 8.2 的 9–11 用例通过 |
 | 3.4 | `.gitignore` 追加 `.harness/results/`；`.harness/config.example.yaml` 增加 `tools.results` 示例 | git status 不出现外置产物 |
@@ -1021,7 +1043,7 @@ S3 验收标准：
 9. **本地模型吞吐参考**：9B 4-bit 约 65 tok/s，`maxTokens: 32768` 最坏可拖 8 分钟以上；在启用思考的本地小模型上建议把 `agent.maxTokens` 降到 4096–8192，并用 `extraBody` 控制思考，或依靠 S3 把输入变小。
 10. **异常路径的孤儿 `thinking` 记录**：Provider 抛错时仍可能写入 `thinking` 记录但没有对应 assistant 消息（见 5.2.2 第 3 条；正常路径与异常路径通过 step 级 `written` 守卫保证合计只写 1 条）；回放、`/thinking`、`repairToolUsePairs` 均按正常数据处理，不要在校验中要求 thinking 必须与 assistant 成对。
 11. **思考耗时与字数口径**：`durationMs` 在最后一个 `reasoning_delta` 处停表；展示「字数」按 Unicode 码点、持久化截断按 UTF-8 字节 `maxBytes`，均为有意设计，见 5.2.1 / 5.3.2。
-12. **仅测试用的导出函数**：`src/tools/result-store.ts` 导出的 `resetDamagedPathsForTest()` 只用于清空模块级 `damagedPaths` 缓存以隔离测试用例，**生产代码禁止调用**；它是模块内闭包状态的唯一复位入口，不通过环境变量或隐藏开关暴露。
+12. **仅测试用的导出函数**：`src/tools/result-store.ts` 导出的 `resetDamagedPathsForTest()` 只用于清空模块级 `damagedPaths` 缓存以隔离测试用例，**生产代码禁止调用，且不得从 `src/index.ts` 重导出**（`src/index.ts` 只按需导出 `offloadToolResult` 等公共 API，见 §6）；它是模块内闭包状态的唯一复位入口，不通过环境变量或隐藏开关暴露。
 
 ### 10.2 常见问题排查
 
@@ -1049,16 +1071,16 @@ S3 验收标准：
 ### S1 完成前
 
 - [ ] `src/types.ts` 事件类型与契约包 `thinking_delta` 已同步，服务端 `mapAgentEvent` 无遗漏分支；`CONTRACT_VERSION` 已 bump 至 2，契约 / 服务端 / Web 同步更新；`/api/meta.contractVersion` 断言改为 2；契约/web 测试硬编码逐个甄别（`:64` 与 `sse.test.ts:91` 版本负例保留 `v: 1`；`contract.test.ts:39`、`sse.test.ts:81` 常量行不改）
-- [ ] 契约新增 `classifyRunEvent(raw, expectedEvent?)`（四态、固定判定顺序：版本/信封/事件名先于 `unknown_type`）并在 `packages/contract/src/index.ts` barrel 重导出；契约包已重新 `pnpm --filter @harness/web-contract build`（`dist/` 被 gitignore，不构建子包看不到新导出）；分类边界用例齐全
-- [ ] Web `dispatch()` 改用 `classifyRunEvent(parsed, expectedEvent)` 取代两道严格门：未知类型忽略且不调 `onEvent`、未知 `run_end.reason` **仍调用 `onEvent` 并置 `terminal = true`**（不抛 `StreamInterruptedError`，`runEndReason` 保留未知原值且 `web/src/types.ts:34` 已放宽类型）、非法仍抛 `ProtocolError`；`App.tsx` 无生产改动（既有 `default: break`），仅补 8.6 第 8 条用例
+- [ ] 契约新增 `classifyRunEvent(raw, expectedEvent?)`（四态、固定判定顺序：版本/信封/事件名先于 `unknown_type`；`valid` 返回 `AnyRunEventEnvelope`；信封字段 `seq`/`ts`/`runId`/`sessionId` 与 `isUsageWire` 复用严格校验共享谓词）并在 `packages/contract/src/index.ts` barrel 重导出；已执行 `pnpm build && pnpm --filter @harness/web-contract build`（根包与契约包 `dist/` 均被 gitignore，不重建子包看不到新导出/新类型且 server 跑在陈旧根 `dist` 上）；分类边界用例齐全
+- [ ] Web `dispatch()` 改用 `classifyRunEvent(parsed, expectedEvent)` 取代两道严格门：未知类型忽略且不调 `onEvent`、未知 `run_end.reason` **仍调用 `onEvent` 并置 `terminal = true`**（不抛 `StreamInterruptedError`，`runEndReason` 保留未知原值）、非法仍抛 `ProtocolError`；`web/src/types.ts:34` 放宽 `runEndReason`，`sse.ts:50`、`sse.ts:182`、`App.tsx:401` 三处事件交接签名放宽为 `AnyRunEventEnvelope | WidenedRunEndEnvelope`（`App.tsx` 除形参类型外无行为改动），仅补 8.6 第 8 条用例
 - [ ] `src/tools/utf8.ts` 已交付并含 8.7 第 1 条单测；S1 的 Agent / CLI 截断复用该模块，不依赖 S3 的 `result-store.ts`
 - [ ] 思考事件不进入 `messages`；假 fetch 断言下一轮请求体不含思考文本
 - [ ] `thinking` 记录回放、非法记录告警、`clear()` 同步清空均有测试
 - [ ] `summary` / `full` 在 TTY 与非 TTY、`off`（仍触发 `onThinkingComplete`）、`text_delta` / `tool_start` 前收尾、异常中断下的输出与 ANSI 收尾有测试
-- [ ] 思考耗时在最后一个 `reasoning_delta` 停表（测试用 `mock.timers`，未新增 `AgentOptions.now`）；step 级 `finally` + `written` 守卫保证正常/异常路径各只写 1 条 `thinking` 记录，多 step 状态隔离有测试
+- [ ] 思考耗时在最后一个 `reasoning_delta` 停表（测试用 `mock.timers`，未新增 `AgentOptions.now`）；step 级 `finally` + `written` 守卫保证正常/异常路径各只写 1 条 `thinking` 记录，补写失败经注入 `AgentOptions.warn`（默认 `[agent]` 前缀 `console.warn`）上报且不覆盖原异常，多 step 状态隔离有测试
 - [ ] `/thinking` 三种来源（session / 回调缓存 / 无记录）与 `/clear` 后清空有测试；`buildReplHints` 两个分支有新增用例
 - [ ] `AGENT.md` §4.4 Session（含破坏性变更）/ §4.5 事件与 `run_end` / §4.7 CLI 已同步；目录结构已登记 `src/tools/utf8.ts`
-- [ ] `pnpm --filter @harness/web-contract build && pnpm -r typecheck && pnpm -r test` 全绿；本地 vllm-mlx 人工验收通过
+- [ ] `pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck && pnpm -r --include-workspace-root test` 全绿；本地 vllm-mlx 人工验收通过
 
 ### S2 完成前
 
@@ -1073,12 +1095,12 @@ S3 验收标准：
 ### S3 完成前
 
 - [ ] `offloadToolResult` 阈值边界、UTF-8 截断（预览未预截断、多字节跨边界无 U+FFFD）、预览换行对齐、stub 逐字格式均有测试
-- [ ] 外置目录围栏独立实现且与 config 层共享 fixture；无 `tools → config` 依赖；`O_NOFOLLOW` + `O_EXCL`、已存在文件类型/大小/哈希校验、`damagedPaths` 同路径仅告警一次（用例间调用 `resetDamagedPathsForTest()` 隔离）与失败降级路径有测试；`sliceUtf8Prefix` 复用 `src/tools/utf8.ts`
+- [ ] 外置目录围栏独立实现且与 config 层共享 fixture；无 `tools → config` 依赖；`O_NOFOLLOW` + `O_EXCL`、已存在文件类型/大小/哈希校验、`damagedPaths` 同路径仅告警一次（用例间调用 `resetDamagedPathsForTest()` 隔离且该函数不重导出到 `src/index.ts`）与失败降级路径有测试；`OffloadOptions.warn` 未提供时默认带 `[result-store]` 前缀 `console.warn`（非静默）；`sliceUtf8Prefix` 复用 `src/tools/utf8.ts`
 - [ ] `tools.results` 配置默认值（含 `previewBytes` 与阈值联动）、可信层 `limitRange` 范围收敛（`results.*` 不依赖不可达的未信任分支）、`previewBytes` 关系校验使用收敛后阈值、`agent.*` 未信任忽略、`dir` 解析与未信任层整段剥离有测试
 - [ ] `.harness/results/` 已加入 `.gitignore`，文件/目录权限符合 `0o600` / `0o700`；`.harness/config.example.yaml` 已更新
 - [ ] `AGENT.md` 目录结构已登记 `src/tools/result-store.ts`；server `app.ts:423` 透传与 `ToolCard.tsx` 渲染 stub 无结构假设并有测试（长预览按既有 2000 字符阈值折叠并可展开，不断言不折叠）
 - [ ] 微信读书场景人工验收：会话记录为 stub，原文可查，模型结论正确；Skill 投影脚本生效
-- [ ] 全套 `pnpm --filter @harness/web-contract build && pnpm -r typecheck && pnpm -r test` 与既有功能回归通过
+- [ ] 全套 `pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck && pnpm -r --include-workspace-root test` 与既有功能回归通过
 
 ---
 
