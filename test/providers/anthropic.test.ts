@@ -372,3 +372,104 @@ test('AnthropicProvider 处理流内错误与预取消信号', async () => {
   );
   assert.equal(called, false);
 });
+
+test('AnthropicProvider 将 thinking_delta 映射为 reasoning_delta 并忽略 signature/redacted', async () => {
+  const fakeFetch = (async () =>
+    eventStream([
+      { type: 'message_start', message: { usage: { input_tokens: 2, output_tokens: 1 } } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: '先想' },
+      },
+      {
+        type: 'content_block_delta',
+        index: 0,
+        delta: { type: 'thinking_delta', thinking: '' },
+      },
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'sig' } },
+      { type: 'content_block_stop', index: 0 },
+      {
+        type: 'content_block_start',
+        index: 1,
+        content_block: { type: 'redacted_thinking', data: 'xxx' },
+      },
+      { type: 'content_block_stop', index: 1 },
+      { type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } },
+      {
+        type: 'content_block_delta',
+        index: 2,
+        delta: { type: 'text_delta', text: '再答' },
+      },
+      { type: 'content_block_stop', index: 2 },
+      { type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } },
+      { type: 'message_stop' },
+    ])) satisfies typeof fetch;
+  const provider = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: fakeFetch,
+  });
+
+  const events = await collect(provider, {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  });
+  assert.deepEqual(events, [
+    { type: 'reasoning_delta', text: '先想' },
+    { type: 'text_delta', text: '再答' },
+    { type: 'usage', usage: { inputTokens: 2, outputTokens: 3 } },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('Anthropic 无 stop_reason 且仅有思考时抛 PROVIDER_STREAM_INCOMPLETE，有正文时维持 stop', async () => {
+  const thinkingOnly = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: (async () =>
+      eventStream([
+        { type: 'message_start', message: { usage: { input_tokens: 2, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } },
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: '只有思考' },
+        },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_stop' },
+      ])) satisfies typeof fetch,
+  });
+  await assert.rejects(
+    () =>
+      collect(thinkingOnly, {
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      }),
+    (error: unknown) =>
+      error instanceof ProviderError && error.code === 'PROVIDER_STREAM_INCOMPLETE',
+  );
+
+  const textOnly = new AnthropicProvider({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'key',
+    model: 'claude-test',
+    fetch: (async () =>
+      eventStream([
+        { type: 'message_start', message: { usage: { input_tokens: 2, output_tokens: 1 } } },
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+        { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: '正文' } },
+        { type: 'content_block_stop', index: 0 },
+        { type: 'message_stop' },
+      ])) satisfies typeof fetch,
+  });
+  const events = await collect(textOnly, {
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  });
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: '正文' },
+    { type: 'usage', usage: { inputTokens: 2, outputTokens: 1 } },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});

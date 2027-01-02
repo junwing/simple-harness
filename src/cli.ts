@@ -9,6 +9,7 @@ import type { ResolvedConfig } from './config/index.ts';
 import { HarnessError } from './errors.ts';
 import { createHarnessFromConfig } from './runtime/bootstrap.ts';
 import type { HarnessRuntime } from './runtime/bootstrap.ts';
+import { sliceUtf8Prefix } from './tools/utf8.ts';
 import type { ToolCall, ToolResult } from './types.ts';
 
 export interface CliConfig {
@@ -300,6 +301,33 @@ export function formatDuration(ms: number): string {
   const minutes = Math.floor(totalSeconds / 60);
   const seconds = totalSeconds % 60;
   return `${minutes}m${String(seconds).padStart(2, '0')}s`;
+}
+
+/** 字符数格式化：按 3 位分组插入英文逗号（手工实现，保证测试确定性）。 */
+export function formatCharCount(count: number): string {
+  if (!Number.isFinite(count)) return '0';
+  const digits = String(Math.max(0, Math.trunc(count)));
+  let result = '';
+  for (let index = 0; index < digits.length; index += 1) {
+    if (index > 0 && (digits.length - index) % 3 === 0) {
+      result += ',';
+    }
+    result += digits[index];
+  }
+  return result;
+}
+
+/** 思考正文转义：保留换行与制表符，其余控制字符按 \uXXXX 转义。 */
+function escapeThinkingText(value: string): string {
+  let escaped = '';
+  for (const char of value) {
+    if (char === '\n' || char === '\t') {
+      escaped += char;
+      continue;
+    }
+    escaped += escapeControlChars(char);
+  }
+  return escaped;
 }
 
 /** 单行字段统一清洗顺序：先掩码再转义（截断由调用方显式执行）。 */
@@ -762,6 +790,83 @@ class StatusLine {
   }
 }
 
+/** TTY 思考动态行：显示实时字数与耗时，结束时清行并恢复光标。 */
+class ThinkingLine {
+  private readonly writer: TextWriter;
+  private readonly enabled: boolean;
+  private readonly clock: () => number;
+  private readonly schedule: IntervalScheduler;
+  private readonly cancel: IntervalClearer;
+  private timer: unknown;
+  private active = false;
+  private rendered = false;
+  private startTime = 0;
+  private chars = 0;
+
+  constructor(
+    writer: TextWriter,
+    env: NodeJS.ProcessEnv,
+    clock: () => number,
+    schedule: IntervalScheduler,
+    cancel: IntervalClearer,
+  ) {
+    this.writer = writer;
+    this.enabled = shouldEnableStatusLine(writer, env);
+    this.clock = clock;
+    this.schedule = schedule;
+    this.cancel = cancel;
+  }
+
+  get isEnabled(): boolean {
+    return this.enabled;
+  }
+
+  update(chars: number): void {
+    this.chars = chars;
+  }
+
+  start(startTime: number): void {
+    if (!this.enabled) return;
+    if (this.active) this.stop();
+    this.startTime = startTime;
+    this.active = true;
+    this.rendered = false;
+    this.render();
+    this.timer = this.schedule(() => {
+      if (!this.active) return;
+      this.render();
+    }, STATUS_LINE_INTERVAL_MS);
+  }
+
+  stop(): void {
+    if (!this.enabled || !this.active) return;
+    this.active = false;
+    if (this.timer !== undefined) {
+      this.cancel(this.timer);
+      this.timer = undefined;
+    }
+    if (this.rendered) {
+      this.writer.write('\r\x1b[2K');
+      showCursor(this.writer);
+      this.rendered = false;
+    }
+    this.chars = 0;
+  }
+
+  private render(): void {
+    if (!this.active) return;
+    const elapsed = this.clock() - this.startTime;
+    const line = `… 思考中 ${formatCharCount(this.chars)} 字 · ${formatDuration(elapsed)}`;
+    const maxCols =
+      this.writer.columns !== undefined && this.writer.columns > 0
+        ? this.writer.columns
+        : DEFAULT_TERMINAL_COLUMNS;
+    hideCursor(this.writer);
+    this.writer.write(`\r\x1b[2K${truncateByWidth(line, maxCols)}`);
+    this.rendered = true;
+  }
+}
+
 const defaultClock = (): number => performance.now();
 const defaultSchedule: IntervalScheduler = (callback, ms) => setInterval(callback, ms);
 const defaultCancel: IntervalClearer = (handle) => clearInterval(handle as NodeJS.Timeout);
@@ -775,6 +880,19 @@ export interface StreamTurnOptions {
   clearInterval?: (handle: unknown) => void;
   /** 状态行启用判定读取的环境变量，默认 process.env。 */
   env?: NodeJS.ProcessEnv;
+  /** 思考展示档位，默认 summary。 */
+  thinkingShow?: 'off' | 'summary' | 'full';
+  /** 思考是否持久化（影响摘要行提示文案），默认 true。 */
+  thinkingPersist?: boolean;
+  /** 思考回调缓存截断字节上限，默认 262144。 */
+  thinkingMaxBytes?: number;
+  /** step 收尾回调（与 show 档位解耦）；仅收到过思考的 step 触发一次。 */
+  onThinkingComplete?: (record: {
+    step: number;
+    text: string;
+    durationMs: number;
+    truncated: boolean;
+  }) => void;
 }
 
 /**
@@ -794,6 +912,10 @@ export async function streamTurn(
   const cancel = options.clearInterval ?? defaultCancel;
   const env = options.env ?? process.env;
   const statusLine = new StatusLine(writers.stderr, env, clock, schedule, cancel);
+  const thinkingShow = options.thinkingShow ?? 'summary';
+  const thinkingPersist = options.thinkingPersist ?? true;
+  const thinkingMaxBytes = options.thinkingMaxBytes ?? 262_144;
+  const tty = shouldEnableStatusLine(writers.stderr, env);
 
   let currentStep: number | undefined;
   let stepHeaderPrinted = false;
@@ -802,6 +924,75 @@ export async function streamTurn(
   let pendingLineBreak = false;
   // 仅用于按 call.id 配对计算耗时；状态行渲染仍假设工具串行执行，并行支持需单独扩展。
   const activeCalls = new Map<string, { startTime: number }>();
+
+  // step 内思考展示与回调状态
+  let thinkingHad = false;
+  let thinkingChars = 0;
+  let thinkingText = '';
+  let thinkingStartedAt: number | undefined;
+  let thinkingEndedAt: number | undefined;
+  let thinkingDisplayFinalized = false;
+  let thinkingFullStarted = false;
+  let thinkingFullEndsWithNewline = false;
+  let thinkingCallbackFired = false;
+  let thinkingLine: ThinkingLine | undefined;
+
+  const resetThinkingState = (): void => {
+    thinkingLine?.stop();
+    thinkingLine = undefined;
+    thinkingHad = false;
+    thinkingChars = 0;
+    thinkingText = '';
+    thinkingStartedAt = undefined;
+    thinkingEndedAt = undefined;
+    thinkingDisplayFinalized = false;
+    thinkingFullStarted = false;
+    thinkingFullEndsWithNewline = false;
+    thinkingCallbackFired = false;
+  };
+
+  const thinkingDurationMs = (): number =>
+    thinkingStartedAt === undefined
+      ? 0
+      : Math.max(0, Math.round((thinkingEndedAt ?? thinkingStartedAt) - thinkingStartedAt));
+
+  // 思考展示收尾：清动态行 / 补 ANSI 复位与换行 / 输出摘要行或结束标记；幂等。
+  const finalizeThinkingDisplay = (): void => {
+    if (thinkingDisplayFinalized) return;
+    thinkingDisplayFinalized = true;
+    if (!thinkingHad) return;
+    if (thinkingShow === 'summary') {
+      thinkingLine?.stop();
+      thinkingLine = undefined;
+      const hint = thinkingPersist ? '（/thinking 查看全文）' : '（未持久化）';
+      writers.stderr.write(
+        `[思考] ${formatCharCount(thinkingChars)} 字 / ${formatDuration(thinkingDurationMs())}${hint}\n`,
+      );
+    } else if (thinkingShow === 'full') {
+      if (!thinkingFullEndsWithNewline) writers.stderr.write('\n');
+      if (tty) writers.stderr.write('\x1b[0m');
+      writers.stderr.write('── /思考 ──\n');
+      thinkingFullStarted = false;
+    }
+  };
+
+  const emitThinkingComplete = (): void => {
+    if (thinkingCallbackFired || !thinkingHad) return;
+    thinkingCallbackFired = true;
+    if (options.onThinkingComplete === undefined) return;
+    let text = thinkingText;
+    let truncated = false;
+    if (Buffer.byteLength(text, 'utf8') > thinkingMaxBytes) {
+      text = sliceUtf8Prefix(Buffer.from(text, 'utf8'), thinkingMaxBytes).toString('utf8');
+      truncated = true;
+    }
+    options.onThinkingComplete({
+      step: currentStep ?? 0,
+      text,
+      durationMs: thinkingDurationMs(),
+      truncated,
+    });
+  };
 
   const flushPendingLineBreak = (): void => {
     if (!pendingLineBreak) return;
@@ -854,14 +1045,51 @@ export async function streamTurn(
 
   try {
     for await (const event of agent.run(input, signal !== undefined ? { signal } : undefined)) {
-      if (event.type === 'text_delta') {
+      if (event.type === 'reasoning_delta') {
         if (event.text === '') continue;
+        const now = clock();
+        if (!thinkingHad) {
+          thinkingHad = true;
+          thinkingStartedAt = now;
+        }
+        thinkingEndedAt = now;
+        thinkingChars += [...event.text].length;
+        thinkingText += event.text;
+        if (!thinkingDisplayFinalized) {
+          if (thinkingShow === 'summary') {
+            if (tty) {
+              if (thinkingLine === undefined) {
+                thinkingLine = new ThinkingLine(writers.stderr, env, clock, schedule, cancel);
+                thinkingLine.update(thinkingChars);
+                thinkingLine.start(thinkingStartedAt ?? now);
+              } else {
+                thinkingLine.update(thinkingChars);
+              }
+            }
+          } else if (thinkingShow === 'full') {
+            if (!thinkingFullStarted) {
+              thinkingFullStarted = true;
+              writers.stderr.write('── 思考 ──\n');
+              if (tty) writers.stderr.write('\x1b[2m');
+            }
+            const escaped = escapeThinkingText(event.text);
+            if (escaped !== '') {
+              writers.stderr.write(escaped);
+              thinkingFullEndsWithNewline = escaped.endsWith('\n');
+            }
+          }
+        }
+      } else if (event.type === 'text_delta') {
+        if (event.text === '') continue;
+        finalizeThinkingDisplay();
         writers.stdout.write(event.text);
         pendingLineBreak = !event.text.endsWith('\n');
       } else if (event.type === 'step_start') {
         resetStep();
+        resetThinkingState();
         currentStep = event.step;
       } else if (event.type === 'tool_start') {
+        finalizeThinkingDisplay();
         ensureStepHeader();
         flushPendingLineBreak();
         const startTime = clock();
@@ -879,19 +1107,35 @@ export async function streamTurn(
         writeCallBlock(event.call, event.result, durationMs);
       } else if (event.type === 'step_end') {
         statusLine.stop();
+        finalizeThinkingDisplay();
+        emitThinkingComplete();
         resetStep();
       } else if (event.type === 'run_end') {
         statusLine.stop();
+        finalizeThinkingDisplay();
+        emitThinkingComplete();
         resetStep();
         if (event.reason === 'max_steps') {
           flushPendingLineBreak();
           writers.stderr.write('[agent] 已达到最大步数，提前停止\n');
+        } else if (event.reason === 'max_tokens') {
+          flushPendingLineBreak();
+          writers.stderr.write(
+            '[agent] 回复达到 maxTokens 上限被截断，本轮已停止（可调大 agent.maxTokens 或开启 agent.continuation.enabled）\n',
+          );
+        } else if (event.reason === 'empty_output') {
+          flushPendingLineBreak();
+          writers.stderr.write(
+            '[agent] 模型未产生正文就结束了（可能思考耗尽 maxTokens 或服务端超时）；空回复未写入会话\n',
+          );
         }
       }
     }
   } catch (error) {
     // 先清动态行再补换行：顺序反过来会把光标移到新行，导致状态行残留。
     statusLine.dispose();
+    finalizeThinkingDisplay();
+    emitThinkingComplete();
     activeCalls.clear();
     flushPendingLineBreak();
     if (error instanceof Error && error.name === 'AbortError') {
@@ -901,6 +1145,10 @@ export async function streamTurn(
     }
   } finally {
     statusLine.dispose();
+    thinkingLine?.stop();
+    thinkingLine = undefined;
+    finalizeThinkingDisplay();
+    emitThinkingComplete();
     activeCalls.clear();
     flushPendingLineBreak();
   }
@@ -981,9 +1229,56 @@ export interface RunReplOptions {
   onTurnController?: (controller: AbortController | undefined) => void;
   /** 是否启用行尾反斜杠续行；默认 true，CLI 管道输入传 false。 */
   continuation?: boolean;
+  /** 思考展示档位，透传给 streamTurn。 */
+  thinkingShow?: 'off' | 'summary' | 'full';
+  /** 思考是否持久化，透传给 streamTurn。 */
+  thinkingPersist?: boolean;
+  /** 思考回调缓存截断字节上限，透传给 streamTurn。 */
+  thinkingMaxBytes?: number;
 }
 
-/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息，`\\` 转义字面反斜杠），处理 `/exit` 与 `/clear`。 */
+interface ThinkingViewRecord {
+  step: number;
+  text: string;
+  durationMs: number;
+  truncated?: boolean;
+}
+
+function writeThinkingView(
+  agent: Agent,
+  writers: CliWriters,
+  cached: ThinkingViewRecord | undefined,
+): void {
+  const sessionRecord = agent.session.thinking.at(-1);
+  const record: ThinkingViewRecord | undefined =
+    sessionRecord !== undefined && sessionRecord.text !== ''
+      ? sessionRecord
+      : cached !== undefined && cached.text !== ''
+        ? cached
+        : undefined;
+  if (record === undefined) {
+    writers.stderr.write('暂无思考记录\n');
+    return;
+  }
+  const chars = [...record.text].length;
+  const truncatedSuffix =
+    record.truncated === true ? '（已按 agent.thinking.maxBytes 截断）' : '';
+  writers.stderr.write(
+    `── 思考（Step ${record.step} · ${formatCharCount(chars)} 字 · ${formatDuration(record.durationMs)}）${truncatedSuffix}──\n`,
+  );
+  writers.stderr.write(escapeThinkingText(record.text));
+  if (!record.text.endsWith('\n')) writers.stderr.write('\n');
+  writers.stderr.write('── /思考 ──\n');
+}
+
+/** 生成 REPL 提示文案；交互模式额外提示续行方式。 */
+export function buildReplHints(interactive: boolean): string {
+  return interactive
+    ? '输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考，行尾加 \\ 可续行'
+    : '输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考';
+}
+
+/** 交互式 REPL 循环：读取输入（交互终端下行尾 `\` 可续行为多行消息，`\\` 转义字面反斜杠），处理 `/exit`、`/clear` 与 `/thinking`。 */
 export async function runRepl(
   agent: Agent,
   writers: CliWriters,
@@ -991,6 +1286,7 @@ export async function runRepl(
   options: RunReplOptions = {},
 ): Promise<void> {
   const continuation = options.continuation ?? true;
+  let lastThinking: ThinkingViewRecord | undefined;
   for await (const line of composeMessages(lines, { continuation })) {
     const command = line.trim();
     if (command === '/exit') {
@@ -998,13 +1294,27 @@ export async function runRepl(
     }
     if (command === '/clear') {
       agent.session.clear();
+      lastThinking = undefined;
       writers.stderr.write('会话已清空\n');
+      continue;
+    }
+    if (command === '/thinking') {
+      writeThinkingView(agent, writers, lastThinking);
       continue;
     }
     const controller = new AbortController();
     options.onTurnController?.(controller);
     try {
-      await streamTurn(agent, line, writers, controller.signal);
+      await streamTurn(agent, line, writers, controller.signal, {
+        ...(options.thinkingShow !== undefined ? { thinkingShow: options.thinkingShow } : {}),
+        ...(options.thinkingPersist !== undefined ? { thinkingPersist: options.thinkingPersist } : {}),
+        ...(options.thinkingMaxBytes !== undefined
+          ? { thinkingMaxBytes: options.thinkingMaxBytes }
+          : {}),
+        onThinkingComplete: (record) => {
+          lastThinking = record;
+        },
+      });
     } finally {
       options.onTurnController?.(undefined);
     }
@@ -1064,9 +1374,7 @@ async function main(): Promise<void> {
     args.session !== undefined
       ? `会话：${runtime.session.id}（已载入 ${runtime.session.messages.length} 条消息）`
       : `会话：${runtime.session.id}`;
-  const replHints = interactive
-    ? '输入 /exit 退出，/clear 清空会话，行尾加 \\ 可续行'
-    : '输入 /exit 退出，/clear 清空会话';
+  const replHints = buildReplHints(interactive);
   writers.stderr.write(
     `模型：${config.model.model}${profileHint}，${sessionHint}（${replHints}）\n`,
   );
@@ -1116,6 +1424,9 @@ async function main(): Promise<void> {
       })(),
       {
         continuation: interactive,
+        thinkingShow: config.agent.thinking.show,
+        thinkingPersist: config.agent.thinking.persist,
+        thinkingMaxBytes: config.agent.thinking.maxBytes,
         onTurnController: (controller) => {
           turnController = controller;
         },

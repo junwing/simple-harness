@@ -394,6 +394,14 @@ function mapAgentEvent(
         type: 'step_start',
         payload: { step: event.step },
       });
+    case 'reasoning_delta':
+      return createRunEventEnvelope({
+        seq: context.seq,
+        runId: context.runId,
+        sessionId: context.sessionId,
+        type: 'thinking_delta',
+        payload: { text: event.text },
+      });
     case 'text_delta':
       return createRunEventEnvelope({
         seq: context.seq,
@@ -561,7 +569,13 @@ function createRunStream(
   let onAbort: (() => void) | undefined;
   let seq = 0;
   let runId = handle.runId;
-  let finishedReason: 'completed' | 'max_steps' | 'error' | 'cancelled' = 'error';
+  let finishedReason:
+    | 'completed'
+    | 'max_steps'
+    | 'max_tokens'
+    | 'empty_output'
+    | 'error'
+    | 'cancelled' = 'error';
   let sawRunEnd = false;
   let runStartLogged = false;
   const startedAt = deps.now?.() ?? Date.now();

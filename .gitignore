@@ -4,9 +4,10 @@ dist/
 *.log
 .DS_Store
 
-# 本地配置覆盖与运行时数据（JSONL 会话文件）
+# 本地配置覆盖与运行时数据（JSONL 会话文件、大工具结果外置文件）
 .harness/config.local.yaml
 .harness/sessions/
+.harness/results/
 
 # Web 接入层运行时数据与测试产物
 data/

@@ -4,6 +4,9 @@ import type { Session } from './session/index.ts';
 import type { ToolRegistry } from './tools/registry.ts';
 import { coerceToolArguments, validateValue } from './tools/schema.ts';
 import type { ValidationResult } from './tools/schema.ts';
+import { sliceUtf8Prefix } from './tools/utf8.ts';
+import { offloadToolResult } from './tools/result-store.ts';
+import type { OffloadOptions } from './tools/result-store.ts';
 import type {
   AgentEvent,
   ChatRequest,
@@ -27,7 +30,34 @@ export interface AgentOptions {
   session?: Session;
   maxTokens?: number;
   temperature?: number;
+  /** 思考记录配置：是否写入会话与单 step 落盘字节上限。 */
+  thinking?: {
+    persist?: boolean;
+    maxBytes?: number;
+  };
+  /** max_tokens 且有正文时的自动续写配置；默认关闭、最多 2 次。 */
+  continuation?: {
+    enabled?: boolean;
+    maxCount?: number;
+  };
+  resultOffload?: {
+    /** 外置目录绝对路径（配置阶段已解析并校验位于 projectRoot 内） */
+    dir: string;
+    /** UTF-8 字节阈值；0 表示关闭 */
+    thresholdBytes: number;
+    previewBytes: number;
+    /** 配置解析出的项目根目录，运行期 realpath 围栏复核使用（与 OffloadOptions.projectRoot 对应） */
+    projectRoot: string;
+    /** 失败降级时的告警输出；未提供时由 result-store 默认使用带 `[result-store]` 前缀的 console.warn */
+    warn?: (message: string) => void;
+  };
+  /** 非致命告警输出；默认输出带 `[agent]` 前缀的 console.warn。 */
+  warn?: (message: string) => void;
 }
+
+/** 续写时写入会话的合成 user 消息文本；CLI 不主动回显。 */
+export const CONTINUATION_USER_PROMPT =
+  '[系统续写] 上一条回复因达到输出上限被截断，请紧接上文最后一个字符继续输出，不要重复已输出的内容，也不要重复开头。';
 
 /** Agent 运行入口。 */
 export interface Agent {
@@ -40,11 +70,22 @@ export interface Agent {
 }
 
 const DEFAULT_MAX_STEPS = 16;
+const DEFAULT_THINKING_MAX_BYTES = 262_144;
+const DEFAULT_CONTINUATION_MAX_COUNT = 2;
 
 interface StepOutput {
   text: string;
   toolCalls: ToolCall[];
   usage: Usage | undefined;
+  finishReason: 'stop' | 'tool_calls' | 'max_tokens' | undefined;
+}
+
+/** 单个 step 的思考状态：由 run() 创建并持有，streamModelTurn 写入（唯一事实来源）。 */
+interface StepThinkingState {
+  text: string;
+  startedAt?: number;
+  endedAt?: number;
+  written: boolean;
 }
 
 class AgentRuntime implements Agent {
@@ -55,6 +96,12 @@ class AgentRuntime implements Agent {
   private readonly maxSteps: number;
   private readonly maxTokens: number | undefined;
   private readonly temperature: number | undefined;
+  private readonly thinkingPersist: boolean;
+  private readonly thinkingMaxBytes: number;
+  private readonly continuationEnabled: boolean;
+  private readonly continuationMax: number;
+  private readonly resultOffload: AgentOptions['resultOffload'];
+  private readonly warn: (message: string) => void;
 
   constructor(options: AgentOptions) {
     this.provider = options.provider;
@@ -64,6 +111,12 @@ class AgentRuntime implements Agent {
     this.session = options.session ?? new InMemorySession();
     this.maxTokens = options.maxTokens;
     this.temperature = options.temperature;
+    this.thinkingPersist = options.thinking?.persist ?? true;
+    this.thinkingMaxBytes = options.thinking?.maxBytes ?? DEFAULT_THINKING_MAX_BYTES;
+    this.continuationEnabled = options.continuation?.enabled ?? false;
+    this.continuationMax = options.continuation?.maxCount ?? DEFAULT_CONTINUATION_MAX_COUNT;
+    this.resultOffload = options.resultOffload;
+    this.warn = options.warn ?? ((message) => { console.warn(`[agent] ${message}`); });
   }
 
   async *run(input: string, options?: { signal?: AbortSignal }): AsyncGenerator<AgentEvent, void> {
@@ -71,30 +124,77 @@ class AgentRuntime implements Agent {
     signal?.throwIfAborted();
 
     this.session.append({ role: 'user', content: [{ type: 'text', text: input }] });
-    yield { type: 'run_start', runId: randomUUID() };
+    const runId = randomUUID();
+    yield { type: 'run_start', runId };
 
     let totalUsage: Usage | undefined;
+    let continuationCount = 0;
 
     for (let step = 1; step <= this.maxSteps; step += 1) {
       signal?.throwIfAborted();
       yield { type: 'step_start', step };
 
-      const stepOutput = yield* this.streamModelTurn(signal);
-      signal?.throwIfAborted();
+      const stepThinking: StepThinkingState = { text: '', written: false };
+      let stepOutput: StepOutput;
+      try {
+        stepOutput = yield* this.streamModelTurn(signal, stepThinking);
+        signal?.throwIfAborted();
+        // 正常路径先落盘思考记录（写入前已置 written，IO 失败时 finally 不再重试）。
+        this.recordThinking(runId, step, stepThinking);
+      } finally {
+        // Provider 异常 / 取消路径补写已收到的思考；补写失败不得覆盖原始异常。
+        if (!stepThinking.written && stepThinking.text !== '' && this.thinkingPersist) {
+          try {
+            this.recordThinking(runId, step, stepThinking);
+          } catch (error) {
+            this.warn(
+              `思考记录补写失败：${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+        }
+      }
       totalUsage = mergeUsage(totalUsage, stepOutput.usage);
       // 在写入会话与产出事件前统一归一化，保证记录下来的入参与实际执行一致。
       const toolCalls = this.normalizeToolCalls(stepOutput.toolCalls);
+
+      if (toolCalls.length === 0) {
+        // 无正文且无工具调用：不写入空 assistant 消息，按空输出收尾。
+        if (stepOutput.text === '') {
+          yield { type: 'step_end', step };
+          yield finishEvent('empty_output', totalUsage);
+          return;
+        }
+        this.session.append({
+          role: 'assistant',
+          content: buildAssistantContent(stepOutput.text, toolCalls),
+        });
+        if (stepOutput.finishReason === 'max_tokens') {
+          if (
+            this.continuationEnabled &&
+            continuationCount < this.continuationMax &&
+            step < this.maxSteps
+          ) {
+            this.session.append({
+              role: 'user',
+              content: [{ type: 'text', text: CONTINUATION_USER_PROMPT }],
+            });
+            continuationCount += 1;
+            yield { type: 'step_end', step };
+            continue;
+          }
+          yield { type: 'step_end', step };
+          yield finishEvent('max_tokens', totalUsage);
+          return;
+        }
+        yield { type: 'step_end', step };
+        yield finishEvent('completed', totalUsage);
+        return;
+      }
 
       this.session.append({
         role: 'assistant',
         content: buildAssistantContent(stepOutput.text, toolCalls),
       });
-
-      if (toolCalls.length === 0) {
-        yield { type: 'step_end', step };
-        yield finishEvent('completed', totalUsage);
-        return;
-      }
 
       const results: ToolResult[] = [];
       try {
@@ -128,24 +228,62 @@ class AgentRuntime implements Agent {
 
   private async *streamModelTurn(
     signal: AbortSignal | undefined,
+    stepThinking: StepThinkingState,
   ): AsyncGenerator<AgentEvent, StepOutput> {
     let text = '';
     const toolCalls: ToolCall[] = [];
     let usage: Usage | undefined;
+    let finishReason: 'stop' | 'tool_calls' | 'max_tokens' | undefined;
 
     for await (const event of this.provider.stream(this.buildRequest(), signal)) {
       signal?.throwIfAborted();
-      if (event.type === 'text_delta') {
+      if (event.type === 'reasoning_delta') {
+        if (event.text === '') continue;
+        const now = Date.now();
+        if (stepThinking.startedAt === undefined) {
+          stepThinking.startedAt = now;
+        }
+        stepThinking.endedAt = now;
+        stepThinking.text += event.text;
+        yield { type: 'reasoning_delta', text: event.text };
+      } else if (event.type === 'text_delta') {
         text += event.text;
         yield { type: 'text_delta', text: event.text };
       } else if (event.type === 'tool_call') {
         toolCalls.push(event.call);
       } else if (event.type === 'usage') {
         usage = mergeUsage(usage, event.usage);
+      } else if (event.type === 'finish') {
+        finishReason = event.reason;
       }
     }
 
-    return { text, toolCalls, usage };
+    return { text, toolCalls, usage, finishReason };
+  }
+
+  /** 写入单 step 的思考记录；先置 written 守卫，保证正常/异常路径合计只写 1 条。 */
+  private recordThinking(runId: string, step: number, state: StepThinkingState): void {
+    if (state.text === '' || !this.thinkingPersist) {
+      return;
+    }
+    const durationMs =
+      state.startedAt === undefined
+        ? 0
+        : Math.max(0, Math.round((state.endedAt ?? state.startedAt) - state.startedAt));
+    let text = state.text;
+    let truncated = false;
+    if (Buffer.byteLength(text, 'utf8') > this.thinkingMaxBytes) {
+      text = sliceUtf8Prefix(Buffer.from(text, 'utf8'), this.thinkingMaxBytes).toString('utf8');
+      truncated = true;
+    }
+    state.written = true;
+    this.session.appendThinking({
+      runId,
+      step,
+      durationMs,
+      text,
+      ...(truncated ? { truncated: true } : {}),
+    });
   }
 
   private buildRequest(): ChatRequest {
@@ -224,16 +362,35 @@ class AgentRuntime implements Agent {
         callId: call.id,
         signal,
       });
-      return { callId: call.id, content: stringifyToolOutput(output), isError: false };
+      return {
+        callId: call.id,
+        content: this.applyOffload(stringifyToolOutput(output)),
+        isError: false,
+      };
     } catch (error) {
       // 工具执行期间若已取消，应向上抛出 AbortError 而不是当作普通工具错误回填。
       signal?.throwIfAborted();
       return {
         callId: call.id,
-        content: error instanceof Error ? error.message : String(error),
+        content: this.applyOffload(error instanceof Error ? error.message : String(error)),
         isError: true,
       };
     }
+  }
+
+  private applyOffload(content: string): string {
+    const config = this.resultOffload;
+    if (config === undefined) {
+      return content;
+    }
+    const options: OffloadOptions = {
+      dir: config.dir,
+      thresholdBytes: config.thresholdBytes,
+      previewBytes: config.previewBytes,
+      projectRoot: config.projectRoot,
+      ...(config.warn !== undefined ? { warn: config.warn } : {}),
+    };
+    return offloadToolResult(content, options).content;
   }
 }
 
@@ -352,6 +509,9 @@ function addOptional(left: number | undefined, right: number | undefined): numbe
   return (left ?? 0) + (right ?? 0);
 }
 
-function finishEvent(reason: 'completed' | 'max_steps', usage: Usage | undefined): AgentEvent {
+function finishEvent(
+  reason: 'completed' | 'max_steps' | 'max_tokens' | 'empty_output',
+  usage: Usage | undefined,
+): AgentEvent {
   return usage === undefined ? { type: 'run_end', reason } : { type: 'run_end', reason, usage };
 }

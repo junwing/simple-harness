@@ -1,17 +1,20 @@
 import type { ApiErrorBody, MessageWire, MessageWireContentBlock } from './api.ts';
 import type {
   AnyRunEventEnvelope,
+  RunEventClassification,
   RunEventEnvelope,
   RunEventType,
   ToolCallWire,
   ToolResultWire,
   UsageWire,
+  WidenedRunEndEnvelope,
 } from './events.ts';
 import { CONTRACT_VERSION } from './events.ts';
 
 const RUN_EVENT_TYPES: readonly RunEventType[] = [
   'run_start',
   'step_start',
+  'thinking_delta',
   'text_delta',
   'tool_start',
   'tool_end',
@@ -19,6 +22,8 @@ const RUN_EVENT_TYPES: readonly RunEventType[] = [
   'run_end',
   'run_error',
 ];
+
+const KNOWN_RUN_END_REASONS = ['completed', 'max_steps', 'max_tokens', 'empty_output'] as const;
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -85,6 +90,8 @@ function isValidPayload(type: RunEventType, payload: Record<string, unknown>): b
     case 'step_start':
     case 'step_end':
       return typeof payload.step === 'number' && Number.isInteger(payload.step) && payload.step >= 1;
+    case 'thinking_delta':
+      return typeof payload.text === 'string';
     case 'text_delta':
       return typeof payload.text === 'string';
     case 'tool_start':
@@ -92,7 +99,10 @@ function isValidPayload(type: RunEventType, payload: Record<string, unknown>): b
     case 'tool_end':
       return isToolCallWire(payload.call) && isToolResultWire(payload.result);
     case 'run_end': {
-      if (payload.reason !== 'completed' && payload.reason !== 'max_steps') {
+      if (
+        typeof payload.reason !== 'string' ||
+        !(KNOWN_RUN_END_REASONS as readonly string[]).includes(payload.reason)
+      ) {
         return false;
       }
       return payload.usage === undefined || isUsageWire(payload.usage);
@@ -100,6 +110,28 @@ function isValidPayload(type: RunEventType, payload: Record<string, unknown>): b
     case 'run_error':
       return isNonEmptyString(payload.code) && typeof payload.message === 'string';
   }
+}
+
+/** 信封公共字段判定（不含版本与 type 枚举），供严格校验与宽松分类共用。 */
+function isEnvelopeFields(raw: Record<string, unknown>): raw is {
+  seq: number;
+  ts: string;
+  runId: string;
+  sessionId: string;
+  type: string;
+  payload: Record<string, unknown>;
+} {
+  return (
+    typeof raw.seq === 'number' &&
+    Number.isInteger(raw.seq) &&
+    raw.seq >= 1 &&
+    typeof raw.ts === 'string' &&
+    !Number.isNaN(Date.parse(raw.ts)) &&
+    isNonEmptyString(raw.runId) &&
+    isNonEmptyString(raw.sessionId) &&
+    typeof raw.type === 'string' &&
+    isRecord(raw.payload)
+  );
 }
 
 /**
@@ -110,23 +142,52 @@ export function isRunEventEnvelope(value: unknown): value is AnyRunEventEnvelope
   if (!isRecord(value)) {
     return false;
   }
-  if (
-    value.v !== CONTRACT_VERSION ||
-    typeof value.seq !== 'number' ||
-    !Number.isInteger(value.seq) ||
-    value.seq < 1 ||
-    !isNonEmptyString(value.runId) ||
-    !isNonEmptyString(value.sessionId) ||
-    !isRunEventType(value.type) ||
-    typeof value.ts !== 'string' ||
-    Number.isNaN(Date.parse(value.ts))
-  ) {
+  if (value.v !== CONTRACT_VERSION) {
     return false;
   }
-  if (!isRecord(value.payload)) {
+  if (!isEnvelopeFields(value)) {
+    return false;
+  }
+  if (!isRunEventType(value.type)) {
     return false;
   }
   return isValidPayload(value.type, value.payload);
+}
+
+/**
+ * 宽松事件分类（Web 前向兼容用）：按固定顺序判定
+ * 版本 → 信封字段 → 事件名一致性 → type 已知 → payload 基础形状 → run_end reason 已知 → 严格校验。
+ * `valid` 返回 `AnyRunEventEnvelope`，保证可赋给严格事件回调。
+ */
+export function classifyRunEvent(raw: unknown, expectedEvent?: string): RunEventClassification {
+  if (!isRecord(raw) || raw.v !== CONTRACT_VERSION) {
+    return { kind: 'invalid', message: '不支持的事件版本' };
+  }
+  if (!isEnvelopeFields(raw)) {
+    return { kind: 'invalid', message: '事件结构无效' };
+  }
+  if (expectedEvent !== undefined && expectedEvent !== '' && raw.type !== expectedEvent) {
+    return { kind: 'invalid', message: '事件名与数据类型不一致' };
+  }
+  if (!isRunEventType(raw.type)) {
+    return { kind: 'unknown_type', type: raw.type };
+  }
+  if (raw.type === 'run_end') {
+    const payload = raw.payload;
+    if (typeof payload.reason !== 'string') {
+      return { kind: 'invalid', message: '事件结构无效' };
+    }
+    if (payload.usage !== undefined && !isUsageWire(payload.usage)) {
+      return { kind: 'invalid', message: '事件结构无效' };
+    }
+    if (!(KNOWN_RUN_END_REASONS as readonly string[]).includes(payload.reason)) {
+      return { kind: 'unknown_run_end_reason', event: raw as unknown as WidenedRunEndEnvelope };
+    }
+  }
+  if (!isRunEventEnvelope(raw)) {
+    return { kind: 'invalid', message: '事件结构无效' };
+  }
+  return { kind: 'valid', event: raw };
 }
 
 export function parseRunEventEnvelope(value: unknown): AnyRunEventEnvelope {

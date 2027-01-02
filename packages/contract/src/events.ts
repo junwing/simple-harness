@@ -1,9 +1,10 @@
 /** 契约版本号，服务端与前端共用。 */
-export const CONTRACT_VERSION = 1 as const;
+export const CONTRACT_VERSION = 2 as const;
 
 export type RunEventType =
   | 'run_start'
   | 'step_start'
+  | 'thinking_delta'
   | 'text_delta'
   | 'tool_start'
   | 'tool_end'
@@ -33,12 +34,13 @@ export interface UsageWire {
 export interface RunEventPayloadMap {
   run_start: Record<string, never>;
   step_start: { step: number };
+  thinking_delta: { text: string };
   text_delta: { text: string };
   tool_start: { call: ToolCallWire };
   tool_end: { call: ToolCallWire; result: ToolResultWire };
   step_end: { step: number };
   run_end: {
-    reason: 'completed' | 'max_steps';
+    reason: 'completed' | 'max_steps' | 'max_tokens' | 'empty_output';
     usage?: UsageWire;
   };
   run_error: { code: string; message: string };
@@ -58,6 +60,21 @@ export interface RunEventEnvelope<T extends RunEventType = RunEventType> {
 export type AnyRunEventEnvelope = {
   [K in RunEventType]: RunEventEnvelope<K>;
 }[RunEventType];
+
+/** 放宽 `run_end.reason` 的 `run_end` 信封：用于前向兼容未知结束原因。 */
+export type WidenedRunEndEnvelope = Omit<
+  Extract<AnyRunEventEnvelope, { type: 'run_end' }>,
+  'payload'
+> & {
+  payload: Omit<RunEventPayloadMap['run_end'], 'reason'> & { reason: string };
+};
+
+/** 宽松事件分类结果：生产端严格校验与前端前向兼容分类分离。 */
+export type RunEventClassification =
+  | { kind: 'valid'; event: AnyRunEventEnvelope }
+  | { kind: 'unknown_type'; type: string }
+  | { kind: 'unknown_run_end_reason'; event: WidenedRunEndEnvelope }
+  | { kind: 'invalid'; message: string };
 
 /** 心跳为 SSE 注释行，不参与 seq 计数。 */
 export const SSE_HEARTBEAT_FRAME = ': ping\n\n';

@@ -30,6 +30,10 @@ models:
     baseUrl: https://api.openai.com/v1
     model: gpt-4o-mini
     apiKeyEnv: OPENAI_API_KEY
+    # 可选：向模型服务端透传模板参数（仅 openai-compatible 生效，序列化 ≤ 16KiB，禁止覆盖核心字段）
+    # extraBody:
+    #   chat_template_kwargs:
+    #     enable_thinking: false
 
 # 生成与循环参数
 agent:
@@ -37,6 +41,15 @@ agent:
   maxSteps: 16
   maxTokens: 4096
   temperature: 0.7
+  # 思考内容展示与落盘：show 为 off / summary / full
+  thinking:
+    show: summary              # 默认 summary；full 在 CLI 输出思考全文
+    persist: true              # 是否把思考记录写入会话（仅审计与 /thinking 使用，不回灌模型）
+    maxBytes: 262144           # 单 step 思考落盘上限，范围 1024–1048576
+  # 达到 max_tokens 且有正文时的自动续写（默认关闭）
+  continuation:
+    enabled: false
+    maxCount: 2                # 单次 run 内最多自动续写次数，范围 1–5
 
 # 会话存储：memory（默认）或 file（每个会话一个 JSONL 文件）
 session:
@@ -100,3 +113,8 @@ tools:
       enabled: false
       timeoutMs: 120000         # 最大 600000
       inheritEnv: false         # 仅透传基础环境变量，避免密钥泄露
+  # 大工具结果外置（默认开启；offloadThresholdBytes: 0 可关闭）
+  results:
+    offloadThresholdBytes: 16384  # UTF-8 字节数大于该值才外置；0 关闭；非 0 范围 256–1048576
+    previewBytes: 4096            # 占位文本保留前缀字节数；256–1048576，显式配置时不得大于生效阈值
+    dir: .harness/results          # 相对路径按项目根解析，必须位于项目根目录内

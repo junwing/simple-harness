@@ -31,7 +31,7 @@ export interface RunState {
   running: boolean;
   runId?: string;
   error?: RunErrorState;
-  runEndReason?: 'completed' | 'max_steps';
+  runEndReason?: 'completed' | 'max_steps' | 'max_tokens' | 'empty_output' | (string & {});
   usage?: UsageWire;
   cancelled?: boolean;
 }

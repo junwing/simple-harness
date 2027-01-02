@@ -5,7 +5,9 @@ import {
   encodeSseEvent,
   createRunEventEnvelope,
 } from '@harness/web-contract';
-import type { AnyRunEventEnvelope } from '@harness/web-contract';
+import type { AnyRunEventEnvelope, WidenedRunEndEnvelope } from '@harness/web-contract';
+
+type ReceivedEvent = AnyRunEventEnvelope | WidenedRunEndEnvelope;
 import {
   ProtocolError,
   SseParser,
@@ -31,7 +33,7 @@ function encodeFrame(envelope: AnyRunEventEnvelope): string {
 
 describe('SseParser', () => {
   it('支持任意分片、CRLF 跨分片与注释心跳', () => {
-    const events: AnyRunEventEnvelope[] = [];
+    const events: ReceivedEvent[] = [];
     const comments: string[] = [];
     const parser = new SseParser({
       onEvent: (event) => events.push(event),
@@ -56,7 +58,7 @@ describe('SseParser', () => {
       .split('\n')
       .map((line) => `data: ${line}`)
       .join('\n')}\n\n`;
-    const events: AnyRunEventEnvelope[] = [];
+    const events: ReceivedEvent[] = [];
     const parser = new SseParser({ onEvent: (event) => events.push(event) });
     parser.feed(frame.slice(0, 37));
     parser.feed(frame.slice(37));
@@ -65,7 +67,7 @@ describe('SseParser', () => {
     expect(events[0]?.seq).toBe(1);
   });
 
-  it('非法 JSON、未知版本、未知类型与事件名不一致均抛协议错误', () => {
+  it('非法 JSON、未知版本、事件名不一致均抛协议错误；未知类型被忽略', () => {
     const run = (text: string) => {
       const parser = new SseParser({ onEvent: () => undefined });
       parser.feed(text);
@@ -73,7 +75,7 @@ describe('SseParser', () => {
     };
     expect(() => run('event: x\ndata: {bad json}\n\n')).toThrow(ProtocolError);
     expect(() =>
-      run(`event: run_start\ndata: ${JSON.stringify({ v: 2, seq: 1, type: 'run_start' })}\n\n`),
+      run(`event: run_start\ndata: ${JSON.stringify({ v: 1, seq: 1, type: 'run_start' })}\n\n`),
     ).toThrow(/版本/);
     expect(() =>
       run(
@@ -87,8 +89,45 @@ describe('SseParser', () => {
           ts: '2026-01-01T00:00:00.000Z',
         })}\n\n`,
       ),
-    ).toThrow(/未知事件类型/);
+    ).not.toThrow();
     expect(() => run('event: other\ndata: {"v":1}\n\n')).toThrow(ProtocolError);
+  });
+
+  it('未知事件类型被忽略且不调用 onEvent，后续事件继续交付', () => {
+    const events: ReceivedEvent[] = [];
+    const parser = new SseParser({ onEvent: (event) => events.push(event) });
+    const unknown = `event: unknown\ndata: ${JSON.stringify({
+      v: CONTRACT_VERSION,
+      seq: 1,
+      runId: 'r',
+      sessionId: 's',
+      type: 'unknown',
+      payload: {},
+      ts: '2026-01-01T00:00:00.000Z',
+    })}\n\n`;
+    const known = encodeFrame(makeEnvelope(2, 'text_delta', { text: 'ok' }));
+    parser.feed(unknown + known);
+    parser.end();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.type).toBe('text_delta');
+  });
+
+  it('事件名与数据类型不一致仍抛协议错误', () => {
+    const parser = new SseParser({ onEvent: () => undefined });
+    expect(() => {
+      parser.feed(
+        `event: text_delta\ndata: ${JSON.stringify({
+          v: CONTRACT_VERSION,
+          seq: 1,
+          runId: 'r',
+          sessionId: 's',
+          type: 'unknown',
+          payload: {},
+          ts: '2026-01-01T00:00:00.000Z',
+        })}\n\n`,
+      );
+      parser.end();
+    }).toThrow(ProtocolError);
   });
 
   it('缺失字段或非法 payload 被拒绝', () => {
@@ -96,7 +135,7 @@ describe('SseParser', () => {
     expect(() => {
       parser.feed(
         `event: step_start\ndata: ${JSON.stringify({
-          v: 1,
+          v: 2,
           seq: 1,
           runId: 'r',
           sessionId: 's',
@@ -134,7 +173,7 @@ describe('streamRun', () => {
 
   it('携带 CSRF 头与输入并回调事件与心跳', async () => {
     const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
-    const events: AnyRunEventEnvelope[] = [];
+    const events: ReceivedEvent[] = [];
     const comments: string[] = [];
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
@@ -163,7 +202,7 @@ describe('streamRun', () => {
   });
 
   it('非 2xx 或非 SSE 响应按 JSON 错误抛出且不进入事件回调', async () => {
-    const events: AnyRunEventEnvelope[] = [];
+    const events: ReceivedEvent[] = [];
     const fetchConflict = (async () =>
       new Response(
         JSON.stringify({
@@ -218,6 +257,36 @@ describe('streamRun', () => {
         onEvent: () => undefined,
       }),
     ).rejects.toBeInstanceOf(SseRequestError);
+  });
+
+  it('run_end 未知 reason 仍交付放宽事件并使流正常结束', async () => {
+    const events: ReceivedEvent[] = [];
+    const fetchImpl = (async () =>
+      streamResponse([
+        encodeFrame(makeEnvelope(1, 'run_start', {})),
+        `event: run_end\ndata: ${JSON.stringify({
+          v: CONTRACT_VERSION,
+          seq: 2,
+          runId: 'r',
+          sessionId: 's',
+          type: 'run_end',
+          payload: { reason: 'future_reason' },
+          ts: '2026-01-01T00:00:00.000Z',
+        })}\n\n`,
+      ])) as typeof fetch;
+    await streamRun({
+      url: '/x',
+      input: 'a',
+      csrf: 'c',
+      fetchImpl,
+      onEvent: (event) => events.push(event),
+    });
+    expect(events).toHaveLength(2);
+    const runEnd = events[1];
+    expect(runEnd?.type).toBe('run_end');
+    if (runEnd?.type === 'run_end') {
+      expect(runEnd.payload.reason).toBe('future_reason');
+    }
   });
 
   it('流自然结束但缺少终止事件时视为连接中断', async () => {

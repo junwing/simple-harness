@@ -223,6 +223,20 @@ export async function createHarnessFromConfig(
     maxSteps: config.agent.maxSteps,
     ...(config.agent.maxTokens !== undefined ? { maxTokens: config.agent.maxTokens } : {}),
     ...(config.agent.temperature !== undefined ? { temperature: config.agent.temperature } : {}),
+    thinking: {
+      persist: config.agent.thinking.persist,
+      maxBytes: config.agent.thinking.maxBytes,
+    },
+    continuation: {
+      enabled: config.agent.continuation.enabled,
+      maxCount: config.agent.continuation.maxCount,
+    },
+    resultOffload: {
+      dir: config.tools.results.dir,
+      thresholdBytes: config.tools.results.offloadThresholdBytes,
+      previewBytes: config.tools.results.previewBytes,
+      projectRoot: config.projectRoot,
+    },
   });
 
   let closed = false;

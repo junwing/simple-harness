@@ -38,6 +38,8 @@ export interface OpenAICompatibleProviderOptions {
   streamIdleTimeoutMs?: number;
   /** 手动指定最大 token 字段名；默认按模型名推断。 */
   maxTokensField?: MaxTokensField;
+  /** 附加到请求体顶层的自定义字段；核心字段随后写入，优先级更高。 */
+  extraBody?: Record<string, unknown>;
 }
 
 interface OpenAIToolCall {
@@ -63,6 +65,8 @@ interface OpenAIStreamChunk {
   choices?: Array<{
     delta?: {
       content?: string | null;
+      reasoning_content?: string | null;
+      reasoning?: string | null;
       tool_calls?: OpenAIToolCallDelta[];
     };
     finish_reason?: string | null;
@@ -92,6 +96,7 @@ export class OpenAICompatibleProvider implements Provider {
   private readonly retryBaseDelayMs: number;
   private readonly streamIdleTimeoutMs: number;
   private readonly maxTokensField: MaxTokensField;
+  private readonly extraBody: Record<string, unknown> | undefined;
 
   constructor(options: OpenAICompatibleProviderOptions) {
     this.endpoint = `${options.baseUrl.replace(/\/+$/, '')}/chat/completions`;
@@ -103,6 +108,7 @@ export class OpenAICompatibleProvider implements Provider {
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS;
     this.streamIdleTimeoutMs = options.streamIdleTimeoutMs ?? DEFAULT_STREAM_IDLE_TIMEOUT_MS;
     this.maxTokensField = options.maxTokensField ?? inferMaxTokensField(options.model);
+    this.extraBody = options.extraBody;
   }
 
   async *stream(request: ChatRequest, signal?: AbortSignal): AsyncGenerator<ProviderEvent> {
@@ -120,7 +126,9 @@ export class OpenAICompatibleProvider implements Provider {
           accept: 'text/event-stream',
           authorization: `Bearer ${this.apiKey}`,
         },
-        body: JSON.stringify(buildRequestBody(this.model, request, this.maxTokensField)),
+        body: JSON.stringify(
+          buildRequestBody(this.model, request, this.maxTokensField, this.extraBody),
+        ),
       },
       {
         fetchImpl: this.fetchImpl,
@@ -146,6 +154,7 @@ export class OpenAICompatibleProvider implements Provider {
     const pendingCalls = new Map<number, PendingToolCall>();
     let finishReason: string | null = null;
     let usage: Usage | undefined;
+    let textCount = 0;
 
     for await (const data of withIdleTimeout(parseSse(response.body), {
       idleTimeoutMs: this.streamIdleTimeoutMs,
@@ -179,12 +188,26 @@ export class OpenAICompatibleProvider implements Provider {
       }
 
       const delta = choice.delta;
+      // 思考内容走独立旁路事件；同一 chunk 同时含思考与正文时先思考后正文。
+      const reasoningText = pickReasoningText(delta);
+      if (reasoningText !== undefined) {
+        yield { type: 'reasoning_delta', text: reasoningText };
+      }
       if (delta?.content !== undefined && delta.content !== null && delta.content !== '') {
+        textCount += 1;
         yield { type: 'text_delta', text: delta.content };
       }
       if (delta?.tool_calls !== undefined) {
         accumulateToolCalls(pendingCalls, delta.tool_calls);
       }
+    }
+
+    // 不完整流保护：无 finish_reason 且没有任何有效输出（思考不计入）时显式报错。
+    const producedOutput = textCount > 0 || pendingCalls.size > 0;
+    if (finishReason === null && !producedOutput) {
+      throw new ProviderError('Model stream ended without finish_reason and produced no output', {
+        code: 'PROVIDER_STREAM_INCOMPLETE',
+      });
     }
 
     const calls = materializeToolCalls(pendingCalls);
@@ -198,6 +221,18 @@ export class OpenAICompatibleProvider implements Provider {
   }
 }
 
+function pickReasoningText(
+  delta: { reasoning_content?: string | null; reasoning?: string | null } | undefined,
+): string | undefined {
+  if (delta?.reasoning_content !== undefined && delta.reasoning_content !== null && delta.reasoning_content !== '') {
+    return delta.reasoning_content;
+  }
+  if (delta?.reasoning !== undefined && delta.reasoning !== null && delta.reasoning !== '') {
+    return delta.reasoning;
+  }
+  return undefined;
+}
+
 function inferMaxTokensField(model: string): MaxTokensField {
   return /^(o\d|gpt-5)/i.test(model) ? 'max_completion_tokens' : 'max_tokens';
 }
@@ -206,13 +241,14 @@ function buildRequestBody(
   model: string,
   request: ChatRequest,
   maxTokensField: MaxTokensField,
+  extraBody: Record<string, unknown> | undefined,
 ): Record<string, unknown> {
-  const body: Record<string, unknown> = {
-    model,
-    messages: toOpenAIMessages(request.system, request.messages),
-    stream: true,
-    stream_options: { include_usage: true },
-  };
+  // 先铺开 extraBody，再写核心字段，保证核心字段不被覆盖（配置校验已拦截保留键，此处为第二道防线）。
+  const body: Record<string, unknown> = { ...(extraBody ?? {}) };
+  body.model = model;
+  body.messages = toOpenAIMessages(request.system, request.messages);
+  body.stream = true;
+  body.stream_options = { include_usage: true };
   if (request.tools !== undefined && request.tools.length > 0) {
     body.tools = request.tools.map(toOpenAITool);
   }

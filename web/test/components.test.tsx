@@ -405,6 +405,33 @@ describe('Composer 与展示组件', () => {
     expect(preAfter).toBe(longContent);
   });
 
+  it('ToolCard 透传并渲染大工具结果 stub 文本，展开后可见完整预览与省略标记', () => {
+    const preview = 'p'.repeat(4096);
+    const stub = [
+      '[tool result stored: 21621 bytes]',
+      'file: /tmp/project/.harness/results/9f2c4e1b.txt',
+      'preview (first 4096 bytes):',
+      preview,
+      '[omitted 17525 bytes; inspect the file with run_shell (e.g. jq/python) or read_file offset/limit]',
+    ].join('\n');
+    const { container } = render(
+      <ToolCard
+        tool={{
+          call: { id: 'c2', name: 'read_file', input: { path: 'big.txt' } },
+          result: { callId: 'c2', content: stub, isError: false },
+          status: 'done',
+        }}
+      />,
+    );
+    const expand = screen.getByRole('button', { name: '展开' });
+    fireEvent.click(expand);
+    const rendered = Array.from(container.querySelectorAll('.tool-pre')).at(-1)?.textContent ?? '';
+    expect(rendered).toBe(stub);
+    expect(rendered).toContain('[tool result stored: 21621 bytes]');
+    expect(rendered).toContain('preview (first 4096 bytes):');
+    expect(rendered).toContain('[omitted 17525 bytes;');
+  });
+
   it('用户输入与助手 Markdown 中的 XSS 均不会执行或注入节点', () => {
     const { container } = render(
       <MessageList
@@ -436,5 +463,100 @@ describe('Composer 与展示组件', () => {
     ).toBe(false);
     expect(screen.getByText('<img src=x onerror=alert(1)>')).toBeInTheDocument();
     expect(container.querySelector('.markdown strong')).toHaveTextContent('safe');
+  });
+});
+
+describe('App 思考事件与契约前向兼容', () => {
+  it('thinking_delta 被忽略且不中断流，未知 run_end.reason 仍触发收尾', async () => {
+    let sseController: SseController | undefined;
+    let created = false;
+    const session = {
+      id: 'session-1',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      model: 'gpt-4o-mini',
+    };
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      const method = init?.method ?? 'GET';
+      if (url === '/api/me') {
+        return jsonResponse({
+          user: { id: 'alice', username: 'alice', displayName: 'Alice', role: 'member' },
+        });
+      }
+      if (url === '/api/meta') {
+        return jsonResponse({
+          model: 'gpt-4o-mini',
+          contractVersion: 2,
+          limits: {
+            maxInputChars: 32768,
+            heartbeatMs: 10000,
+            historyMaxMessages: 200,
+            sessionListMax: 200,
+          },
+        });
+      }
+      if (url === '/api/sessions' && method === 'GET') {
+        return jsonResponse({ sessions: created ? [session] : [] });
+      }
+      if (url === '/api/sessions' && method === 'POST') {
+        created = true;
+        return jsonResponse({ session }, 201);
+      }
+      if (url === '/api/sessions/session-1/runs' && method === 'POST') {
+        return sseResponse((controller) => {
+          sseController = controller;
+        }, init?.signal);
+      }
+      if (url === '/api/sessions/session-1/messages') {
+        return jsonResponse({
+          sessionId: 'session-1',
+          messages: [
+            { role: 'user', content: [{ type: 'text', text: '你好' }] },
+            { role: 'assistant', content: [{ type: 'text', text: '最终回答' }] },
+          ],
+          truncated: false,
+          running: false,
+        });
+      }
+      throw new Error(`unexpected fetch ${method} ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '新建会话' }));
+    await screen.findByText('session-');
+    fireEvent.change(screen.getByPlaceholderText(/输入消息/), { target: { value: '你好' } });
+    fireEvent.click(screen.getByRole('button', { name: '发送' }));
+    await waitFor(() => expect(sseController).toBeDefined());
+
+    await act(async () => {
+      enqueueFrame(sseController as SseController, envelope(1, 'run_start', {} as never));
+      enqueueFrame(
+        sseController as SseController,
+        envelope(2, 'step_start', { step: 1 } as never),
+      );
+      enqueueFrame(
+        sseController as SseController,
+        envelope(3, 'thinking_delta', { text: '隐藏思考内容' } as never),
+      );
+      enqueueFrame(
+        sseController as SseController,
+        envelope(4, 'text_delta', { text: '最终回答' } as never),
+      );
+      enqueueFrame(
+        sseController as SseController,
+        envelope(5, 'step_end', { step: 1 } as never),
+      );
+      enqueueFrame(
+        sseController as SseController,
+        envelope(6, 'run_end', { reason: 'future_reason' } as never),
+      );
+      (sseController as SseController).close();
+    });
+
+    expect(await screen.findByText('最终回答')).toBeInTheDocument();
+    expect(screen.queryByText('隐藏思考内容')).not.toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: '发送' })).toBeInTheDocument();
   });
 });

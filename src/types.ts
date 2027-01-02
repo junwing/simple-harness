@@ -104,6 +104,7 @@ export interface ChatRequest {
 /** Provider 流式输出的规范化事件。 */
 export type ProviderEvent =
   | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
   | { type: 'tool_call'; call: ToolCall }
   | { type: 'usage'; usage: Usage }
   | { type: 'finish'; reason: 'stop' | 'tool_calls' | 'max_tokens' };
@@ -117,8 +118,9 @@ export interface Provider {
 export type AgentEvent =
   | { type: 'run_start'; runId: string }
   | { type: 'step_start'; step: number }
+  | { type: 'reasoning_delta'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'tool_start'; call: ToolCall }
   | { type: 'tool_end'; call: ToolCall; result: ToolResult }
   | { type: 'step_end'; step: number }
-  | { type: 'run_end'; reason: 'completed' | 'max_steps'; usage?: Usage };
+  | { type: 'run_end'; reason: 'completed' | 'max_steps' | 'max_tokens' | 'empty_output'; usage?: Usage };

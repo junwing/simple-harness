@@ -268,7 +268,7 @@ test('登出清理 Cookie，me/meta 返回当前用户与非敏感元信息', as
     const meta = await server.request('/api/meta', { headers: { Cookie: auth.cookie } });
     const metaBody = (await jsonBody(meta)) as Record<string, unknown>;
     assert.equal(metaBody.model, 'gpt-4o-mini');
-    assert.equal(metaBody.contractVersion, 1);
+    assert.equal(metaBody.contractVersion, 2);
     assert.equal(JSON.stringify(metaBody).includes('apiKey'), false);
     assert.equal(JSON.stringify(metaBody).includes('api.example.com'), false);
 

@@ -1,5 +1,12 @@
 import { strict as assert } from 'node:assert';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -30,19 +37,30 @@ models:
 
 const BASE_ENV: NodeJS.ProcessEnv = { TEST_API_KEY: 'secret-key' };
 
-const DEFAULT_TOOLS = {
-  builtin: {
-    enabled: true,
-    maxReadBytes: 262_144,
-    readDefaultLimit: 1000,
-    maxOutputBytes: 131_072,
-    shell: {
-      enabled: false,
-      timeoutMs: 120_000,
-      inheritEnv: false,
+function defaultResults(project: string) {
+  return {
+    offloadThresholdBytes: 16_384,
+    previewBytes: 4096,
+    dir: path.join(realpathSync(project), '.harness', 'results'),
+  };
+}
+
+function defaultTools(project: string) {
+  return {
+    builtin: {
+      enabled: true,
+      maxReadBytes: 262_144,
+      readDefaultLimit: 1000,
+      maxOutputBytes: 131_072,
+      shell: {
+        enabled: false,
+        timeoutMs: 120_000,
+        inheritEnv: false,
+      },
     },
-  },
-};
+    results: defaultResults(project),
+  };
+}
 
 function createWorkspace(t: TestContext): Workspace {
   const root = mkdtempSync(path.join(tmpdir(), 'harness-tools-config-test-'));
@@ -90,7 +108,7 @@ test('未配置 tools 时补齐内置默认值', (t) => {
 
   const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
 
-  assert.deepEqual(config.tools, DEFAULT_TOOLS);
+  assert.deepEqual(config.tools, defaultTools(ws.project));
   assert.equal(config.tools.builtin.workspaceRoot, undefined);
   assert.equal('workspaceRoot' in config.tools.builtin, false);
   assert.deepEqual(config.warnings, []);
@@ -125,6 +143,7 @@ test('用户级 tools 配置生效，workspaceRoot 相对用户层目录解析�
         inheritEnv: true,
       },
     },
+    results: defaultResults(ws.project),
   });
 
   userConfig(ws, `${MODEL_BLOCK}tools:
@@ -178,6 +197,7 @@ test('tools 合并时高层覆盖低层标量，workspaceRoot 按所在层基准
         inheritEnv: true,
       },
     },
+    results: defaultResults(ws.project),
   });
 });
 
@@ -404,7 +424,7 @@ test('未信任项目/本地层写入 tools 整段忽略并告警，信任后生
 `);
 
   const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
-  assert.deepEqual(untrusted.tools, DEFAULT_TOOLS);
+  assert.deepEqual(untrusted.tools, defaultTools(ws.project));
   const ignoredWarnings = untrusted.warnings.filter(
     (warning) => warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED',
   );
@@ -432,6 +452,7 @@ test('未信任项目/本地层写入 tools 整段忽略并告警，信任后生
         inheritEnv: true,
       },
     },
+    results: defaultResults(ws.project),
   });
   assert.deepEqual(trusted.warnings, []);
 });
@@ -469,6 +490,7 @@ test('用户级 tools 不受信任闸门限制，且不能被未信任项目层�
         inheritEnv: false,
       },
     },
+    results: defaultResults(ws.project),
   });
   assert.equal(
     config.warnings.some(
@@ -500,4 +522,196 @@ test('ResolvedConfig.tools 深度冻结不可变', (t) => {
   assert.throws(() => {
     config.tools.builtin.enabled = false;
   }, TypeError);
+  assert.equal(Object.isFrozen(config.tools.results), true);
+  assert.throws(() => {
+    config.tools.results.previewBytes = 1;
+  }, TypeError);
+});
+
+test('tools.results 默认值、显式配置与相对路径解析', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  const defaults = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.deepEqual(defaults.tools.results, {
+    offloadThresholdBytes: 16_384,
+    previewBytes: 4096,
+    dir: path.join(realpathSync(ws.project), '.harness', 'results'),
+  });
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 512
+    dir: artifacts/out
+`);
+  const thresholdOnly = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  // 未显式配置 previewBytes 时取 min(4096, threshold)
+  assert.deepEqual(thresholdOnly.tools.results, {
+    offloadThresholdBytes: 512,
+    previewBytes: 512,
+    dir: path.join(realpathSync(ws.project), 'artifacts', 'out'),
+  });
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 0
+`);
+  const disabled = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(disabled.tools.results.offloadThresholdBytes, 0);
+  assert.equal(disabled.tools.results.previewBytes, 4096);
+  assert.equal(disabled.warnings.length, 0);
+});
+
+test('tools.results 范围收敛与 previewBytes 关系校验（按收敛后阈值）', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 100
+`);
+  const clamped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(clamped.tools.results.offloadThresholdBytes, 256);
+  assert.equal(clamped.tools.results.previewBytes, 256);
+  assert.equal(
+    clamped.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_VALUE_CLAMPED' &&
+        warning.message.includes('tools.results.offloadThresholdBytes'),
+    ),
+    true,
+  );
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 100
+    previewBytes: 300
+`);
+  const relationError = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(relationError.fieldPath, 'tools.results.previewBytes');
+  assert.match(relationError.message, /previewBytes \(300\)/);
+  assert.match(relationError.message, /offloadThresholdBytes \(256/);
+  assert.match(relationError.message, /配置值 100 已按范围 \[256, 1048576\] 收敛/);
+  assert.match(relationError.message, /可省略 previewBytes 使用默认值/);
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 1024
+    previewBytes: 4096
+`);
+  const overError = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(overError.fieldPath, 'tools.results.previewBytes');
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 0
+    previewBytes: 8192
+`);
+  const disabledNoRelation = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(disabledNoRelation.tools.results.offloadThresholdBytes, 0);
+  assert.equal(disabledNoRelation.tools.results.previewBytes, 8192);
+});
+
+test('tools.results 类型与范围边界校验', (t) => {
+  const ws = createWorkspace(t);
+  const invalidYamls = [
+    'results:\n    dir: ""\n',
+    'results:\n    offloadThresholdBytes: -1\n',
+    'results:\n    offloadThresholdBytes: 1.5\n',
+    'results:\n    previewBytes: 0\n',
+    'results:\n    previewBytes: -5\n',
+    'results:\n    previewBytes: 1.5\n',
+  ];
+  for (const fragment of invalidYamls) {
+    userConfig(ws, `${MODEL_BLOCK}tools:\n  ${fragment}`);
+    assertConfigError(
+      () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+      'CONFIG_VALIDATION_ERROR',
+    );
+  }
+
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    offloadThresholdBytes: 2000000
+    previewBytes: 2000000
+`);
+  const maxClamped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(maxClamped.tools.results.offloadThresholdBytes, 1_048_576);
+  assert.equal(maxClamped.tools.results.previewBytes, 1_048_576);
+});
+
+test('tools.results.dir 围栏：缺失可接受、越界/等于根/符号链接/文件拒绝', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    dir: .harness/results
+`);
+  const missing = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(
+    missing.tools.results.dir,
+    path.join(realpathSync(ws.project), '.harness', 'results'),
+  );
+
+  const invalidDirs = ['../outside', '.', '..'];
+  for (const dir of invalidDirs) {
+    userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    dir: ${dir}
+`);
+    const error = assertConfigError(
+      () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+      'CONFIG_VALIDATION_ERROR',
+    );
+    assert.equal(error.fieldPath, 'tools.results.dir');
+  }
+
+  // 符号链接目录
+  const outside = mkdtempSync(path.join(ws.root, 'outside-'));
+  t.after(() => rmSync(outside, { recursive: true, force: true }));
+  symlinkSync(outside, path.join(ws.project, 'linked'));
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    dir: linked
+`);
+  const linkError = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(linkError.fieldPath, 'tools.results.dir');
+
+  // 目录段为普通文件
+  writeFileSync(path.join(ws.project, 'plain-file'), 'x', 'utf8');
+  userConfig(ws, `${MODEL_BLOCK}tools:
+  results:
+    dir: plain-file/results
+`);
+  const fileError = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(fileError.fieldPath, 'tools.results.dir');
+});
+
+test('未信任项目层 tools.results 整段剥离并回退默认', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  projectConfig(ws, `tools:
+  results:
+    offloadThresholdBytes: 0
+    previewBytes: 256
+    dir: attacker-dir
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.deepEqual(untrusted.tools.results, defaultResults(ws.project));
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('tools'),
+    ),
+    true,
+  );
 });

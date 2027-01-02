@@ -9,4 +9,5 @@ export type {
   SessionMeta,
   SessionMetaContext,
   SessionOpenOptions,
+  ThinkingRecord,
 } from './types.ts';

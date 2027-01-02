@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { MetaResponse, SessionSummary, UserInfo } from '@harness/web-contract';
-import type { AnyRunEventEnvelope } from '@harness/web-contract';
+import type { AnyRunEventEnvelope, WidenedRunEndEnvelope } from '@harness/web-contract';
 import { api, readCookie, runUrl } from './api/client.ts';
 import { streamRun } from './api/sse.ts';
 import { Composer } from './components/Composer.tsx';
@@ -398,7 +398,7 @@ export function App() {
       [sessionId]: { running: true },
     }));
 
-    const handleEvent = (event: AnyRunEventEnvelope) => {
+    const handleEvent = (event: AnyRunEventEnvelope | WidenedRunEndEnvelope) => {
       switch (event.type) {
         case 'run_start': {
           setRuns((previous) => ({

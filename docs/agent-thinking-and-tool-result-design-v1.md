@@ -40,7 +40,7 @@
 | --- | --- | --- |
 | 思考内容能否输出、完整展示、弱化与折叠 | 思考旁路事件 + 会话思考记录 + CLI 三档展示 + `/thinking` | S1 |
 | 达到最大 token 后能否继续 | 明确 `max_tokens` 语义、空输出保护、可选续写、思考预算开关 | S2 |
-| 21.6KB 工具结果原样塞会话是否有收益、有无摘要外方案 | 大结果外置为文件 + 占位引用 + 按需读取 + Skill 管线化指引 | S3 |
+| 21.6KB 工具结果原样塞会话是否有收益、有无摘要外方案 | 大结果外置为文件 + 占位引用 + 按需读取（读取方式由模型自行决定） | S3 |
 
 ---
 
@@ -50,7 +50,7 @@
 
 - **S1 思考可见性**：Provider 解析 `reasoning_content` / `reasoning` / Anthropic `thinking_delta`；Agent 转发为事件并落盘为会话旁路记录（不进入模型消息历史）；CLI 提供 `off` / `summary` / `full` 三档展示；新增 `/thinking` 命令查看最近一次完整思考；Web 契约与服务端同步适配。
 - **S2 长度与空输出治理**：流无 `finish_reason` 且无输出时判为异常；`run_end` 扩展 `max_tokens` 与 `empty_output` 原因；空输出不再写入会话；可选 `max_tokens` 续写；模型级 `extraBody` 透传（用于关闭思考或设置思考预算）。
-- **S3 大工具结果治理**：超过阈值的工具结果全文落盘、会话与事件中只保留「首行标记 + 路径 + 预览 + 省略说明」占位文本（stub）；提供失败降级；补充 Skill 侧「先落盘、再用 jq/python 投影」操作指引。
+- **S3 大工具结果治理**：超过阈值的工具结果全文落盘、会话与事件中只保留「首行标记 + 路径 + 预览 + 省略说明」占位文本（stub）；提供失败降级；不额外补充 Skill 侧操作指引，由模型依据 stub 中的路径与提示自行决定读取方式。
 
 ### 1.2 非目标
 
@@ -61,6 +61,7 @@
 - 不实现外置结果文件的自动垃圾回收（GC）；仅提供手工清理说明。
 - 不做通用「自动续写一切错误」；仅处理 `finish_reason=max_tokens` 且可安全续写的文本场景。
 - 不改动内置工具（`read_file` / `run_shell` 等）的既有截断与输出语义。
+- 不补充 Skill 侧操作指引、不改动任何 Skill 资源文档：stub 已给出文件路径、字节数与读取提示，模型自行决定用 `read_file offset/limit` 还是 `run_shell` + `jq`/`python3` 投影，不把读取策略固化进 Skill 文档。
 
 ---
 
@@ -714,27 +715,13 @@ body += `[omitted ${omitted} bytes; inspect the file with run_shell (e.g. jq/pyt
 - `.gitignore` 追加 `.harness/results/`（当前仅有 `.harness/sessions/` 与 `.harness/config.local.yaml`）。
 - 运行目录清理说明写入第 10 章排查项（手工 `rm -rf <dir>` 即可，stub 中引用的旧文件丢失后模型读取会报错，可接受）。
 
-#### 5.5.5 Skill 管线化操作指引（非代码交付，随 S3 一起更新本地 Skill 使用说明）
+#### 5.5.5 读取方式由模型自主决定（不补充 Skill 侧操作指引）
 
-1. 对返回体积大的接口（如微信读书 `/readdata/detail`），在调用命令上改为两步：
-   ```sh
-   curl -s -X POST "https://i.weread.qq.com/api/agent/gateway" \
-     -H "Authorization: Bearer $WEREAD_API_KEY" -H "Content-Type: application/json" \
-     -d '{"api_name":"/readdata/detail","mode":"monthly","baseTime":1798588800,"skill_version":"1.0.7"}' \
-     > /tmp/weread-readdata.json
-   ```
-   再用 `python3` / `jq` 只输出所需字段：
-   ```sh
-   python3 - <<'PY'
-   import json
-   data = json.load(open('/tmp/weread-readdata.json'))
-   day = data.get('readTimes', {}).get('1798588800', 0)
-   print(json.dumps({'baseTime': 1798588800, 'seconds': day}, ensure_ascii=False))
-   PY
-   ```
-2. 在对应 `SKILL.md` 的资源文档（如 `readdata.md`）中把「直接 curl 全量返回」改为「落盘 + 投影脚本」两段式示例，并说明字段单位。
-3. 若脚本产出仍超过阈值，S3 外置机制会自动兜底并保留完整文件路径，无需额外处理。
-4. 本项不改动 `src/` 代码，属于运行配置 / Skill 文档内容，验收标准为：同一问题一次 `run_shell` 输出的 tool_result 不超过 16KB 且模型能直接给出正确结论。
+- 本期**不修改任何 Skill 文档、不新增 Skill 侧「先落盘再投影」操作指引**，也不在运行时注入读取策略提示；`src/` 之外无任何 Skill 侧交付物。
+- 引导手段只有 stub 本身：路径、总字节数、预览与省略标记行中的 `inspect the file with run_shell (e.g. jq/python) or read_file offset/limit`（3.4）已足以让模型自行选择读取方式（`read_file` 分页、`run_shell` 配合 `jq`/`python3` 投影等）。
+- 模型若选择一次性读取全文，属于模型自身决策，不在本设计约束范围内；若读取结果仍超过阈值，S3 外置机制会再次生效并保留新的完整路径，不会丢失信息。
+- 若后续观测到模型普遍选错读取方式，优先考虑 §12 第 5 条「工具级结构化投影」，而不是补写 Skill 操作指引。
+- 验收只做人工观察：同一微信读书问题下，会话中的 tool_result 为 stub，模型能依据 stub 自主读取并给出正确结论。
 
 ---
 
@@ -1028,7 +1015,7 @@ S2 验收标准：
 | 3.2 | 配置层 `tools.results`（归一化、默认值与 `previewBytes` 联动、`limitRange` 范围收敛、独立 `inspectResultDir` 围栏） | 8.5 中与 results 相关用例通过；与 3.1 共享围栏 fixture 结论一致 |
 | 3.3 | `AgentRuntime` 集成外置钩子；`bootstrap` 注入含 `projectRoot` 的 `resultOffload`；`src/index.ts` 按需导出 | 8.2 的 9–11 用例通过 |
 | 3.4 | `.gitignore` 追加 `.harness/results/`；`.harness/config.example.yaml` 增加 `tools.results` 示例 | git status 不出现外置产物 |
-| 3.5 | 按 5.5.5 更新本地 Skill 文档（`~/.harness/skills/weread-skills/readdata.md` 等）并验证投影脚本 | 同一问题一次 `run_shell` 输出 ≤ 16KB 且结论正确 |
+| 3.5 | 不修改任何 Skill 文档（按 5.5.5 由模型依据 stub 提示自行决定读取方式） | 无 Skill 文件改动；人工验收中模型能按 stub 自主读取并给出正确结论 |
 | 3.6 | 人工验收：再次触发微信读书问题，观察会话文件 | 会话中该 tool_result 为 stub；`.harness/results/<sha256>.txt` 保存完整原文；模型按需读取后可正确作答 |
 | 3.7 | 回归验收：普通小结果（`date`、`read_file` 等）路径不变 | 既有工具调用块与结果内容完全一致 |
 | 3.8 | 更新 `AGENT.md` 目录结构，登记 `src/tools/result-store.ts`（`utf8.ts` 已在 S1 登记） | 目录结构文档与仓库一致 |
@@ -1117,7 +1104,7 @@ S3 验收标准：
 - [ ] `tools.results` 配置默认值（含 `previewBytes` 与阈值联动）、可信层 `limitRange` 范围收敛（`results.*` 不依赖不可达的未信任分支）、`previewBytes` 关系校验使用收敛后阈值、`agent.*` 未信任忽略、`dir` 解析与未信任层整段剥离有测试
 - [ ] `.harness/results/` 已加入 `.gitignore`，文件/目录权限符合 `0o600` / `0o700`；`.harness/config.example.yaml` 已更新
 - [ ] `AGENT.md` 目录结构已登记 `src/tools/result-store.ts`；server `app.ts:423` 透传与 `ToolCard.tsx` 渲染 stub 无结构假设并有测试（长预览按既有 2000 字符阈值折叠并可展开，不断言不折叠）
-- [ ] 微信读书场景人工验收：会话记录为 stub，原文可查，模型结论正确；Skill 投影脚本生效
+- [ ] 微信读书场景人工验收：会话记录为 stub，原文可查，模型结论正确；未改动任何 Skill 文档（读取方式由模型依据 stub 自行决定）
 - [ ] 全套 `pnpm build && pnpm --filter @harness/web-contract build && pnpm -r --include-workspace-root typecheck && pnpm -r --include-workspace-root test` 与既有功能回归通过
 
 ---

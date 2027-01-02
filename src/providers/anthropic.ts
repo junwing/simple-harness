@@ -59,6 +59,7 @@ interface AnthropicStreamEvent {
   delta?: {
     type?: string;
     text?: string;
+    thinking?: string;
     partial_json?: string;
     stop_reason?: string | null;
   };
@@ -146,6 +147,7 @@ export class AnthropicProvider implements Provider {
     let cacheReadInputTokens: number | undefined;
     let cacheCreationInputTokens: number | undefined;
     let emittedToolCalls = 0;
+    let textCount = 0;
 
     for await (const data of withIdleTimeout(parseSse(response.body), {
       idleTimeoutMs: this.streamIdleTimeoutMs,
@@ -212,6 +214,7 @@ export class AnthropicProvider implements Provider {
             partialJson: '',
           });
         } else if (block?.type === 'text' && typeof block.text === 'string' && block.text !== '') {
+          textCount += 1;
           yield { type: 'text_delta', text: block.text };
         }
         continue;
@@ -220,7 +223,14 @@ export class AnthropicProvider implements Provider {
         const index = event.index ?? 0;
         const delta = event.delta;
         if (delta?.type === 'text_delta' && typeof delta.text === 'string' && delta.text !== '') {
+          textCount += 1;
           yield { type: 'text_delta', text: delta.text };
+        } else if (
+          delta?.type === 'thinking_delta' &&
+          typeof delta.thinking === 'string' &&
+          delta.thinking !== ''
+        ) {
+          yield { type: 'reasoning_delta', text: delta.thinking };
         } else if (delta?.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
           const state = pendingTools.get(index);
           if (state === undefined) {
@@ -246,6 +256,13 @@ export class AnthropicProvider implements Provider {
     for (const state of pendingTools.values()) {
       yield { type: 'tool_call', call: materializeToolCall(state) };
       emittedToolCalls += 1;
+    }
+    // 不完整流保护：思考不计入有效输出；无 stop_reason 且无正文/工具调用时显式报错。
+    const producedOutput = textCount > 0 || emittedToolCalls > 0;
+    if (finishReason === null && !producedOutput) {
+      throw new ProviderError('Model stream ended without stop_reason and produced no output', {
+        code: 'PROVIDER_STREAM_INCOMPLETE',
+      });
     }
     if (usage !== undefined) {
       yield { type: 'usage', usage };

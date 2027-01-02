@@ -202,7 +202,11 @@ test('缺失可选配置时补齐内置默认值', (t) => {
 
   const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
 
-  assert.deepEqual(config.agent, { maxSteps: 16 });
+  assert.deepEqual(config.agent, {
+    maxSteps: 16,
+    thinking: { show: 'summary', persist: true, maxBytes: 262_144 },
+    continuation: { enabled: false, maxCount: 2 },
+  });
   assert.deepEqual(config.session, {
     storage: 'memory',
     dir: path.join(ws.project, '.harness', 'sessions'),
@@ -1322,4 +1326,358 @@ models:
     'CONFIG_VALIDATION_ERROR',
   );
   assert.equal(invalid.fieldPath, 'models.main.maxTokensField');
+});
+
+test('agent.thinking 默认值、分层深合并与显式关闭持久化', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  const defaults = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: BASE_ENV,
+  });
+  assert.deepEqual(defaults.agent.thinking, { show: 'summary', persist: true, maxBytes: 262_144 });
+
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  thinking:
+    show: full
+`);
+  projectConfig(ws, `agent:
+  thinking:
+    persist: false
+`);
+  localConfig(ws, `agent:
+  thinking:
+    maxBytes: 2048
+`);
+  const merged = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: BASE_ENV,
+    trustProject: true,
+  });
+  assert.deepEqual(merged.agent.thinking, { show: 'full', persist: false, maxBytes: 2048 });
+});
+
+test('agent.thinking.maxBytes 越界时可信层收敛、未信任层忽略并告警', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  thinking:
+    maxBytes: 10000000
+`);
+  const clamped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(clamped.agent.thinking.maxBytes, 1_048_576);
+  assert.equal(
+    clamped.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_VALUE_CLAMPED' &&
+        warning.message.includes('agent.thinking.maxBytes'),
+    ),
+    true,
+  );
+
+  const ws2 = createWorkspace(t);
+  userConfig(ws2, `${MODEL_BLOCK}agent:
+  thinking:
+    show: full
+    maxBytes: 4096
+`);
+  projectConfig(ws2, `agent:
+  thinking:
+    show: off
+    persist: false
+    maxBytes: 10
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws2.project, home: ws2.home, env: BASE_ENV });
+  assert.deepEqual(untrusted.agent.thinking, { show: 'off', persist: false, maxBytes: 4096 });
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('agent.thinking.maxBytes'),
+    ),
+    true,
+  );
+});
+
+test('agent.thinking.maxBytes 未信任层越界忽略并回退用户层值', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  thinking:
+    maxBytes: 4096
+`);
+  projectConfig(ws, `agent:
+  thinking:
+    maxBytes: 10
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.agent.thinking.maxBytes, 4096);
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('agent.thinking.maxBytes'),
+    ),
+    true,
+  );
+});
+
+test('agent.thinking.show 非枚举值报 CONFIG_VALIDATION_ERROR', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  thinking:
+    show: verbose
+`);
+  const error = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(error.fieldPath, 'agent.thinking.show');
+});
+
+test('agent.continuation 默认关闭且默认 maxCount=2，profile 可覆盖', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  const defaults = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.deepEqual(defaults.agent.continuation, { enabled: false, maxCount: 2 });
+
+  const wsProfile = createWorkspace(t);
+  userConfig(wsProfile, `${MODEL_BLOCK}defaultProfile: cont
+profiles:
+  cont:
+    model: main
+    agent:
+      continuation:
+        enabled: true
+        maxCount: 3
+`);
+  const profiled = loadHarnessConfig({
+    cwd: wsProfile.project,
+    home: wsProfile.home,
+    env: BASE_ENV,
+  });
+  assert.deepEqual(profiled.agent.continuation, { enabled: true, maxCount: 3 });
+});
+
+test('agent.continuation.maxCount 可信层越界收敛为 5', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  continuation:
+    maxCount: 9
+`);
+  const clamped = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(clamped.agent.continuation.maxCount, 5);
+  assert.equal(
+    clamped.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_VALUE_CLAMPED' &&
+        warning.message.includes('agent.continuation.maxCount'),
+    ),
+    true,
+  );
+});
+
+test('agent.continuation.maxCount 未信任层范围越界忽略并回退默认', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  continuation:
+    maxCount: 3
+`);
+  projectConfig(ws, `agent:
+  continuation:
+    maxCount: 9
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.agent.continuation.maxCount, 3);
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('agent.continuation.maxCount'),
+    ),
+    true,
+  );
+});
+
+test('agent.continuation.maxCount 非正整数报配置错误', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  continuation:
+    maxCount: 0
+`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+});
+
+test('models.extraBody 校验保留字段、大小上限与 anthropic 限制', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    extraBody:
+      chat_template_kwargs:
+        enable_thinking: false
+`);
+  const ok = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.deepEqual(ok.model.extraBody, { chat_template_kwargs: { enable_thinking: false } });
+
+  const wsReserved = createWorkspace(t);
+  userConfig(wsReserved, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    extraBody:
+      max_tokens: 1
+`);
+  const reserved = assertConfigError(
+    () => loadHarnessConfig({ cwd: wsReserved.project, home: wsReserved.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(reserved.fieldPath, 'models.main.extraBody');
+  assert.match(reserved.message, /extraBody 不允许覆盖保留字段 "max_tokens"/);
+
+  const wsLarge = createWorkspace(t);
+  userConfig(wsLarge, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    extraBody:
+      blob: "${'x'.repeat(17000)}"
+`);
+  const large = assertConfigError(
+    () => loadHarnessConfig({ cwd: wsLarge.project, home: wsLarge.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.equal(large.fieldPath, 'models.main.extraBody');
+  assert.match(large.message, /16384/);
+
+  const wsAnthropic = createWorkspace(t);
+  userConfig(wsAnthropic, `model: main
+models:
+  main:
+    type: anthropic
+    baseUrl: https://api.anthropic.com/v1
+    model: claude-test
+    apiKeyEnv: TEST_API_KEY
+    extraBody:
+      foo: 1
+`);
+  const anthropicError = assertConfigError(
+    () => loadHarnessConfig({ cwd: wsAnthropic.project, home: wsAnthropic.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+  assert.match(anthropicError.message, /extraBody 仅支持 openai-compatible 模型/);
+
+  const wsArray = createWorkspace(t);
+  userConfig(wsArray, `model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+    extraBody: [1, 2]
+`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: wsArray.project, home: wsArray.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+});
+
+test('未信任项目层模型 extraBody 不生效，受信任后生效', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, MODEL_BLOCK);
+  projectConfig(ws, `models:
+  main:
+    extraBody:
+      chat_template_kwargs:
+        enable_thinking: false
+`);
+  const untrusted = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(untrusted.model.extraBody, undefined);
+  assert.equal(
+    untrusted.warnings.some(
+      (warning) =>
+        warning.code === 'CONFIG_UNTRUSTED_PROJECT_IGNORED' &&
+        warning.message.includes('models.main.extraBody'),
+    ),
+    true,
+  );
+
+  const trusted = loadHarnessConfig({
+    cwd: ws.project,
+    home: ws.home,
+    env: BASE_ENV,
+    trustProject: true,
+  });
+  assert.deepEqual(trusted.model.extraBody, { chat_template_kwargs: { enable_thinking: false } });
+});
+
+test('profile 覆盖 agent.thinking.show 生效', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `defaultProfile: verbose
+profiles:
+  verbose:
+    model: main
+    agent:
+      thinking:
+        show: full
+model: main
+models:
+  main:
+    type: openai-compatible
+    baseUrl: https://example.test/v1
+    model: test-model
+    apiKeyEnv: TEST_API_KEY
+`);
+  const config = loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV });
+  assert.equal(config.agent.thinking.show, 'full');
+  assert.equal(config.agent.thinking.persist, true);
+  assert.equal(config.agent.thinking.maxBytes, 262_144);
+});
+
+test('agent.thinking 字段类型校验与未知字段告警', (t) => {
+  const ws = createWorkspace(t);
+  userConfig(ws, `${MODEL_BLOCK}agent:
+  thinking:
+    maxBytes: 1.5
+`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws.project, home: ws.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+
+  const ws2 = createWorkspace(t);
+  userConfig(ws2, `${MODEL_BLOCK}agent:
+  thinking:
+    persist: "yes"
+`);
+  assertConfigError(
+    () => loadHarnessConfig({ cwd: ws2.project, home: ws2.home, env: BASE_ENV }),
+    'CONFIG_VALIDATION_ERROR',
+  );
+
+  const ws3 = createWorkspace(t);
+  userConfig(ws3, `${MODEL_BLOCK}agent:
+  thinking:
+    show: off
+    unknownKey: 1
+`);
+  const unknownError = assertConfigError(
+    () => loadHarnessConfig({ cwd: ws3.project, home: ws3.home, env: BASE_ENV }),
+    'CONFIG_UNKNOWN_KEY',
+  );
+  assert.equal(unknownError.fieldPath, 'agent.thinking.unknownKey');
 });

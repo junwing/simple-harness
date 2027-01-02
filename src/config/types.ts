@@ -44,6 +44,19 @@ export interface ModelConfig {
   retryBaseDelayMs?: number;
   /** 流式响应相邻事件的空闲超时（毫秒）；0 表示禁用，默认 60000。 */
   streamIdleTimeoutMs?: number;
+  /** OpenAI 兼容请求体附加字段；不得包含保留核心字段。 */
+  extraBody?: Record<string, unknown>;
+}
+
+export interface AgentThinkingConfig {
+  show?: 'off' | 'summary' | 'full';
+  persist?: boolean;
+  maxBytes?: number;
+}
+
+export interface AgentContinuationConfig {
+  enabled?: boolean;
+  maxCount?: number;
 }
 
 export interface AgentConfig {
@@ -51,6 +64,8 @@ export interface AgentConfig {
   maxSteps?: number;
   maxTokens?: number;
   temperature?: number;
+  thinking?: AgentThinkingConfig;
+  continuation?: AgentContinuationConfig;
 }
 
 export interface SessionConfig {
@@ -115,8 +130,18 @@ export interface BuiltinToolsConfig {
   shell?: ShellToolsConfig;
 }
 
+export interface ToolsResultsConfig {
+  /** UTF-8 字节阈值；0 表示关闭外置。 */
+  offloadThresholdBytes?: number;
+  /** 占位文本保留的前缀字节数上限。 */
+  previewBytes?: number;
+  /** 外置文件目录；相对路径按 projectRoot 解析。 */
+  dir?: string;
+}
+
 export interface ToolsConfig {
   builtin?: BuiltinToolsConfig;
+  results?: ToolsResultsConfig;
 }
 
 export interface MemoryRecallConfig {
@@ -182,6 +207,18 @@ export interface ResolvedModelConfig {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   streamIdleTimeoutMs?: number;
+  extraBody?: Record<string, unknown>;
+}
+
+export interface ResolvedAgentThinkingConfig {
+  show: 'off' | 'summary' | 'full';
+  persist: boolean;
+  maxBytes: number;
+}
+
+export interface ResolvedAgentContinuationConfig {
+  enabled: boolean;
+  maxCount: number;
 }
 
 export interface ResolvedAgentConfig {
@@ -189,6 +226,8 @@ export interface ResolvedAgentConfig {
   maxSteps: number;
   maxTokens?: number;
   temperature?: number;
+  thinking: ResolvedAgentThinkingConfig;
+  continuation: ResolvedAgentContinuationConfig;
 }
 
 export interface ResolvedSessionConfig {
@@ -257,8 +296,15 @@ export interface ResolvedBuiltinToolsConfig {
   shell: ResolvedShellToolsConfig;
 }
 
+export interface ResolvedToolsResultsConfig {
+  offloadThresholdBytes: number;
+  previewBytes: number;
+  dir: string;
+}
+
 export interface ResolvedToolsConfig {
   builtin: ResolvedBuiltinToolsConfig;
+  results: ResolvedToolsResultsConfig;
 }
 
 export interface ResolvedMemoryConfig {
