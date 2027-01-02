@@ -38,7 +38,9 @@ function createFakeRuntimeFactory(
     const session = {
       id: sessionId,
       messages: [],
+      thinking: [],
       append() {},
+      appendThinking() {},
       clear() {},
     };
     const runtime: HarnessRuntime = {

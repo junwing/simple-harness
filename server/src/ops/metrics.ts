@@ -97,7 +97,14 @@ export class Metrics {
     lines.push(`runs_started_total ${this.runsStarted}`);
     lines.push('# HELP runs_finished_total Total runs finished by reason');
     lines.push('# TYPE runs_finished_total counter');
-    for (const reason of ['completed', 'max_steps', 'error', 'cancelled']) {
+    for (const reason of [
+      'completed',
+      'max_steps',
+      'max_tokens',
+      'empty_output',
+      'error',
+      'cancelled',
+    ]) {
       const count = this.runsFinished.get(reason)?.count ?? 0;
       lines.push(formatMetric('runs_finished_total', { reason }, count));
     }

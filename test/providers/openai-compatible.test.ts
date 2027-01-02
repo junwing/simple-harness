@@ -473,3 +473,106 @@ test('maxTokensField 可显式覆盖模型名推断', async () => {
   assert.equal(captured?.max_completion_tokens, 32);
   assert.equal('max_tokens' in (captured ?? {}), false);
 });
+
+test('reasoning_content 与 reasoning 字段映射为 reasoning_delta 并保持先思考后正文顺序', async () => {
+  const fakeFetch = (async () =>
+    sseResponse([
+      dataLine({ choices: [{ delta: { reasoning_content: '思' } }] }),
+      dataLine({ choices: [{ delta: { reasoning: '考' } }] }),
+      dataLine({ choices: [{ delta: { reasoning_content: '', reasoning: '备' } }] }),
+      dataLine({ choices: [{ delta: { reasoning_content: '并', content: '答' } }] }),
+      dataLine({ choices: [{ delta: { reasoning_content: '', content: '案' } }] }),
+      dataLine({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+
+  const events = await collect(createProvider(fakeFetch).stream(request));
+  assert.deepEqual(events, [
+    { type: 'reasoning_delta', text: '思' },
+    { type: 'reasoning_delta', text: '考' },
+    { type: 'reasoning_delta', text: '备' },
+    { type: 'reasoning_delta', text: '并' },
+    { type: 'text_delta', text: '答' },
+    { type: 'text_delta', text: '案' },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('空 reasoning 字符串不产出 reasoning_delta 事件', async () => {
+  const fakeFetch = (async () =>
+    sseResponse([
+      dataLine({ choices: [{ delta: { reasoning_content: '', reasoning: '', content: 'x' } }] }),
+      dataLine({ choices: [{ delta: {}, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+
+  const events = await collect(createProvider(fakeFetch).stream(request));
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: 'x' },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('无 finish_reason 且无任何输出时抛 PROVIDER_STREAM_INCOMPLETE（思考不计入有效输出）', async () => {
+  const emptyFetch = (async () => sseResponse(['data: [DONE]\n\n'])) satisfies typeof fetch;
+  await assert.rejects(
+    () => collect(createProvider(emptyFetch).stream(request)),
+    (error: unknown) =>
+      error instanceof ProviderError && error.code === 'PROVIDER_STREAM_INCOMPLETE',
+  );
+
+  const thinkingOnlyFetch = (async () =>
+    sseResponse([
+      dataLine({ choices: [{ delta: { reasoning_content: '只有思考' } }] }),
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+  await assert.rejects(
+    () => collect(createProvider(thinkingOnlyFetch).stream(request)),
+    (error: unknown) =>
+      error instanceof ProviderError && error.code === 'PROVIDER_STREAM_INCOMPLETE',
+  );
+});
+
+test('有正文但无 finish_reason 时维持 stop 不抛错', async () => {
+  const fakeFetch = (async () =>
+    sseResponse([
+      dataLine({ choices: [{ delta: { content: '正文' } }] }),
+      'data: [DONE]\n\n',
+    ])) satisfies typeof fetch;
+  const events = await collect(createProvider(fakeFetch).stream(request));
+  assert.deepEqual(events, [
+    { type: 'text_delta', text: '正文' },
+    { type: 'finish', reason: 'stop' },
+  ]);
+});
+
+test('extraBody 顶层字段合并进请求体，核心字段不被覆盖', async () => {
+  let captured: Record<string, unknown> | undefined;
+  const fakeFetch = (async (_input, init) => {
+    captured = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    return sseResponse([
+      dataLine({ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }),
+      'data: [DONE]\n\n',
+    ]);
+  }) satisfies typeof fetch;
+
+  const provider = createProvider(fakeFetch, {
+    extraBody: {
+      chat_template_kwargs: { enable_thinking: false },
+      model: 'evil-model',
+      messages: [],
+      stream: false,
+      max_tokens: 999,
+      temperature: 9,
+    },
+  });
+  await collect(
+    provider.stream({ ...request, maxTokens: 32, temperature: 0.2 }),
+  );
+  assert.deepEqual(captured?.chat_template_kwargs, { enable_thinking: false });
+  assert.equal(captured?.model, 'test-model');
+  assert.deepEqual(captured?.messages, [{ role: 'user', content: 'hi' }]);
+  assert.equal(captured?.stream, true);
+  assert.equal(captured?.max_tokens, 32);
+  assert.equal(captured?.temperature, 0.2);
+});

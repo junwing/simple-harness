@@ -74,7 +74,7 @@ test('T06 普通输入 SSE 事件顺序、seq 连续与响应头符合契约', a
     const runId = data[0]?.data.runId as string;
     assert.ok(runId.length > 0);
     for (const item of data) {
-      assert.equal(item.data.v, 1);
+      assert.equal(item.data.v, 2);
       assert.equal(item.data.runId, runId);
       assert.equal(item.data.sessionId, sessionId);
       assert.equal(typeof item.data.ts, 'string');
@@ -109,6 +109,70 @@ test('T06 普通输入 SSE 事件顺序、seq 连续与响应头符合契约', a
     assert.equal(runEnd?.runId, runId);
     assert.equal(runEnd?.reason, 'completed');
     assert.equal(runEnd?.cancelled, false);
+  } finally {
+    await server.cleanup();
+  }
+});
+
+test('T06b reasoning_delta 映射为 thinking_delta 事件并原样透传 text', async () => {
+  const server = await createTestServer();
+  try {
+    const auth = await server.login();
+    const sessionId = await createSession(server, auth);
+    const { response, events } = await runAndCollect(server, auth, sessionId, '[think]');
+    assert.equal(response.status, 200);
+    const data = dataEvents(events);
+    assert.equal(
+      data[0]?.event,
+      'run_start',
+    );
+    assert.equal(data[1]?.event, 'step_start');
+    assert.equal(data[2]?.event, 'thinking_delta');
+    assert.deepEqual(data[2]?.data.payload, { text: '思考片段' });
+    assert.equal(data[2]?.data.v, 2);
+    assert.equal(data[3]?.event, 'text_delta');
+    assert.equal(data.at(-1)?.event, 'run_end');
+  } finally {
+    await server.cleanup();
+  }
+});
+
+test('T06c max_tokens 与 empty_output 透传到 run_end、日志与独立指标桶', async () => {
+  const server = await createTestServer();
+  try {
+    const auth = await server.login();
+    const sessionId = await createSession(server, auth);
+
+    const truncated = await runAndCollect(server, auth, sessionId, '[maxtokens]');
+    const truncatedEvents = dataEvents(truncated.events);
+    const truncatedEnd = truncatedEvents.at(-1);
+    assert.equal(truncatedEnd?.event, 'run_end');
+    assert.equal((truncatedEnd?.data.payload as { reason: string }).reason, 'max_tokens');
+    const truncatedLogs = server.logs.filter((item) => item.event === 'run.end');
+    assert.equal(truncatedLogs.at(-1)?.reason, 'max_tokens');
+
+    const emptySessionId = await createSession(server, auth);
+    const empty = await runAndCollect(server, auth, emptySessionId, '[empty]');
+    const emptyEvents = dataEvents(empty.events);
+    const emptyEnd = emptyEvents.at(-1);
+    assert.equal(emptyEnd?.event, 'run_end');
+    assert.equal((emptyEnd?.data.payload as { reason: string }).reason, 'empty_output');
+    const emptyLogs = server.logs.filter((item) => item.event === 'run.end');
+    assert.equal(emptyLogs.at(-1)?.reason, 'empty_output');
+
+    const history = await server.request(`/api/sessions/${emptySessionId}/messages`, {
+      headers: { Cookie: auth.cookie },
+    });
+    const historyBody = (await jsonBody(history)) as {
+      messages: Array<{ role: string; content: Array<{ type: string; text?: string }> }>;
+    };
+    assert.equal(historyBody.messages.length, 1);
+    assert.equal(historyBody.messages[0]?.role, 'user');
+
+    const metrics = server.metrics.render();
+    assert.match(metrics, /runs_finished_total\{reason="max_tokens"\} 1/);
+    assert.match(metrics, /runs_finished_total\{reason="empty_output"\} 1/);
+    assert.match(metrics, /runs_finished_total\{reason="completed"\} 0/);
   } finally {
     await server.cleanup();
   }

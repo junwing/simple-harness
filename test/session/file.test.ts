@@ -192,3 +192,67 @@ test('FileSession 拒绝不安全的会话 id', (t) => {
   }
   assert.equal(existsSync(path.join(dir, 'escape.jsonl')), false);
 });
+
+test('FileSession 思考记录追加为 JSONL 记录并在重放时恢复', (t) => {
+  const dir = createTempDir(t);
+  const session = new FileSession({ dir, meta: META, id: 'thinking-1', warn: () => {} });
+  const record = { runId: 'run-1', step: 1, durationMs: 1234, text: '思考内容\n第二行' };
+  session.append(USER_MESSAGE);
+  session.appendThinking(record);
+  session.appendThinking({ runId: 'run-1', step: 2, durationMs: 0, text: '截断', truncated: true });
+
+  const records = readRecords(session.filePath);
+  assert.equal(records.length, 4);
+  assert.equal(records[2]?.type, 'thinking');
+  assert.deepEqual(records[2]?.thinking, record);
+  assert.equal((records[3]?.thinking as Record<string, unknown>).truncated, true);
+
+  const reopened = new FileSession({ dir, meta: META, id: 'thinking-1', warn: () => {} });
+  assert.deepEqual(reopened.messages, [USER_MESSAGE]);
+  assert.deepEqual(reopened.thinking, [
+    record,
+    { runId: 'run-1', step: 2, durationMs: 0, text: '截断', truncated: true },
+  ]);
+});
+
+test('FileSession 重放时跳过格式无效的思考记录并告警，clear 清空思考历史', (t) => {
+  const dir = createTempDir(t);
+  const warnings: string[] = [];
+  const filePath = path.join(dir, 'thinking-bad.jsonl');
+  const metaLine = JSON.stringify({
+    type: 'meta',
+    version: 1,
+    id: 'thinking-bad',
+    ...META,
+    createdAt: '2026-01-01T00:00:00.000Z',
+  });
+  const validThinking = { runId: 'run-1', step: 1, durationMs: 5, text: '有效' };
+  const lines = [
+    metaLine,
+    JSON.stringify({ type: 'thinking', thinking: validThinking }),
+    JSON.stringify({ type: 'thinking', thinking: { runId: '', step: 1, durationMs: 1, text: 'x' } }),
+    JSON.stringify({ type: 'thinking', thinking: { runId: 'r', step: 0, durationMs: 1, text: 'x' } }),
+    JSON.stringify({ type: 'thinking', thinking: { runId: 'r', step: 1, durationMs: -1, text: 'x' } }),
+    JSON.stringify({ type: 'thinking', thinking: { runId: 'r', step: 1, durationMs: 1, text: 123 } }),
+    JSON.stringify({ type: 'thinking', thinking: { runId: 'r', step: 1, durationMs: 1, text: 'x', truncated: 'yes' } }),
+    JSON.stringify({ type: 'thinking', thinking: 'not-object' }),
+  ];
+  appendFileSync(filePath, `${lines.join('\n')}\n`, 'utf8');
+
+  const session = new FileSession({
+    dir,
+    meta: META,
+    id: 'thinking-bad',
+    warn: (message) => warnings.push(message),
+  });
+  assert.deepEqual(session.thinking, [validThinking]);
+  assert.equal(warnings.length, 6);
+  for (const warning of warnings) {
+    assert.match(warning, /会话思考记录格式无效（第 \d+ 行），已跳过：/);
+  }
+
+  session.appendThinking(validThinking);
+  session.clear();
+  const reopened = new FileSession({ dir, meta: META, id: 'thinking-bad', warn: () => {} });
+  assert.deepEqual(reopened.thinking, []);
+});

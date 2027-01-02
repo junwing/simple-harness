@@ -6,12 +6,14 @@ export {
 } from './events.ts';
 export type {
   AnyRunEventEnvelope,
+  RunEventClassification,
   RunEventEnvelope,
   RunEventPayloadMap,
   RunEventType,
   ToolCallWire,
   ToolResultWire,
   UsageWire,
+  WidenedRunEndEnvelope,
 } from './events.ts';
 export type {
   ApiErrorBody,
@@ -35,6 +37,7 @@ export type {
   UserInfo,
 } from './api.ts';
 export {
+  classifyRunEvent,
   isApiErrorBody,
   isMessageWire,
   isMessageWireContentBlock,

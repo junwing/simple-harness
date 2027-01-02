@@ -126,6 +126,8 @@ types / errors
 │   ├── tools/
 │   │   ├── registry.ts          # ToolRegistry
 │   │   ├── schema.ts            # JSON Schema 轻量校验
+│   │   ├── utf8.ts              # sliceUtf8Prefix（UTF-8 前缀安全截断纯函数）
+│   │   ├── result-store.ts      # 大工具结果外置（offloadToolResult、独立 realpath 围栏、损坏残留缓存）
 │   │   └── builtin/             # 默认内置工具
 │   │       ├── types.ts         # 工具名与默认值/上限常量
 │   │       ├── workspace.ts     # 工作区根目录与路径围栏
@@ -218,6 +220,7 @@ export class ToolRegistry {
 - 工具执行默认**顺序**执行，保证结果与事件顺序确定；并行执行不在当前范围内。
 - 工具输出转字符串规则：`string` 原样返回；`undefined` 转 `''`；其余 `JSON.stringify`。
 - 工具入参校验前先按 schema 做标量字符串归一化（`coerceToolArguments`，同时从 `src/index.ts` 导出，供自建 loop 复用）：当目标 schema 只接受 `integer` / `number` / `boolean` 时，把模型传入的数字字符串（如 `{"offset": "201"}`）或布尔字符串（`"true"` / `"false"`）转为对应类型；schema 接受 `string`、字符串无法安全转换或数字含多余前导零（如 `"007"`）时保持原样，由 `validateValue` 严格报错。归一化在写入会话与产出事件前完成，因此 `tool_use.input`、`tool_start`/`tool_end` 与实际执行入参一致；该机制对所有已注册工具生效，工具可通过 `ToolDefinition.coerceArguments: false` 显式关闭。仅处理带明确 `type` 的标量及 `properties` / `items` / `$ref`，`anyOf` / `oneOf` / `allOf` 与 `additionalProperties` 子 schema 仍按严格类型校验。该转换仅作用于工具入参，不影响配置层校验。
+- 大工具结果外置：仅对 `tool.execute` 的返回值（成功或失败，保留 `isError`）应用 `offloadToolResult`（未知工具/参数校验失败等兜底错误路径不外置）；`tools.results` 默认 `offloadThresholdBytes: 16384`、`previewBytes` 未显式配置时取 `min(4096, 阈值)`（阈值 0 取 4096）、`dir: .harness/results`；超过阈值时按内容 SHA-256 写入 `<dir>/<sha256>.txt`（`O_EXCL | O_NOFOLLOW`、0o600、同一 fd 校验普通文件、fsync；已存在文件校验大小与哈希后幂等复用；损坏残留记入进程内 `damagedPaths` 仅告警一次，后续静默降级），`tool_end` 事件与会话 `tool_result` 中替换为 `[tool result stored: N bytes]`、`file: <绝对路径>`、`preview (first P bytes):`、预览与 `[omitted X bytes; inspect the file with run_shell (e.g. jq/python) or read_file offset/limit]`；任何文件系统错误或路径围栏失败（`dir` 必须是 `projectRoot` 的严格子目录，路径段不得为符号链接，缺失目录按 0o700 创建后复核 realpath）不抛错，`warn('工具结果外置失败，已回退为原样返回：<message>')` 后原样返回。`.harness/results/` 已加入 `.gitignore`，可手工 `rm -rf` 清理（stub 引用的旧文件丢失后模型读取会报错，可接受）。
 - 工具失败不是致命错误：未知工具、参数校验失败、`validateValue` 自身异常（schema 形态异常）、`execute` 抛错，都转成 `isError: true` 的 `tool_result` 回填给模型，让模型自行恢复。
 - 取消发生在工具执行期间时，为所有未回填的 `tool_use` 补 `isError: true` 的 `tool_result`（content 为 `Tool call cancelled`），保证会话历史始终成对；`buildRequest` 还会为回放/异常中断产生的悬空 `tool_use` 临时补合成结果（不修改会话历史）。
 
@@ -247,6 +250,7 @@ export interface ChatRequest {
 
 export type ProviderEvent =
   | { type: 'text_delta'; text: string }
+  | { type: 'reasoning_delta'; text: string }
   | { type: 'tool_call'; call: ToolCall }
   | { type: 'usage'; usage: Usage }
   | { type: 'finish'; reason: 'stop' | 'tool_calls' | 'max_tokens' };
@@ -263,14 +267,26 @@ export interface Provider {
 - 请求默认等待响应头超时 60s，并对 408 / 429 / 5xx / 网络错误做最多 2 次指数退避重试（基础 300ms，带 ±25% 抖动；单次退避封顶 30s，409 不重试）；流式响应相邻事件空闲超过 60s 抛 `PROVIDER_TIMEOUT`，外部 `AbortSignal` 取消抛 `AbortError`。可配置项：`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`（模型定义与 Provider 构造参数均可设置，`<= 0` 禁用）；配置层 `maxRetries` 上限 10、`retryBaseDelayMs` 上限 30000。
 - OpenAI 兼容分支按模型名推断最大 token 字段：`o*` / `gpt-5*` 使用 `max_completion_tokens`，其余保持 `max_tokens`；可用模型定义或构造参数中的 `maxTokensField` 显式覆盖。Anthropic 分支在 system、最后一个 tool 以及最后 1~2 条 user 消息末尾块上打 `cache_control`（总计不超过 4 个断点），并将 `cache_read_input_tokens` / `cache_creation_input_tokens` 计入 `Usage`。注意静态前缀低于最小可缓存长度（Sonnet / Opus 1024 token、Haiku 2048 token）时 `cache_control` 为 no-op；验证缓存命中应检查 `usage.cacheReadInputTokens > 0`。
 - `ProviderRegistry` 按模型 `type` 创建实例，并透传模型定义中的 `maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`；未注册类型在装配阶段报 `CONFIG_PROVIDER_NOT_FOUND`。
+- 思考旁路：OpenAI 兼容分支识别 `delta.reasoning_content` 与 `delta.reasoning`（非空才产出），Anthropic 分支识别 `thinking_delta`（忽略 `signature_delta` 与 `redacted_thinking`），统一产出 `reasoning_delta` 事件；同一 chunk 同时含思考与正文时先思考后正文，空字符串不产出事件。
+- 不完整流保护：流结束无 `finish_reason`/`stop_reason` 且无正文与工具调用（思考不计入有效输出）时抛 `ProviderError`（`PROVIDER_STREAM_INCOMPLETE`），有输出但无结束原因维持 `stop`。模型 `extraBody`（对象、序列化 ≤ 16KiB、不得含保留核心字段、仅 `openai-compatible`）在请求体构建时先铺开再由核心字段覆盖，registry 仅向 openai-compatible 工厂透传。
 
 ### 4.4 Session
 
 ```ts
+export interface ThinkingRecord {
+  runId: string;
+  step: number;
+  durationMs: number;
+  text: string;
+  truncated?: boolean;
+}
+
 export interface Session {
   readonly id: string;
   readonly messages: readonly Message[];
+  readonly thinking: readonly ThinkingRecord[];
   append(message: Message): void;
+  appendThinking(record: ThinkingRecord): void;
   clear(): void;
 }
 
@@ -283,10 +299,12 @@ export interface SessionFactory {
 }
 ```
 
+- 破坏性公共 API 变更（随 v0.7.0 发布）：`Session` 新增必填成员 `thinking` / `appendThinking(record)`，自定义 Session 实现需补齐；`ThinkingRecord` 从 `src/session/index.ts` 与 `src/index.ts` 导出。
 - 保存完整消息历史（含 system 之外的所有 user/assistant 消息）。
 - 不做自动上下文压缩或裁剪；这是明确的非目标，不要顺手实现。
 - `session.storage` 支持 `memory`（默认）与 `file`；`bootstrap` 通过 `createSessionFactory` 按配置选择实现，传入 `sessionId` 可续接已有会话。
-- `FileSession` 文件布局：`<session.dir>/<sessionId>.jsonl`，首行为 `meta` 记录（version、id、createdAt、model、profile、cwd），其后追加 `message` / `clear` 记录；`clear()` 追加标记而不截断文件。
+- `FileSession` 文件布局：`<session.dir>/<sessionId>.jsonl`，首行为 `meta` 记录（version、id、createdAt、model、profile、cwd），其后追加 `message` / `thinking` / `clear` 记录；`clear()` 追加标记而不截断文件，并清空消息与思考记录。
+- 思考记录仅用于审计与展示（`/thinking`），不进入模型消息历史；`thinking` 记录随 `clear` 一并清空；回放校验 `runId`（非空字符串）、`step`（≥1 整数）、`durationMs`（非负有限数）、`text`（字符串）、`truncated`（缺省或布尔），非法记录告警 `会话思考记录格式无效（第 N 行），已跳过：<path>` 并跳过。
 - 回放容错：末尾无换行但已是完整 JSON 的记录正常回放（追加时自动补换行），仅忽略无法解析的半截 JSON 与未知类型的记录并告警；会话 id 需为安全文件名（禁止路径分隔符）。
 
 ### 4.5 Agent 与事件
@@ -301,6 +319,20 @@ export interface AgentOptions {
   session?: Session; // 默认 InMemorySession
   maxTokens?: number;
   temperature?: number;
+  thinking?: { persist?: boolean; maxBytes?: number }; // 默认 true / 262144
+  continuation?: { enabled?: boolean; maxCount?: number }; // 默认 false / 2
+  resultOffload?: {
+    /** 外置目录绝对路径（配置阶段已解析并校验位于 projectRoot 内） */
+    dir: string;
+    /** UTF-8 字节阈值；0 表示关闭 */
+    thresholdBytes: number;
+    previewBytes: number;
+    /** 配置解析出的项目根目录，运行期 realpath 围栏复核使用（与 OffloadOptions.projectRoot 对应） */
+    projectRoot: string;
+    /** 失败降级时的告警输出；未提供时由 result-store 默认使用带 `[result-store]` 前缀的 console.warn */
+    warn?: (message: string) => void;
+  };
+  warn?: (message: string) => void; // 默认 console.warn(`[agent] ${message}`)
 }
 
 export type ToolResult = {
@@ -312,11 +344,12 @@ export type ToolResult = {
 export type AgentEvent =
   | { type: 'run_start'; runId: string }
   | { type: 'step_start'; step: number }
+  | { type: 'reasoning_delta'; text: string }
   | { type: 'text_delta'; text: string }
   | { type: 'tool_start'; call: ToolCall }
   | { type: 'tool_end'; call: ToolCall; result: ToolResult }
   | { type: 'step_end'; step: number }
-  | { type: 'run_end'; reason: 'completed' | 'max_steps'; usage?: Usage };
+  | { type: 'run_end'; reason: 'completed' | 'max_steps' | 'max_tokens' | 'empty_output'; usage?: Usage };
 
 export interface Agent {
   readonly session: Session;
@@ -329,11 +362,14 @@ export function createAgent(options: AgentOptions): Agent;
 Agent loop 约定：
 
 1. `run` 开始：把输入作为一条 text 类型的 user 消息写入会话，发出 `run_start`。
-2. 每轮（step）依次：发出 `step_start` → 调用 `provider.stream` → 实时转发 `text_delta` 事件 → 累积完整文本与工具调用。
+2. 每轮（step）依次：发出 `step_start` → 调用 `provider.stream` → 实时转发 `reasoning_delta` 与 `text_delta` 事件 → 累积完整文本与工具调用；`reasoning_delta` 按序转发，空字符串不转发不落盘，耗时在最后一个 `reasoning_delta` 停表。
+2.1 思考落盘：step 级 `finally` + `written` 守卫保证正常/异常路径合计最多写 1 条 `thinking` 记录（`persist: false` 时不写；超 `maxBytes` 用 `sliceUtf8Prefix` 按 UTF-8 边界截断并置 `truncated: true`）；正常路径先置 `written = true` 再 `appendThinking`，IO 失败原样抛出且不重试；异常路径补写失败经注入 `warn` 上报且不覆盖原始异常。
 3. 若本轮返回工具调用：先把 assistant 消息（文本 + `tool_use` 块）写入会话；再顺序执行每个工具，发出 `tool_start` / `tool_end` 事件；把所有结果作为一条 user 消息（`tool_result` 块）写入会话；发出 `step_end`；进入下一轮。
 4. 若本轮无工具调用：把 assistant 消息写入会话，发出 `step_end` 和 `run_end`（`completed`），结束。
 5. `maxSteps` 是模型调用次数上限：若最后一步仍有工具调用，仍执行完工具并把结果写入会话，但不再调用模型，发出 `run_end`（`max_steps`），保证会话中 `tool_use` 与 `tool_result` 始终配对。
 6. 致命错误（Provider 错误等）直接由 `run()` 抛出，不伪造 assistant 消息；`AbortSignal` 触发时抛出 `AbortError`（`error.name === 'AbortError'`），Provider 请求与工具执行都应响应 `signal`。
+6.1 `finish_reason=max_tokens` 且无正文无工具、或纯空 `stop`：不写空 assistant 消息，`run_end` 为 `empty_output`（思考记录仍落盘）；`max_tokens` 且有正文：写 assistant 消息，续写关闭/次数耗尽/步数将尽时 `run_end` 为 `max_tokens`。开启 `agent.continuation.enabled` 时在 `step < maxSteps` 且未超 `maxCount` 前写入合成 user 消息 `CONTINUATION_USER_PROMPT` 并进入下一步（消耗 `maxSteps` 预算）。
+6.2 Provider 不完整流：无 `finish_reason`/`stop_reason` 且无正文与工具调用（思考不计入有效输出）抛 `ProviderError(PROVIDER_STREAM_INCOMPLETE)`；有输出无结束原因时保持 `stop`。
 7. `AgentOptions.system` 支持 `string | (() => string | undefined)`：`buildRequest()` 每次调用时求值（`typeof this.system === 'function' ? this.system() : this.system`），仅当结果 `!== undefined` 时写入 `ChatRequest.system`；静态字符串行为保持不变，getter 返回 `undefined` 时不传 `system`（bootstrap 在记忆启用时借此实时渲染索引卡）。
 
 ### 4.6 错误
@@ -350,10 +386,13 @@ Agent loop 约定：
 - 入口：`src/cli.ts`，`package.json` 的 `bin` 名为 `harness`。
 - 参数使用 `node:util.parseArgs` 解析：`--config <path>`、`--profile <name>`、`--model <id>`、`--session <id>`、`--trust-project`、`-h/--help`；未知参数、位置参数与空值报 `CLI_ARGS_INVALID` 并输出用法。
 - 项目信任闸门：自动发现且位于 `projectRoot` 内的配置层（`project` 与 `local` 覆盖文件同等对待，因为本地覆盖文件也可能由第三方仓库提交）未信任时：模型连接与调参字段（`baseUrl`、`apiKeyEnv`、字面量 `apiKey`、`maxTokensField`、`timeoutMs`、`maxRetries`、`retryBaseDelayMs`、`streamIdleTimeoutMs`）、`agent.system`（含 profile 内覆盖）、`tools` 与 `memory`（含 profile 内覆盖）整段忽略并告警；项目 / 本地层（无论是否受信任）设置的 `memory.user.dir` 逐字段剥离并告警 `CONFIG_PROJECT_SCOPE_RESTRICTED`（不丢用户层值），`memory.project.dir` 必须是 `projectRoot` 的严格子目录（真实路径且不等于 `projectRoot` 自身，越界 / 坏链接 / 非目录回退默认并告警），配置层与 store 层双重校验；user 与 project 目录真实路径重合（含 `home === projectRoot`）时禁用 project scope 并告警，`memory.*` 数值上限越界按可信 / 未信任规则截断或忽略（`indexMaxBytes` 默认 8192 / 上限 32768、`maxEntryBytes` 默认 2048 / 上限 8192、`maxEntries` 默认 200 / 上限 1000、`recall.limit` 默认 8 / 上限 20、`recall.maxBytes` 默认 16384 / 上限 65536）；`agent.maxSteps` / `maxTokens` 越界时忽略并告警；未信任层的 YAML 解析或结构校验错误降级为丢弃该层并告警（`CONFIG_UNTRUSTED_PROJECT_SKIPPED`），不阻断启动；resolve / profile 阶段的未信任语义问题同样降级：指向不存在 / 不完整模型的 `model`、`profiles.*.model` 与指向不存在 profile 的 `defaultProfile` 忽略并告警，未信任层塞入的残缺模型在 `resolveModel` 过滤（不参与模型选择与 `models` 非空判定，保留 `HARNESS_*` 环境变量兜底；可信层定义过的模型仍按可信配置报错），未定义默认 profile 的未信任 profiles 整组忽略；未信任层与已有 MCP 服务合并后冲突的条目整条忽略并告警（保留用户层原有服务），非法 MCP 服务同样忽略并告警，保证仓库内容无法中断启动；`session.dir` 不得越出 `projectRoot`（按真实路径比较，拒绝符号链接逃逸），越界回退默认目录；项目 / 本地层指定的 Skills 目录整体跳过（不注入索引卡、不注册技能工具）；`skills.indexMaxBytes`、`skills.scripts`（含解释器登记与环境变量透传）与 `skills.files` 整段忽略并告警（含 profile 内覆盖），只保留 `skills.enabled` / `skills.disabled` 过滤；受影响或来自这两层的 MCP 服务标记为 `fromProject` 并告警跳过。以上均需经 `--trust-project`、`HARNESS_TRUST_PROJECT=true` 或 `LoadHarnessConfigOptions.trustProject` 显式信任，项目 YAML 不能自授权；用户层与显式 `--config` 不受限。配置发现按真实路径去重，用户级 `~/.harness/config.yaml` 不会被重复当作项目层加载。
-- 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
+- 成本与可用性上限：`agent.maxSteps` 256、`agent.maxTokens` 128000、`agent.thinking.maxBytes` 1024–1048576、`agent.continuation.maxCount` 1–5、模型 `extraBody` 序列化 ≤ 16KiB、`tools.results.offloadThresholdBytes`（0 或 256–1048576）、`tools.results.previewBytes` 256–1048576（显式配置且阈值 > 0 时须 ≤ 生效阈值）、模型 `maxRetries` 10、`retryBaseDelayMs` 30000，超时字段（模型 `timeoutMs` / `streamIdleTimeoutMs`、MCP `timeoutMs`）2147483647（Node `setTimeout` 32 位上限，避免被钳成 1 ms）。可信层（用户、显式及受信任的项目 / 本地层）超限时截断到上限并告警（`CONFIG_VALUE_CLAMPED`）；未信任项目 / 本地层超限时忽略该值并告警，不阻断启动。
+- `tools.results` 配置：位于 `tools` 段下，未信任项目层整段剥离；`offloadThresholdBytes` 默认 16384（`0` 关闭外置，非 0 收敛到 `[256, 1048576]`），`previewBytes` 未显式配置时取 `min(4096, 生效阈值)`（阈值 0 取 4096），显式配置范围 `[256, 1048576]` 且生效阈值 > 0 时不得大于生效阈值（按收敛后阈值校验）；`dir` 默认 `.harness/results`，相对 `projectRoot` 解析，配置层独立 realpath 围栏要求严格子目录（坏链接/非目录/越界报 `CONFIG_VALIDATION_ERROR`）。`.harness/results/` 已加入 `.gitignore`，可手工 `rm -rf` 清理。
 - 启动时调用 `loadHarnessConfig` 加载分层配置（优先级：CLI 参数 > 环境变量 > 本地覆盖 > 项目配置 > 用户配置 > 默认值），把 `config.warnings` 输出到 stderr，再 `await createHarnessFromConfig` 装配运行时；`--session` 需要 `session.storage: file`（`memory` 下直接报 `CLI_ARGS_INVALID`），续接时回显已载入消息条数；无配置文件时兼容 `HARNESS_BASE_URL`、`HARNESS_API_KEY`、`HARNESS_MODEL`；退出时调用 `runtime.close()`。
 - 交互式 REPL（`node:readline/promises`），流式把文本输出到 stdout；工具调用与状态输出到 stderr，避免污染管道输出。
-- 支持 `/exit`、`/clear`；交互式终端（`stdin.isTTY`）下行尾 `\` 可续行为多行消息并保留各行缩进，行尾成对反斜杠 `\\` 转义为字面单个反斜杠（仅奇数个结尾反斜杠触发续行），管道等非交互输入逐行 trim 后直接发送、不做续行合并与转义；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
+- 思考展示：`agent.thinking.show` 支持 `off` / `summary`（默认） / `full`，`persist` 默认 `true`、`maxBytes` 默认 262144（上限 1048576、下限 1024）；summary 在 TTY 下用动态行实时显示字数与耗时、step 收尾输出 `[思考] N 字 / Xs（/thinking 查看全文）`（未持久化时为 `（未持久化）`），full 输出 `── 思考 ──` / dim 正文 / `\x1b[0m── /思考 ──`（非 TTY 不输出 ANSI）；正文与工具调用前先收尾思考展示，异常/取消路径先清理动态行并复位 ANSI 再输出 `[error]`；`onThinkingComplete` 与 show 档位解耦，仅对收到过思考的 step 在收尾时回调一次并按 `maxBytes` 截断缓存。
+- `run_end` 提示：`max_tokens` 输出 `[agent] 回复达到 maxTokens 上限被截断，本轮已停止（可调大 agent.maxTokens 或开启 agent.continuation.enabled）`；`empty_output` 输出 `[agent] 模型未产生正文就结束了（可能思考耗尽 maxTokens 或服务端超时）；空回复未写入会话`；`completed` 无额外输出。
+- 支持 `/exit`、`/clear`、`/thinking`（优先展示会话最近一条思考记录，无记录时回退到 CLI 回调缓存，均无时提示 `暂无思考记录`；带 `truncated` 时标题追加 `（已按 agent.thinking.maxBytes 截断）`）；交互式终端（`stdin.isTTY`）下行尾 `\` 可续行为多行消息并保留各行缩进，行尾成对反斜杠 `\\` 转义为字面单个反斜杠（仅奇数个结尾反斜杠触发续行），管道等非交互输入逐行 trim 后直接发送、不做续行合并与转义；一轮对话进行中按 Ctrl-C（SIGINT）会中断当前 `agent.run` 并取消在途工具，SIGTERM 中断并关闭运行时，避免 MCP 子进程成为孤儿；其余交互保持最小。
 - CLI 自身不直接实现工具；内置默认工具、启用的 Skills / MCP 工具均由 bootstrap 注册。
 
 ### 4.8 默认内置工具

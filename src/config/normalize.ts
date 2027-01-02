@@ -5,6 +5,8 @@ import { ConfigError, formatLayerSource } from './errors.ts';
 import type { ConfigErrorCode } from './errors.ts';
 import type {
   AgentConfig,
+  AgentContinuationConfig,
+  AgentThinkingConfig,
   BuiltinToolsConfig,
   ConfigLayer,
   McpConfig,
@@ -22,6 +24,7 @@ import type {
   SkillsFilesConfig,
   SkillsScriptsConfig,
   ToolsConfig,
+  ToolsResultsConfig,
 } from './types.ts';
 
 const TOP_LEVEL_KEYS = [
@@ -49,8 +52,11 @@ const MODEL_KEYS = [
   'maxRetries',
   'retryBaseDelayMs',
   'streamIdleTimeoutMs',
+  'extraBody',
 ] as const;
-const AGENT_KEYS = ['system', 'maxSteps', 'maxTokens', 'temperature'] as const;
+const AGENT_KEYS = ['system', 'maxSteps', 'maxTokens', 'temperature', 'thinking', 'continuation'] as const;
+const AGENT_THINKING_KEYS = ['show', 'persist', 'maxBytes'] as const;
+const AGENT_CONTINUATION_KEYS = ['enabled', 'maxCount'] as const;
 const SESSION_KEYS = ['storage', 'dir'] as const;
 const SKILLS_KEYS = ['dirs', 'enabled', 'disabled', 'indexMaxBytes', 'scripts', 'files'] as const;
 const SKILLS_SCRIPTS_KEYS = [
@@ -77,7 +83,8 @@ const MCP_SERVER_KEYS = [
   'required',
   'timeoutMs',
 ] as const;
-const TOOLS_KEYS = ['builtin'] as const;
+const TOOLS_KEYS = ['builtin', 'results'] as const;
+const TOOLS_RESULTS_KEYS = ['offloadThresholdBytes', 'previewBytes', 'dir'] as const;
 const BUILTIN_TOOLS_KEYS = [
   'enabled',
   'workspaceRoot',
@@ -117,6 +124,7 @@ const MODEL_SCHEMA: JsonSchema = {
     maxRetries: { type: 'integer' },
     retryBaseDelayMs: { type: 'integer' },
     streamIdleTimeoutMs: { type: 'integer' },
+    extraBody: { type: 'object', additionalProperties: true },
   },
 };
 
@@ -127,6 +135,25 @@ const AGENT_SCHEMA: JsonSchema = {
     maxSteps: { type: 'integer' },
     maxTokens: { type: 'integer' },
     temperature: { type: 'number' },
+    thinking: { type: 'object' },
+    continuation: { type: 'object' },
+  },
+};
+
+const AGENT_THINKING_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    show: { type: 'string' },
+    persist: { type: 'boolean' },
+    maxBytes: { type: 'integer' },
+  },
+};
+
+const AGENT_CONTINUATION_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    enabled: { type: 'boolean' },
+    maxCount: { type: 'integer' },
   },
 };
 
@@ -196,6 +223,16 @@ const TOOLS_SCHEMA: JsonSchema = {
   type: 'object',
   properties: {
     builtin: { type: 'object' },
+    results: { type: 'object' },
+  },
+};
+
+const TOOLS_RESULTS_SCHEMA: JsonSchema = {
+  type: 'object',
+  properties: {
+    offloadThresholdBytes: { type: 'integer' },
+    previewBytes: { type: 'integer' },
+    dir: { type: 'string' },
   },
 };
 
@@ -389,6 +426,12 @@ function normalizeModels(
         rawEntry.streamIdleTimeoutMs,
       );
     }
+    if (rawEntry.extraBody !== undefined) {
+      if (!isRecord(rawEntry.extraBody)) {
+        fail(layer, 'extraBody 必须是对象', { fieldPath: `${fieldPath}.extraBody` });
+      }
+      entry.extraBody = rawEntry.extraBody;
+    }
     result[id] = entry;
   }
   return result;
@@ -469,6 +512,61 @@ function normalizeAgent(layer: ConfigLayer, fieldPath: string, value: unknown): 
   }
   if (value.temperature !== undefined) {
     result.temperature = takeFiniteNumber(layer, `${fieldPath}.temperature`, value.temperature);
+  }
+  if (value.thinking !== undefined) {
+    result.thinking = normalizeAgentThinking(layer, `${fieldPath}.thinking`, value.thinking);
+  }
+  if (value.continuation !== undefined) {
+    result.continuation = normalizeAgentContinuation(
+      layer,
+      `${fieldPath}.continuation`,
+      value.continuation,
+    );
+  }
+  return result;
+}
+
+function normalizeAgentContinuation(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): AgentContinuationConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'agent.continuation 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, AGENT_CONTINUATION_KEYS);
+  assertSchema(layer, fieldPath, AGENT_CONTINUATION_SCHEMA, value);
+
+  const result: AgentContinuationConfig = {};
+  if (value.enabled !== undefined) {
+    result.enabled = takeBoolean(layer, `${fieldPath}.enabled`, value.enabled);
+  }
+  if (value.maxCount !== undefined) {
+    result.maxCount = takePositiveInteger(layer, `${fieldPath}.maxCount`, value.maxCount);
+  }
+  return result;
+}
+
+function normalizeAgentThinking(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): AgentThinkingConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'agent.thinking 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, AGENT_THINKING_KEYS);
+  assertSchema(layer, fieldPath, AGENT_THINKING_SCHEMA, value);
+
+  const result: AgentThinkingConfig = {};
+  if (value.show !== undefined) {
+    result.show = takeString(layer, `${fieldPath}.show`, value.show) as AgentThinkingConfig['show'];
+  }
+  if (value.persist !== undefined) {
+    result.persist = takeBoolean(layer, `${fieldPath}.persist`, value.persist);
+  }
+  if (value.maxBytes !== undefined) {
+    result.maxBytes = takePositiveInteger(layer, `${fieldPath}.maxBytes`, value.maxBytes);
   }
   return result;
 }
@@ -744,6 +842,41 @@ function normalizeTools(
   const result: ToolsConfig = {};
   if (value.builtin !== undefined) {
     result.builtin = normalizeBuiltinTools(layer, `${fieldPath}.builtin`, value.builtin, home);
+  }
+  if (value.results !== undefined) {
+    result.results = normalizeToolsResults(layer, `${fieldPath}.results`, value.results);
+  }
+  return result;
+}
+
+function normalizeToolsResults(
+  layer: ConfigLayer,
+  fieldPath: string,
+  value: unknown,
+): ToolsResultsConfig {
+  if (!isRecord(value)) {
+    fail(layer, 'tools.results 必须是对象', { fieldPath });
+  }
+  checkUnknownKeys(layer, fieldPath, value, TOOLS_RESULTS_KEYS);
+  assertSchema(layer, fieldPath, TOOLS_RESULTS_SCHEMA, value);
+
+  const result: ToolsResultsConfig = {};
+  if (value.offloadThresholdBytes !== undefined) {
+    result.offloadThresholdBytes = takeNonNegativeInteger(
+      layer,
+      `${fieldPath}.offloadThresholdBytes`,
+      value.offloadThresholdBytes,
+    );
+  }
+  if (value.previewBytes !== undefined) {
+    result.previewBytes = takePositiveInteger(
+      layer,
+      `${fieldPath}.previewBytes`,
+      value.previewBytes,
+    );
+  }
+  if (value.dir !== undefined) {
+    result.dir = takeNonEmptyString(layer, `${fieldPath}.dir`, value.dir);
   }
   return result;
 }

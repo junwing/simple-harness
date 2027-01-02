@@ -1,8 +1,13 @@
 import { strict as assert } from 'node:assert';
-import { test } from 'node:test';
-import { createAgent } from '../src/agent.ts';
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { mock, test } from 'node:test';
+import type { TestContext } from 'node:test';
+import { CONTINUATION_USER_PROMPT, createAgent } from '../src/agent.ts';
 import { ProviderError } from '../src/errors.ts';
 import { InMemorySession } from '../src/session/index.ts';
+import type { ThinkingRecord } from '../src/session/index.ts';
 import { ToolRegistry } from '../src/tools/registry.ts';
 import type {
   AgentEvent,
@@ -786,4 +791,711 @@ test('system getter 跨 run 实时变化，静态字符串行为保持向后兼�
   const staticAgent = createAgent({ provider, system: '固定提示' });
   await collect(staticAgent.run('3'));
   assert.equal(provider.requests[2]?.system, '固定提示');
+});
+
+test('思考事件按序转发并写入会话思考记录（不进入消息历史）', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '先' },
+      { type: 'reasoning_delta', text: '想' },
+      { type: 'text_delta', text: '答' },
+      { type: 'usage', usage: { inputTokens: 3, outputTokens: 2 } },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider });
+
+  const [start, ...rest] = await collect(agent.run('hi'));
+
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(rest, [
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '先' },
+    { type: 'reasoning_delta', text: '想' },
+    { type: 'text_delta', text: '答' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed', usage: { inputTokens: 3, outputTokens: 2 } },
+  ]);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '答' }] },
+  ]);
+  assert.equal(agent.session.thinking.length, 1);
+  const record = agent.session.thinking[0];
+  assert.ok(record !== undefined);
+  assert.equal(record.runId, start.runId);
+  assert.equal(record.step, 1);
+  assert.equal(record.text, '先想');
+  assert.equal(typeof record.durationMs, 'number');
+  assert.ok(record.durationMs >= 0);
+  assert.equal('truncated' in record, false);
+});
+
+test('多 step 思考记录按 step 独立落盘且 runId 一致', async () => {
+  const call = { id: 'call_1', name: 'noop', input: {} };
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'noop',
+    description: 'noop',
+    inputSchema: { type: 'object' },
+    execute: () => 'ok',
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '第一步思考' },
+      { type: 'tool_call', call },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'reasoning_delta', text: '第二步思考' },
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+  const [start] = await collect(agent.run('go'));
+  assert.ok(start !== undefined && start.type === 'run_start');
+  assert.deepEqual(
+    agent.session.thinking.map((record) => ({ runId: record.runId, step: record.step, text: record.text })),
+    [
+      { runId: start.runId, step: 1, text: '第一步思考' },
+      { runId: start.runId, step: 2, text: '第二步思考' },
+    ],
+  );
+});
+
+test('thinking.persist=false 时不写入会话思考记录', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '思考' },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, thinking: { persist: false } });
+  const events = await collect(agent.run('hi'));
+  assert.equal(events.filter((event) => event.type === 'reasoning_delta').length, 1);
+  assert.equal(agent.session.thinking.length, 0);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '答' }] },
+  ]);
+});
+
+test('空字符串 reasoning_delta 不转发也不落盘', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '' },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider });
+  const events = await collect(agent.run('hi'));
+  assert.equal(events.some((event) => event.type === 'reasoning_delta'), false);
+  assert.equal(agent.session.thinking.length, 0);
+});
+
+test('正常路径 appendThinking 抛错时不重试，错误向上传播且不写 Assistant 消息', async () => {
+  const session = new InMemorySession();
+  let calls = 0;
+  session.appendThinking = () => {
+    calls += 1;
+    throw new Error('disk full');
+  };
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '思考' },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const warnings: string[] = [];
+  const agent = createAgent({
+    provider,
+    session,
+    warn: (message) => warnings.push(message),
+  });
+  await assert.rejects(() => collect(agent.run('hi')), /disk full/);
+  assert.equal(calls, 1);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+});
+
+test('正常路径写入失败后 finally 因 written 守卫不再重试', async () => {
+  const session = new InMemorySession();
+  let calls = 0;
+  session.appendThinking = () => {
+    calls += 1;
+    throw new Error(`fail-${calls}`);
+  };
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '思考' },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const warnings: string[] = [];
+  const agent = createAgent({
+    provider,
+    session,
+    warn: (message) => warnings.push(message),
+  });
+  await assert.rejects(() => collect(agent.run('hi')), /fail-1/);
+  // 正常路径失败后 written 已置位，finally 不应再次补写
+  assert.equal(calls, 1);
+  assert.equal(warnings.length, 0);
+});
+
+test('Provider 在 reasoning_delta 后抛错时 finally 补写思考且不输出补写告警', async () => {
+  const provider: Provider = {
+    name: 'throwing',
+    async *stream(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'reasoning_delta', text: '已收到的思考' };
+      throw new Error('network down');
+    },
+  };
+  const session = new InMemorySession();
+  const warnings: string[] = [];
+  const agent = createAgent({
+    provider,
+    session,
+    warn: (message) => warnings.push(message),
+  });
+  await assert.rejects(() => collect(agent.run('hi')), /network down/);
+  assert.equal(session.thinking.length, 1);
+  assert.equal(session.thinking[0]?.text, '已收到的思考');
+  assert.equal(session.thinking[0]?.step, 1);
+  assert.deepEqual(warnings, []);
+});
+
+test('Provider 异常且补写思考失败时输出告警并保留原始错误', async () => {
+  const provider: Provider = {
+    name: 'throwing',
+    async *stream(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'reasoning_delta', text: '思考' };
+      throw new Error('stream broken');
+    },
+  };
+  const session = new InMemorySession();
+  session.appendThinking = () => {
+    throw new Error('io error');
+  };
+  const warnings: string[] = [];
+  const agent = createAgent({
+    provider,
+    session,
+    warn: (message) => warnings.push(message),
+  });
+  await assert.rejects(() => collect(agent.run('hi')), /stream broken/);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? '', /思考记录补写失败.*io error/);
+});
+
+test('未注入 warn 时补写失败默认经 console.warn 输出 [agent] 前缀告警', async () => {
+  const provider: Provider = {
+    name: 'throwing',
+    async *stream(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'reasoning_delta', text: '思考' };
+      throw new Error('stream broken');
+    },
+  };
+  const session = new InMemorySession();
+  session.appendThinking = () => {
+    throw new Error('io error');
+  };
+  const captured: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    captured.push(args.map(String).join(' '));
+  };
+  try {
+    const agent = createAgent({ provider, session });
+    await assert.rejects(() => collect(agent.run('hi')), /stream broken/);
+  } finally {
+    console.warn = originalWarn;
+  }
+  assert.equal(captured.length, 1);
+  assert.match(captured[0] ?? '', /^\[agent\] 思考记录补写失败/);
+});
+
+test('思考记录超过 maxBytes 按 UTF-8 字符边界截断并标记 truncated', async () => {
+  const text = 'a中😀b';
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  // 'a'=1, '中'=3, '😀'=4, 'b'=1；maxBytes=4 时应截到 'a中'（4 字节），不切断 😀
+  const agent = createAgent({ provider, thinking: { maxBytes: 4 } });
+  await collect(agent.run('hi'));
+  const record: ThinkingRecord | undefined = agent.session.thinking[0];
+  assert.ok(record !== undefined);
+  assert.equal(record.text, 'a中');
+  assert.equal(Buffer.byteLength(record.text, 'utf8'), 4);
+  assert.equal(record.text.includes('\uFFFD'), false);
+  assert.equal(record.truncated, true);
+});
+
+test('未超限思考记录不携带 truncated 字段', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '短' },
+      { type: 'text_delta', text: '答' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, thinking: { maxBytes: 1024 } });
+  await collect(agent.run('hi'));
+  assert.equal('truncated' in (agent.session.thinking[0] ?? {}), false);
+});
+
+test('思考耗时在最后一个 reasoning_delta 停表，不包含正文生成时间', async () => {
+  mock.timers.enable({ apis: ['Date'], now: 0 });
+  try {
+    const provider: Provider = {
+      name: 'timed',
+      async *stream(): AsyncGenerator<ProviderEvent> {
+        yield { type: 'reasoning_delta', text: 'a' };
+        mock.timers.tick(100);
+        yield { type: 'reasoning_delta', text: 'b' };
+        mock.timers.tick(500);
+        yield { type: 'text_delta', text: 'x' };
+        mock.timers.tick(1000);
+        yield { type: 'finish', reason: 'stop' };
+      },
+    };
+    const agent = createAgent({ provider });
+    await collect(agent.run('hi'));
+    assert.equal(agent.session.thinking[0]?.durationMs, 100);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('Provider 异常且 persist=false 时不写入思考记录', async () => {
+  const provider: Provider = {
+    name: 'throwing',
+    async *stream(): AsyncGenerator<ProviderEvent> {
+      yield { type: 'reasoning_delta', text: '思考' };
+      throw new Error('stream broken');
+    },
+  };
+  const agent = createAgent({ provider, thinking: { persist: false } });
+  await assert.rejects(() => collect(agent.run('hi')), /stream broken/);
+  assert.equal(agent.session.thinking.length, 0);
+});
+
+test('step 级思考状态隔离：第 1 步正常、第 2 步抛错时各自记录独立', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'noop',
+    description: 'noop',
+    inputSchema: { type: 'object' },
+    execute: () => 'ok',
+  });
+  mock.timers.enable({ apis: ['Date'], now: 0 });
+  try {
+    const provider: Provider = {
+      name: 'step-throw',
+      async *stream(request: ChatRequest): AsyncGenerator<ProviderEvent> {
+        const last = request.messages[request.messages.length - 1];
+        const hasToolResult =
+          last?.content.some((block) => block.type === 'tool_result') === true;
+        if (!hasToolResult) {
+          yield { type: 'reasoning_delta', text: '第一' };
+          mock.timers.tick(30);
+          yield { type: 'reasoning_delta', text: '步' };
+          yield { type: 'tool_call', call: { id: 'call-1', name: 'noop', input: {} } };
+          yield { type: 'finish', reason: 'tool_calls' };
+          return;
+        }
+        yield { type: 'reasoning_delta', text: '第二' };
+        mock.timers.tick(70);
+        yield { type: 'reasoning_delta', text: '步' };
+        throw new ProviderError('broken', { code: 'PROVIDER_STREAM_INCOMPLETE' });
+      },
+    };
+    const agent = createAgent({ provider, tools: registry });
+    await assert.rejects(
+      () => collect(agent.run('hi')),
+      (error: unknown) => error instanceof ProviderError,
+    );
+    assert.deepEqual(
+      agent.session.thinking.map((record) => ({
+        step: record.step,
+        text: record.text,
+        durationMs: record.durationMs,
+      })),
+      [
+        { step: 1, text: '第一步', durationMs: 30 },
+        { step: 2, text: '第二步', durationMs: 70 },
+      ],
+    );
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('思考文本不进入后续模型请求体', async () => {
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'noop',
+    description: 'noop',
+    inputSchema: { type: 'object' },
+    execute: () => 'ok',
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '机密思考内容' },
+      { type: 'tool_call', call: { id: 'call-1', name: 'noop', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider, tools: registry });
+  await collect(agent.run('hi'));
+  assert.equal(provider.requests.length, 2);
+  assert.equal(JSON.stringify(provider.requests[1]).includes('机密思考内容'), false);
+  assert.equal(JSON.stringify(agent.session.messages).includes('机密思考内容'), false);
+});
+
+test('finish_reason=max_tokens 且无正文无工具：不写 assistant，run_end 为 empty_output，思考仍落盘', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '耗尽预算的思考' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+  ]);
+  const agent = createAgent({ provider });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'empty_output' });
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+  assert.equal(agent.session.thinking.length, 1);
+  assert.equal(agent.session.thinking[0]?.text, '耗尽预算的思考');
+});
+
+test('finish_reason=max_tokens 且有正文、续写关闭：保留 assistant 并返回 max_tokens', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '半截回复' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+  ]);
+  const agent = createAgent({ provider });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'max_tokens' });
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '半截回复' }] },
+  ]);
+});
+
+test('续写开启：写入合成 user 提示、次数不超过 maxCount，耗尽后返回 max_tokens', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: 'a' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+    [
+      { type: 'text_delta', text: 'b' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+    [
+      { type: 'text_delta', text: 'c' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    maxSteps: 5,
+    continuation: { enabled: true, maxCount: 2 },
+  });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'max_tokens' });
+  assert.equal(provider.requests.length, 3);
+  assert.deepEqual(provider.requests[1]?.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'a' }] },
+    { role: 'user', content: [{ type: 'text', text: CONTINUATION_USER_PROMPT }] },
+  ]);
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'a' }] },
+    { role: 'user', content: [{ type: 'text', text: CONTINUATION_USER_PROMPT }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'b' }] },
+    { role: 'user', content: [{ type: 'text', text: CONTINUATION_USER_PROMPT }] },
+    { role: 'assistant', content: [{ type: 'text', text: 'c' }] },
+  ]);
+  // step_start / step_end 各 3 次，续写消耗 step 预算
+  assert.equal(events.filter((event) => event.type === 'step_start').length, 3);
+  assert.equal(events.filter((event) => event.type === 'step_end').length, 3);
+});
+
+test('续写消耗 maxSteps 预算：最后一步命中 max_tokens 时不再续写', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: 'a' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+    [
+      { type: 'text_delta', text: 'b' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    maxSteps: 2,
+    continuation: { enabled: true, maxCount: 5 },
+  });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'max_tokens' });
+  assert.equal(provider.requests.length, 2);
+  assert.equal(agent.session.messages.length, 4);
+  assert.equal(
+    agent.session.messages.filter(
+      (message) =>
+        message.role === 'user' &&
+        message.content.some(
+          (block) => block.type === 'text' && block.text === CONTINUATION_USER_PROMPT,
+        ),
+    ).length,
+    1,
+  );
+});
+
+test('续写后命中空输出：返回 empty_output 且保留已产出的部分正文', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'text_delta', text: '部分正文' },
+      { type: 'finish', reason: 'max_tokens' },
+    ],
+    [{ type: 'finish', reason: 'max_tokens' }],
+  ]);
+  const agent = createAgent({
+    provider,
+    continuation: { enabled: true, maxCount: 2 },
+  });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'empty_output' });
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '部分正文' }] },
+    { role: 'user', content: [{ type: 'text', text: CONTINUATION_USER_PROMPT }] },
+  ]);
+});
+
+test('纯空 stop 返回 empty_output 且不写入空 assistant 消息', async () => {
+  const provider = new FakeProvider([
+    [
+      { type: 'reasoning_delta', text: '只有思考' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({ provider });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'empty_output' });
+  assert.deepEqual(agent.session.messages, [
+    { role: 'user', content: [{ type: 'text', text: 'hi' }] },
+  ]);
+  assert.equal(agent.session.thinking.length, 1);
+});
+
+test('无 finish 事件但有正文时按 stop 语义处理为 completed', async () => {
+  const provider = new FakeProvider([[{ type: 'text_delta', text: '答' }]]);
+  const agent = createAgent({ provider });
+  const events = await collect(agent.run('hi'));
+  assert.deepEqual(events.at(-1), { type: 'run_end', reason: 'completed' });
+});
+
+function createOffloadProject(t: TestContext): { root: string; dir: string } {
+  const root = mkdtempSync(path.join(tmpdir(), 'harness-agent-offload-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return { root, dir: path.join(root, '.harness', 'results') };
+}
+
+test('大工具结果在 tool_end 事件与会话 tool_result 中均替换为 stub，原文落盘', async (t) => {
+  const { root, dir } = createOffloadProject(t);
+  const large = 'A'.repeat(200);
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'big',
+    description: 'big',
+    inputSchema: { type: 'object' },
+    execute: () => large,
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'call-1', name: 'big', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    tools: registry,
+    resultOffload: { dir, thresholdBytes: 32, previewBytes: 16, projectRoot: root },
+  });
+  const events = await collect(agent.run('go'));
+
+  const toolEnd = events.find((event) => event.type === 'tool_end');
+  assert.ok(toolEnd !== undefined && toolEnd.type === 'tool_end');
+  assert.equal(toolEnd.result.isError, false);
+  assert.match(toolEnd.result.content, /^\[tool result stored: 200 bytes\]\nfile: /);
+  assert.match(toolEnd.result.content, /\[omitted 184 bytes;/);
+
+  const toolResultMessage = agent.session.messages[2];
+  assert.ok(toolResultMessage !== undefined);
+  const block = toolResultMessage.content[0];
+  assert.ok(block !== undefined && block.type === 'tool_result');
+  assert.equal(block.content, toolEnd.result.content);
+  assert.equal(block.isError, false);
+
+  const fileLine = toolEnd.result.content.split('\n')[1] ?? '';
+  const filePath = fileLine.replace('file: ', '');
+  assert.equal(readFileSync(filePath, 'utf8'), large);
+  assert.equal(path.dirname(filePath), path.join(realpathSync(root), '.harness', 'results'));
+});
+
+test('小工具结果不外置；工具抛错的大错误文本同样外置且保留 isError', async (t) => {
+  const { root, dir } = createOffloadProject(t);
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'small',
+    description: 'small',
+    inputSchema: { type: 'object' },
+    execute: () => 'ok',
+  });
+  registry.register({
+    name: 'failbig',
+    description: 'failbig',
+    inputSchema: { type: 'object' },
+    execute: () => {
+      throw new Error('E'.repeat(120));
+    },
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'call-1', name: 'small', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'tool_call', call: { id: 'call-2', name: 'failbig', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    tools: registry,
+    resultOffload: { dir, thresholdBytes: 32, previewBytes: 16, projectRoot: root },
+  });
+  const events = await collect(agent.run('go'));
+  const ends = events.filter((event) => event.type === 'tool_end');
+  assert.equal(ends.length, 2);
+  const smallEnd = ends[0];
+  const bigEnd = ends[1];
+  assert.ok(smallEnd !== undefined && smallEnd.type === 'tool_end');
+  assert.ok(bigEnd !== undefined && bigEnd.type === 'tool_end');
+  assert.deepEqual(smallEnd.result, { callId: 'call-1', content: 'ok', isError: false });
+  assert.equal(bigEnd.result.isError, true);
+  assert.match(bigEnd.result.content, /^\[tool result stored: 120 bytes\]/);
+});
+
+test('兜底错误路径（未注册工具/参数校验失败）不经过外置', async (t) => {
+  const { root, dir } = createOffloadProject(t);
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'strict',
+    description: 'strict',
+    inputSchema: {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+      additionalProperties: false,
+    },
+    execute: () => 'ok',
+  });
+  const longName = `missing_${'x'.repeat(80)}`;
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'call-1', name: longName, input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'tool_call', call: { id: 'call-2', name: 'strict', input: { extra: 'y'.repeat(80) } } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const agent = createAgent({
+    provider,
+    tools: registry,
+    resultOffload: { dir, thresholdBytes: 32, previewBytes: 16, projectRoot: root },
+  });
+  const events = await collect(agent.run('go'));
+  const ends = events.filter((event) => event.type === 'tool_end');
+  for (const end of ends) {
+    assert.equal(end.type, 'tool_end');
+    assert.equal(end.result.isError, true);
+    assert.equal(end.result.content.startsWith('[tool result stored:'), false);
+  }
+});
+
+test('resultOffload.warn 显式提供时透传失败降级告警', async (t) => {
+  const { root } = createOffloadProject(t);
+  const registry = new ToolRegistry();
+  registry.register({
+    name: 'big',
+    description: 'big',
+    inputSchema: { type: 'object' },
+    execute: () => 'B'.repeat(200),
+  });
+  const provider = new FakeProvider([
+    [
+      { type: 'tool_call', call: { id: 'call-1', name: 'big', input: {} } },
+      { type: 'finish', reason: 'tool_calls' },
+    ],
+    [
+      { type: 'text_delta', text: '完成' },
+      { type: 'finish', reason: 'stop' },
+    ],
+  ]);
+  const warnings: string[] = [];
+  const agent = createAgent({
+    provider,
+    tools: registry,
+    resultOffload: {
+      dir: path.join(root, '..', 'escape'),
+      thresholdBytes: 32,
+      previewBytes: 16,
+      projectRoot: root,
+      warn: (message) => warnings.push(message),
+    },
+  });
+  const events = await collect(agent.run('go'));
+  const end = events.find((event) => event.type === 'tool_end');
+  assert.ok(end !== undefined && end.type === 'tool_end');
+  assert.equal(end.result.content, 'B'.repeat(200));
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? '', /^工具结果外置失败，已回退为原样返回：/);
 });

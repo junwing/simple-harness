@@ -8,10 +8,12 @@ import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import type { Agent } from '../src/agent.ts';
 import {
+  buildReplHints,
   composeMessages,
   createCursorExitHandler,
   displayWidth,
   escapeControlChars,
+  formatCharCount,
   formatDuration,
   loadConfig,
   maskSensitiveText,
@@ -2180,4 +2182,415 @@ test('工具执行期间不调用输入源的 pause/resume', async () => {
     err.join(''),
     ['[1] read_file 完成', '    path=a.txt', '    → ok', ''].join('\n'),
   );
+});
+
+test('formatCharCount 按 3 位分组插入逗号', () => {
+  assert.equal(formatCharCount(0), '0');
+  assert.equal(formatCharCount(999), '999');
+  assert.equal(formatCharCount(1000), '1,000');
+  assert.equal(formatCharCount(1234), '1,234');
+  assert.equal(formatCharCount(1234567), '1,234,567');
+});
+
+test('buildReplHints 按交互模式区分续行提示', () => {
+  assert.equal(
+    buildReplHints(true),
+    '输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考，行尾加 \\ 可续行',
+  );
+  assert.equal(
+    buildReplHints(false),
+    '输入 /exit 退出，/clear 清空会话，/thinking 查看最近思考',
+  );
+});
+
+test('thinking.show=off 不输出思考但仍在 step 收尾触发一次回调', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '思' },
+    { type: 'reasoning_delta', text: '考' },
+    { type: 'text_delta', text: '答' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, out, err } = createWriters();
+  const records: Array<{ step: number; text: string; durationMs: number; truncated: boolean }> = [];
+  let ticks = 0;
+  await streamTurn(agent, 'hi', writers, undefined, {
+    clock: () => {
+      ticks += 1;
+      return ticks === 1 ? 1000 : 2200;
+    },
+    thinkingShow: 'off',
+    onThinkingComplete: (record) => records.push(record),
+  });
+  assert.equal(out.join(''), '答\n');
+  assert.equal(err.join(''), '');
+  assert.deepEqual(records, [{ step: 1, text: '思考', durationMs: 1200, truncated: false }]);
+});
+
+test('summary 非 TTY 在正文前输出思考摘要行，且每个 step 仅回调一次', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '思' },
+    { type: 'reasoning_delta', text: '考' },
+    { type: 'text_delta', text: '正文' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, out, err, events } = createWriters();
+  const records: Array<{ step: number; text: string; durationMs: number; truncated: boolean }> = [];
+  let ticks = 0;
+  await streamTurn(agent, 'hi', writers, undefined, {
+    clock: () => {
+      ticks += 1;
+      return ticks === 1 ? 1000 : 2200;
+    },
+    thinkingShow: 'summary',
+    onThinkingComplete: (record) => records.push(record),
+  });
+  assert.equal(out.join(''), '正文\n');
+  assert.equal(err.join(''), '[思考] 2 字 / 1.2s（/thinking 查看全文）\n');
+  assert.deepEqual(events, [
+    { stream: 'stderr', chunk: '[思考] 2 字 / 1.2s（/thinking 查看全文）\n' },
+    { stream: 'stdout', chunk: '正文' },
+    { stream: 'stdout', chunk: '\n' },
+  ]);
+  assert.equal(records.length, 1);
+  assert.deepEqual(records[0], { step: 1, text: '思考', durationMs: 1200, truncated: false });
+});
+
+test('summary TTY 动态行刷新、异常前清理并恢复光标后输出 [error]', async () => {
+  const agent: Agent = {
+    session: new InMemorySession('test'),
+    async *run(): AsyncGenerator<AgentEvent> {
+      yield { type: 'step_start', step: 1 };
+      yield { type: 'reasoning_delta', text: '思考中' };
+      throw new Error('boom');
+    },
+  };
+  const { writers, err } = createWriters({ stderrTTY: true, columns: 40 });
+  const scheduled: Array<() => void> = [];
+  const cancelled: unknown[] = [];
+  const records: Array<{ step: number; text: string; durationMs: number; truncated: boolean }> = [];
+  let now = 1000;
+  await streamTurn(agent, 'hi', writers, undefined, {
+    env: { TERM: 'xterm-256color' },
+    clock: () => now,
+    setInterval: (callback) => {
+      scheduled.push(callback);
+      return scheduled.length;
+    },
+    clearInterval: (handle) => cancelled.push(handle),
+    onThinkingComplete: (record) => records.push(record),
+  });
+  const log = err.join('');
+  assert.match(log, /… 思考中 3 字 · 0\.00s/);
+  assert.equal(scheduled.length, 1);
+  assert.deepEqual(cancelled, [1]);
+  // 动态行清理 → 恢复光标 → 摘要行 → [error]
+  const clearIndex = log.lastIndexOf('\r\x1b[2K');
+  const showCursorIndex = log.indexOf('\x1b[?25h', clearIndex);
+  const summaryIndex = log.indexOf('[思考] 3 字 / 0.00s（/thinking 查看全文）');
+  const errorIndex = log.indexOf('[error] boom');
+  assert.ok(clearIndex >= 0 && showCursorIndex > clearIndex);
+  assert.ok(summaryIndex > showCursorIndex && errorIndex > summaryIndex);
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.text, '思考中');
+});
+
+test('full TTY 输出思考头、dim、正文、补换行与复位尾', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '第一行\n第二行\x1b[31m' },
+    { type: 'text_delta', text: '答' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters({ stderrTTY: true, columns: 80 });
+  await streamTurn(agent, 'hi', writers, undefined, {
+    env: { TERM: 'xterm-256color' },
+    thinkingShow: 'full',
+  });
+  assert.equal(
+    err.join(''),
+    [
+      '── 思考 ──',
+      '\x1b[2m第一行\n第二行\\u001b[31m',
+      '\x1b[0m── /思考 ──',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('full 非 TTY 不输出 ANSI，保留换行与转义且正文以换行结尾时不重复补换行', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '第一行\n' },
+    { type: 'text_delta', text: '答' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters();
+  await streamTurn(agent, 'hi', writers, undefined, { thinkingShow: 'full' });
+  assert.equal(err.join(''), '── 思考 ──\n第一行\n── /思考 ──\n');
+});
+
+test('thinkingPersist=false 时摘要行提示未持久化且仍触发回调', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '思考' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters();
+  const records: unknown[] = [];
+  await streamTurn(agent, 'hi', writers, undefined, {
+    thinkingShow: 'summary',
+    thinkingPersist: false,
+    onThinkingComplete: (record) => records.push(record),
+  });
+  assert.equal(err.join(''), '[思考] 2 字 / 0.00s（未持久化）\n');
+  assert.equal(records.length, 1);
+});
+
+test('onThinkingComplete 按 thinkingMaxBytes 做 UTF-8 截断并标记 truncated', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: 'a中😀b' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers } = createWriters();
+  const records: Array<{ step: number; text: string; durationMs: number; truncated: boolean }> = [];
+  await streamTurn(agent, 'hi', writers, undefined, {
+    thinkingShow: 'off',
+    thinkingMaxBytes: 4,
+    onThinkingComplete: (record) => records.push(record),
+  });
+  assert.equal(records.length, 1);
+  assert.equal(records[0]?.text, 'a中');
+  assert.equal(Buffer.byteLength(records[0]?.text ?? '', 'utf8'), 4);
+  assert.equal(records[0]?.text.includes('\uFFFD'), false);
+  assert.equal(records[0]?.truncated, true);
+});
+
+test('无思考的 step 不触发 onThinkingComplete', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'text_delta', text: '答' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers } = createWriters();
+  let calls = 0;
+  await streamTurn(agent, 'hi', writers, undefined, {
+    onThinkingComplete: () => {
+      calls += 1;
+    },
+  });
+  assert.equal(calls, 0);
+});
+
+test('/thinking 优先读取会话思考记录并输出标题、全文与截断标记', async () => {
+  const agent = createEventAgent([]);
+  agent.session.appendThinking({
+    runId: 'run-1',
+    step: 3,
+    durationMs: 12300,
+    text: '全文思考\n第二行',
+    truncated: true,
+  });
+  const { writers, err } = createWriters();
+  await runRepl(agent, writers, lines('/thinking', '/exit'));
+  assert.equal(
+    err.join(''),
+    [
+      '── 思考（Step 3 · 8 字 · 12.3s）（已按 agent.thinking.maxBytes 截断）──',
+      '全文思考',
+      '第二行',
+      '── /思考 ──',
+      '',
+    ].join('\n'),
+  );
+});
+
+test('/thinking 无会话记录时回退到回调缓存，无记录时提示暂无', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '缓存思考' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters();
+  await runRepl(agent, writers, lines('hi', '/thinking', '/exit'), {
+    thinkingShow: 'off',
+    thinkingPersist: false,
+  });
+  assert.match(err.join(''), /── 思考（Step 1 · 4 字 · [\d.]+s）──\n缓存思考\n── \/思考 ──\n/);
+
+  const emptyAgent = createEventAgent([]);
+  const empty = createWriters();
+  await runRepl(emptyAgent, empty.writers, lines('/thinking', '/exit'));
+  assert.equal(empty.err.join(''), '暂无思考记录\n');
+});
+
+test('summary TTY 动态行按定时器刷新字数与耗时，step 结束清行并输出摘要', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const agent: Agent = {
+    session: new InMemorySession('test'),
+    async *run(): AsyncGenerator<AgentEvent> {
+      yield { type: 'step_start', step: 1 };
+      yield { type: 'reasoning_delta', text: '思' };
+      await gate;
+      yield { type: 'reasoning_delta', text: '考' };
+      yield { type: 'step_end', step: 1 };
+      yield { type: 'run_end', reason: 'completed' };
+    },
+  };
+  const { writers, err } = createWriters({ stderrTTY: true, columns: 60 });
+  const scheduled: Array<() => void> = [];
+  let now = 1000;
+  const promise = streamTurn(agent, 'hi', writers, undefined, {
+    env: { TERM: 'xterm-256color' },
+    clock: () => now,
+    setInterval: (callback) => {
+      scheduled.push(callback);
+      return scheduled.length;
+    },
+    clearInterval: () => undefined,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  now = 2200;
+  scheduled[0]?.();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  release();
+  await promise;
+  const log = err.join('');
+  assert.match(log, /… 思考中 1 字 · 1\.2s/);
+  assert.match(log, /\[思考\] 2 字 \/ 1\.2s（\/thinking 查看全文）\n/);
+  assert.equal(log.includes('\r\x1b[2K'), true);
+});
+
+test('full TTY 思考中途抛错时先复位 ANSI 与结束标记再输出 [error]，仍触发一次回调', async () => {
+  const agent: Agent = {
+    session: new InMemorySession('test'),
+    async *run(): AsyncGenerator<AgentEvent> {
+      yield { type: 'step_start', step: 1 };
+      yield { type: 'reasoning_delta', text: '思考中' };
+      throw new Error('boom');
+    },
+  };
+  const { writers, err } = createWriters({ stderrTTY: true, columns: 80 });
+  let calls = 0;
+  await streamTurn(agent, 'hi', writers, undefined, {
+    env: { TERM: 'xterm-256color' },
+    thinkingShow: 'full',
+    onThinkingComplete: () => {
+      calls += 1;
+    },
+  });
+  const log = err.join('');
+  const resetIndex = log.indexOf('\x1b[0m');
+  const errorIndex = log.indexOf('[error] boom');
+  assert.ok(resetIndex >= 0 && errorIndex > resetIndex);
+  assert.match(log, /── 思考 ──\n\x1b\[2m思考中\n\x1b\[0m── \/思考 ──\n\[error\] boom/);
+  assert.equal(calls, 1);
+});
+
+test('reasoning_delta 后紧跟 tool_start 时先收尾思考再启动工具输出', async () => {
+  const call = toolCall('c1', 'read_file', { path: 'a.txt' });
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '先思考' },
+    { type: 'tool_start', call },
+    { type: 'tool_end', call, result: toolResult('c1', 'ok') },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  const { writers, err } = createWriters({ stderrTTY: true, columns: 80 });
+  await streamTurn(agent, 'hi', writers, undefined, {
+    env: { TERM: 'xterm-256color' },
+    thinkingShow: 'full',
+    clock: () => 0,
+  });
+  const log = err.join('');
+  const footerIndex = log.indexOf('\x1b[0m── /思考 ──');
+  const stepHeaderIndex = log.indexOf('── Step 1 ──');
+  assert.ok(footerIndex >= 0 && stepHeaderIndex > footerIndex);
+  assert.equal(log.includes('先思考'), true);
+});
+
+test('run_end 新 reason 输出对应提示文案，completed 不额外输出', async () => {
+  const maxTokens = createWriters();
+  await streamTurn(
+    createEventAgent([
+      { type: 'step_start', step: 1 },
+      { type: 'text_delta', text: '半截' },
+      { type: 'step_end', step: 1 },
+      { type: 'run_end', reason: 'max_tokens' },
+    ]),
+    'hi',
+    maxTokens.writers,
+    undefined,
+    { clock: () => 0 },
+  );
+  assert.equal(maxTokens.out.join(''), '半截\n');
+  assert.equal(
+    maxTokens.err.join(''),
+    '[agent] 回复达到 maxTokens 上限被截断，本轮已停止（可调大 agent.maxTokens 或开启 agent.continuation.enabled）\n',
+  );
+
+  const emptyOutput = createWriters();
+  await streamTurn(
+    createEventAgent([
+      { type: 'step_start', step: 1 },
+      { type: 'step_end', step: 1 },
+      { type: 'run_end', reason: 'empty_output' },
+    ]),
+    'hi',
+    emptyOutput.writers,
+    undefined,
+    { clock: () => 0 },
+  );
+  assert.equal(emptyOutput.out.join(''), '');
+  assert.equal(
+    emptyOutput.err.join(''),
+    '[agent] 模型未产生正文就结束了（可能思考耗尽 maxTokens 或服务端超时）；空回复未写入会话\n',
+  );
+
+  const completed = createWriters();
+  await streamTurn(
+    createEventAgent([
+      { type: 'step_start', step: 1 },
+      { type: 'text_delta', text: '完整' },
+      { type: 'step_end', step: 1 },
+      { type: 'run_end', reason: 'completed' },
+    ]),
+    'hi',
+    completed.writers,
+    undefined,
+    { clock: () => 0 },
+  );
+  assert.equal(completed.out.join(''), '完整\n');
+  assert.equal(completed.err.join(''), '');
+});
+
+test('/clear 同时清空会话消息、思考记录与回调缓存', async () => {
+  const agent = createEventAgent([
+    { type: 'step_start', step: 1 },
+    { type: 'reasoning_delta', text: '会话思考' },
+    { type: 'step_end', step: 1 },
+    { type: 'run_end', reason: 'completed' },
+  ]);
+  agent.session.appendThinking({ runId: 'run-1', step: 1, durationMs: 1, text: '旧记录' });
+  const { writers, err } = createWriters();
+  await runRepl(agent, writers, lines('/clear', '/thinking', '/exit'), {
+    thinkingShow: 'off',
+    thinkingPersist: false,
+  });
+  assert.equal(err.join(''), '会话已清空\n暂无思考记录\n');
+  assert.deepEqual(agent.session.thinking, []);
 });

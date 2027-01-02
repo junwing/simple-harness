@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import path from 'node:path';
 import { HarnessError } from '../errors.ts';
 import type { Message } from '../types.ts';
-import type { Session, SessionMeta, SessionMetaContext } from './types.ts';
+import type { Session, SessionMeta, SessionMetaContext, ThinkingRecord } from './types.ts';
 
 export interface FileSessionOptions {
   /** 会话目录（绝对路径），不存在时自动创建。 */
@@ -19,6 +19,7 @@ export interface FileSessionOptions {
 interface ReplayResult {
   meta?: SessionMeta;
   messages: Message[];
+  thinking: ThinkingRecord[];
 }
 
 /**
@@ -31,6 +32,7 @@ export class FileSession implements Session {
   readonly meta: SessionMeta;
 
   private readonly history: Message[] = [];
+  private readonly thinkingHistory: ThinkingRecord[] = [];
   private readonly warn: (message: string) => void;
   private needsNewline = false;
 
@@ -54,6 +56,7 @@ export class FileSession implements Session {
         this.needsNewline = !text.endsWith('\n');
         const replay = replaySessionText(text, this.filePath, this.warn);
         this.history.push(...replay.messages);
+        this.thinkingHistory.push(...replay.thinking);
         loadedMeta = replay.meta;
         if (loadedMeta === undefined) {
           this.warn(`会话文件缺少有效元数据记录：${this.filePath}`);
@@ -73,17 +76,32 @@ export class FileSession implements Session {
     return this.history;
   }
 
+  get thinking(): readonly ThinkingRecord[] {
+    return this.thinkingHistory;
+  }
+
   append(message: Message): void {
     this.appendRecord({ type: 'message', message });
     this.history.push(message);
   }
 
+  appendThinking(record: ThinkingRecord): void {
+    this.appendRecord({ type: 'thinking', thinking: record });
+    this.thinkingHistory.push(record);
+  }
+
   clear(): void {
     this.appendRecord({ type: 'clear' });
     this.history.length = 0;
+    this.thinkingHistory.length = 0;
   }
 
-  private appendRecord(record: { type: 'message'; message: Message } | { type: 'clear' }): void {
+  private appendRecord(
+    record:
+      | { type: 'message'; message: Message }
+      | { type: 'thinking'; thinking: ThinkingRecord }
+      | { type: 'clear' },
+  ): void {
     const prefix = this.needsNewline ? '\n' : '';
     try {
       appendFileSync(this.filePath, `${prefix}${JSON.stringify(record)}\n`, 'utf8');
@@ -134,7 +152,7 @@ function replaySessionText(
   filePath: string,
   warn: (message: string) => void,
 ): ReplayResult {
-  const result: ReplayResult = { messages: [] };
+  const result: ReplayResult = { messages: [], thinking: [] };
   for (const [index, line] of splitCompleteLines(text, filePath, warn).entries()) {
     const record = parseRecord(line, filePath, index + 1, warn);
     if (record === undefined) {
@@ -226,8 +244,18 @@ function applyRecord(
       result.messages.push(record.message);
       return;
     }
+    case 'thinking': {
+      const thinking = parseThinkingRecord(record.thinking);
+      if (thinking === undefined) {
+        warn(`会话思考记录格式无效（第 ${lineNumber} 行），已跳过：${filePath}`);
+        return;
+      }
+      result.thinking.push(thinking);
+      return;
+    }
     case 'clear': {
       result.messages.length = 0;
+      result.thinking.length = 0;
       return;
     }
     default: {
@@ -256,6 +284,35 @@ function parseMeta(record: Record<string, unknown>): SessionMeta | undefined {
     model: record.model,
     ...(record.profile !== undefined ? { profile: record.profile } : {}),
     cwd: record.cwd,
+  };
+}
+
+function parseThinkingRecord(value: unknown): ThinkingRecord | undefined {
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  if (
+    typeof value.runId !== 'string' ||
+    value.runId === '' ||
+    typeof value.step !== 'number' ||
+    !Number.isInteger(value.step) ||
+    value.step < 1 ||
+    typeof value.durationMs !== 'number' ||
+    !Number.isFinite(value.durationMs) ||
+    value.durationMs < 0 ||
+    typeof value.text !== 'string'
+  ) {
+    return undefined;
+  }
+  if (value.truncated !== undefined && typeof value.truncated !== 'boolean') {
+    return undefined;
+  }
+  return {
+    runId: value.runId,
+    step: value.step,
+    durationMs: value.durationMs,
+    text: value.text,
+    ...(value.truncated === true ? { truncated: true } : {}),
   };
 }
 

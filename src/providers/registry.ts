@@ -77,6 +77,7 @@ export function createDefaultProviderRegistry(): ProviderRegistry {
       new OpenAICompatibleProvider({
         ...commonOptions(model, deps),
         ...(model.maxTokensField !== undefined ? { maxTokensField: model.maxTokensField } : {}),
+        ...(model.extraBody !== undefined ? { extraBody: model.extraBody } : {}),
       }),
   });
   registry.register('anthropic', {

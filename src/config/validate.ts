@@ -32,6 +32,23 @@ import type {
 } from './types.ts';
 
 const DEFAULT_MAX_STEPS = 16;
+const DEFAULT_CONTINUATION_MAX_COUNT = 2;
+export const DEFAULT_THINKING_MAX_BYTES = 262_144;
+export const MAX_EXTRA_BODY_BYTES = 16_384;
+const EXTRA_BODY_RESERVED_KEYS = [
+  'model',
+  'messages',
+  'stream',
+  'stream_options',
+  'tools',
+  'max_tokens',
+  'max_completion_tokens',
+  'temperature',
+  'n',
+  'stop',
+  'top_p',
+  'stream_include_usage',
+] as const;
 export const DEFAULT_SKILLS_INDEX_MAX_BYTES = 16_384;
 export const MAX_SKILLS_INDEX_MAX_BYTES = 65_536;
 export const DEFAULT_MEMORY_INDEX_MAX_BYTES = 8_192;
@@ -73,7 +90,31 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
   const resolvedModel = resolveModel(data, context);
 
   const agentData = data.agent ?? {};
-  const agent: ResolvedAgentConfig = { maxSteps: agentData.maxSteps ?? DEFAULT_MAX_STEPS };
+  const thinkingData = agentData.thinking ?? {};
+  const continuationData = agentData.continuation ?? {};
+  const thinkingShow = thinkingData.show ?? 'summary';
+  if (thinkingShow !== 'off' && thinkingShow !== 'summary' && thinkingShow !== 'full') {
+    throw new ConfigError(
+      `agent.thinking.show 取值无效：${String(thinkingShow)}（仅支持 off / summary / full）`,
+      {
+        code: 'CONFIG_VALIDATION_ERROR',
+        fieldPath: 'agent.thinking.show',
+        source: lookupOrigin(context.origins, 'agent.thinking.show'),
+      },
+    );
+  }
+  const agent: ResolvedAgentConfig = {
+    maxSteps: agentData.maxSteps ?? DEFAULT_MAX_STEPS,
+    thinking: {
+      show: thinkingShow,
+      persist: thinkingData.persist ?? true,
+      maxBytes: thinkingData.maxBytes ?? DEFAULT_THINKING_MAX_BYTES,
+    },
+    continuation: {
+      enabled: continuationData.enabled ?? false,
+      maxCount: continuationData.maxCount ?? DEFAULT_CONTINUATION_MAX_COUNT,
+    },
+  };
   if (agentData.system !== undefined) {
     agent.system = agentData.system;
   }
@@ -107,7 +148,7 @@ export function resolveConfig(data: NormalizedConfig, context: ResolveContext): 
 
   const skills = resolveSkills(data, context);
   const mcp = resolveMcp(data, context);
-  const tools = resolveTools(data);
+  const tools = resolveTools(data, context);
   const memory = resolveMemory(data, context);
 
   const resolved: ResolvedConfig = {
@@ -182,6 +223,7 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
 
   for (const [id, entry] of Object.entries(models)) {
     validateModelCompleteness(id, entry, id === selectedId ? context.envOverrides : undefined, context);
+    validateModelExtraBody(id, entry, context);
   }
 
   const type = selected.type;
@@ -192,6 +234,13 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
       code: 'CONFIG_VALIDATION_ERROR',
       fieldPath: `models.${selectedId}`,
       source: lookupOrigin(context.origins, `models.${selectedId}`),
+    });
+  }
+  if (type !== 'openai-compatible' && selected.extraBody !== undefined) {
+    throw new ConfigError('extraBody 仅支持 openai-compatible 模型', {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: `models.${selectedId}.extraBody`,
+      source: lookupOrigin(context.origins, `models.${selectedId}.extraBody`),
     });
   }
 
@@ -208,7 +257,35 @@ function resolveModel(data: NormalizedConfig, context: ResolveContext): Resolved
     ...(selected.streamIdleTimeoutMs !== undefined
       ? { streamIdleTimeoutMs: selected.streamIdleTimeoutMs }
       : {}),
+    ...(selected.extraBody !== undefined ? { extraBody: selected.extraBody } : {}),
   };
+}
+
+function validateModelExtraBody(id: string, model: ModelConfig, context: ResolveContext): void {
+  if (model.extraBody === undefined) {
+    return;
+  }
+  const fieldPath = `models.${id}.extraBody`;
+  const bytes = Buffer.byteLength(JSON.stringify(model.extraBody), 'utf8');
+  if (bytes > MAX_EXTRA_BODY_BYTES) {
+    throw new ConfigError(
+      `extraBody 序列化后大小 ${bytes} 字节超过上限 ${MAX_EXTRA_BODY_BYTES} 字节`,
+      {
+        code: 'CONFIG_VALIDATION_ERROR',
+        fieldPath,
+        source: lookupOrigin(context.origins, fieldPath),
+      },
+    );
+  }
+  for (const key of Object.keys(model.extraBody)) {
+    if ((EXTRA_BODY_RESERVED_KEYS as readonly string[]).includes(key)) {
+      throw new ConfigError(`extraBody 不允许覆盖保留字段 "${key}"`, {
+        code: 'CONFIG_VALIDATION_ERROR',
+        fieldPath,
+        source: lookupOrigin(context.origins, fieldPath),
+      });
+    }
+  }
 }
 
 function isUntrustedIncompleteModel(
@@ -503,7 +580,7 @@ function resolveMcpServer(
   };
 }
 
-function resolveTools(data: NormalizedConfig): ResolvedToolsConfig {
+function resolveTools(data: NormalizedConfig, context: ResolveContext): ResolvedToolsConfig {
   const builtinData = data.tools?.builtin ?? {};
   const shellData = builtinData.shell ?? {};
   const builtin: ResolvedBuiltinToolsConfig = {
@@ -518,7 +595,80 @@ function resolveTools(data: NormalizedConfig): ResolvedToolsConfig {
       inheritEnv: shellData.inheritEnv ?? false,
     },
   };
-  return { builtin };
+
+  const resultsData = data.tools?.results ?? {};
+  const offloadThresholdBytes =
+    resultsData.offloadThresholdBytes ?? DEFAULT_RESULT_OFFLOAD_THRESHOLD;
+  const explicitPreview = resultsData.previewBytes;
+  if (explicitPreview !== undefined && offloadThresholdBytes > 0 && explicitPreview > offloadThresholdBytes) {
+    const clampedWarning = context.warnings.find(
+      (warning) =>
+        warning.code === 'CONFIG_VALUE_CLAMPED' &&
+        warning.message.includes('tools.results.offloadThresholdBytes'),
+    );
+    let clampNote = '';
+    if (clampedWarning !== undefined) {
+      const originalMatch = /原值\s+(-?\d+)/.exec(clampedWarning.message);
+      clampNote =
+        originalMatch !== null
+          ? `，配置值 ${originalMatch[1]} 已按范围 [256, 1048576] 收敛`
+          : '，原值已按范围 [256, 1048576] 收敛';
+    }
+    throw new ConfigError(
+      `previewBytes (${explicitPreview}) 不能大于生效的 offloadThresholdBytes (${offloadThresholdBytes}${clampNote})，可省略 previewBytes 使用默认值`,
+      {
+        code: 'CONFIG_VALIDATION_ERROR',
+        fieldPath: 'tools.results.previewBytes',
+        source: lookupOrigin(context.origins, 'tools.results.previewBytes'),
+      },
+    );
+  }
+  const previewBytes =
+    explicitPreview ??
+    (offloadThresholdBytes > 0 ? Math.min(4096, offloadThresholdBytes) : 4096);
+  const configuredDir = resultsData.dir ?? '.harness/results';
+  const resolvedDir = resolveResultDir(configuredDir, context);
+
+  return {
+    builtin,
+    results: {
+      offloadThresholdBytes,
+      previewBytes,
+      dir: resolvedDir,
+    },
+  };
+}
+
+const DEFAULT_RESULT_OFFLOAD_THRESHOLD = 16_384;
+
+/**
+ * 配置层的独立外置目录围栏：相对 projectRoot 解析为绝对路径，
+ * 逐段检查坏链接/非目录并校验 realpath 必须是 projectRoot 的严格子目录。
+ */
+function resolveResultDir(input: string, context: ResolveContext): string {
+  const absolute = path.resolve(context.projectRoot, input);
+  const inspected = inspectMemoryPath(absolute);
+  if (inspected.kind === 'bad') {
+    throw new ConfigError(`tools.results.dir 指向坏链接、非目录或不可访问路径：${input}`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: 'tools.results.dir',
+      source: lookupOrigin(context.origins, 'tools.results.dir'),
+    });
+  }
+  const candidate =
+    inspected.kind === 'ok'
+      ? inspected.realDir
+      : path.join(inspected.realPrefix, ...inspected.tail);
+  const realRoot = resolveRealPath(context.projectRoot);
+  const realCandidate = resolveRealPath(candidate);
+  if (!isPathWithin(context.projectRoot, candidate) || realCandidate === realRoot) {
+    throw new ConfigError(`tools.results.dir 必须是项目根目录内的子目录：${input}`, {
+      code: 'CONFIG_VALIDATION_ERROR',
+      fieldPath: 'tools.results.dir',
+      source: lookupOrigin(context.origins, 'tools.results.dir'),
+    });
+  }
+  return candidate;
 }
 
 function resolveMemory(data: NormalizedConfig, context: ResolveContext): ResolvedMemoryConfig {

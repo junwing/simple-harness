@@ -20,6 +20,7 @@ import {
   MAX_SHELL_TIMEOUT_MS,
 } from '../tools/builtin/types.ts';
 import {
+  MAX_EXTRA_BODY_BYTES,
   MAX_MEMORY_INDEX_MAX_BYTES,
   MAX_MEMORY_MAX_ENTRIES,
   MAX_MEMORY_MAX_ENTRY_BYTES,
@@ -48,6 +49,14 @@ import type {
 // 成本与可用性上限：未信任层越界忽略并告警，可信层越界截断并告警。
 const MAX_AGENT_STEPS = 256;
 const MAX_AGENT_MAX_TOKENS = 128_000;
+export const MIN_THINKING_MAX_BYTES = 1024;
+export const MAX_THINKING_MAX_BYTES = 1_048_576;
+export const MAX_CONTINUATION_COUNT = 5;
+export { MAX_EXTRA_BODY_BYTES };
+export const MIN_RESULT_OFFLOAD_THRESHOLD = 256;
+export const MAX_RESULT_OFFLOAD_THRESHOLD = 1_048_576;
+export const MIN_RESULT_PREVIEW_BYTES = 256;
+export const MAX_RESULT_PREVIEW_BYTES = 1_048_576;
 const MAX_MODEL_RETRIES = 10;
 const MAX_RETRY_BASE_DELAY_MS = 30_000;
 
@@ -60,12 +69,15 @@ const UNTRUSTED_MODEL_FIELDS = [
   'maxRetries',
   'retryBaseDelayMs',
   'streamIdleTimeoutMs',
+  'extraBody',
 ] as const;
 
 export { ConfigError, formatLayerSource } from './errors.ts';
 export type { ConfigErrorCode, ConfigErrorOptions } from './errors.ts';
 export type {
   AgentConfig,
+  AgentContinuationConfig,
+  AgentThinkingConfig,
   BuiltinToolsConfig,
   ConfigLayer,
   ConfigLayerName,
@@ -82,6 +94,8 @@ export type {
   NormalizedConfig,
   ProfileConfig,
   ResolvedAgentConfig,
+  ResolvedAgentContinuationConfig,
+  ResolvedAgentThinkingConfig,
   ResolvedBuiltinToolsConfig,
   ResolvedConfig,
   ResolvedMcpConfig,
@@ -94,12 +108,14 @@ export type {
   ResolvedSkillsFilesConfig,
   ResolvedSkillsScriptsConfig,
   ResolvedToolsConfig,
+  ResolvedToolsResultsConfig,
   SessionConfig,
   ShellToolsConfig,
   SkillsConfig,
   SkillsFilesConfig,
   SkillsScriptsConfig,
   ToolsConfig,
+  ToolsResultsConfig,
 } from './types.ts';
 
 /**
@@ -569,55 +585,85 @@ function applyToolsLimits(
   context: LimitContext,
 ): void {
   const builtin = tools?.builtin;
-  if (builtin === undefined) {
-    return;
+  if (builtin !== undefined) {
+    const maxReadBytes = limitValue(
+      builtin.maxReadBytes,
+      MAX_READ_BYTES_LIMIT,
+      `${fieldPath}.builtin.maxReadBytes`,
+      context,
+    );
+    if (maxReadBytes === undefined) {
+      delete builtin.maxReadBytes;
+    } else {
+      builtin.maxReadBytes = maxReadBytes;
+    }
+    const readDefaultLimit = limitValue(
+      builtin.readDefaultLimit,
+      MAX_READ_LIMIT,
+      `${fieldPath}.builtin.readDefaultLimit`,
+      context,
+    );
+    if (readDefaultLimit === undefined) {
+      delete builtin.readDefaultLimit;
+    } else {
+      builtin.readDefaultLimit = readDefaultLimit;
+    }
+    const maxOutputBytes = limitValue(
+      builtin.maxOutputBytes,
+      MAX_OUTPUT_BYTES_LIMIT,
+      `${fieldPath}.builtin.maxOutputBytes`,
+      context,
+    );
+    if (maxOutputBytes === undefined) {
+      delete builtin.maxOutputBytes;
+    } else {
+      builtin.maxOutputBytes = maxOutputBytes;
+    }
+    if (builtin.shell !== undefined) {
+      const timeoutMs = limitValue(
+        builtin.shell.timeoutMs,
+        MAX_SHELL_TIMEOUT_MS,
+        `${fieldPath}.builtin.shell.timeoutMs`,
+        context,
+      );
+      if (timeoutMs === undefined) {
+        delete builtin.shell.timeoutMs;
+      } else {
+        builtin.shell.timeoutMs = timeoutMs;
+      }
+    }
   }
-  const maxReadBytes = limitValue(
-    builtin.maxReadBytes,
-    MAX_READ_BYTES_LIMIT,
-    `${fieldPath}.builtin.maxReadBytes`,
-    context,
-  );
-  if (maxReadBytes === undefined) {
-    delete builtin.maxReadBytes;
-  } else {
-    builtin.maxReadBytes = maxReadBytes;
-  }
-  const readDefaultLimit = limitValue(
-    builtin.readDefaultLimit,
-    MAX_READ_LIMIT,
-    `${fieldPath}.builtin.readDefaultLimit`,
-    context,
-  );
-  if (readDefaultLimit === undefined) {
-    delete builtin.readDefaultLimit;
-  } else {
-    builtin.readDefaultLimit = readDefaultLimit;
-  }
-  const maxOutputBytes = limitValue(
-    builtin.maxOutputBytes,
-    MAX_OUTPUT_BYTES_LIMIT,
-    `${fieldPath}.builtin.maxOutputBytes`,
-    context,
-  );
-  if (maxOutputBytes === undefined) {
-    delete builtin.maxOutputBytes;
-  } else {
-    builtin.maxOutputBytes = maxOutputBytes;
-  }
-  if (builtin.shell === undefined) {
-    return;
-  }
-  const timeoutMs = limitValue(
-    builtin.shell.timeoutMs,
-    MAX_SHELL_TIMEOUT_MS,
-    `${fieldPath}.builtin.shell.timeoutMs`,
-    context,
-  );
-  if (timeoutMs === undefined) {
-    delete builtin.shell.timeoutMs;
-  } else {
-    builtin.shell.timeoutMs = timeoutMs;
+
+  const results = tools?.results;
+  if (results !== undefined) {
+    if (results.offloadThresholdBytes !== undefined && results.offloadThresholdBytes !== 0) {
+      const threshold = limitRange(
+        results.offloadThresholdBytes,
+        MIN_RESULT_OFFLOAD_THRESHOLD,
+        MAX_RESULT_OFFLOAD_THRESHOLD,
+        `${fieldPath}.results.offloadThresholdBytes`,
+        context,
+      );
+      if (threshold === undefined) {
+        delete results.offloadThresholdBytes;
+      } else {
+        results.offloadThresholdBytes = threshold;
+      }
+    }
+    if (results.previewBytes !== undefined) {
+      const previewBytes = limitRange(
+        results.previewBytes,
+        MIN_RESULT_PREVIEW_BYTES,
+        MAX_RESULT_PREVIEW_BYTES,
+        `${fieldPath}.results.previewBytes`,
+        context,
+      );
+      if (previewBytes === undefined) {
+        delete results.previewBytes;
+      } else {
+        results.previewBytes = previewBytes;
+      }
+    }
   }
 }
 
@@ -754,6 +800,66 @@ function applyAgentLimits(
   } else {
     agent.maxTokens = maxTokens;
   }
+  if (agent.thinking !== undefined) {
+    const maxBytes = limitRange(
+      agent.thinking.maxBytes,
+      MIN_THINKING_MAX_BYTES,
+      MAX_THINKING_MAX_BYTES,
+      `${fieldPath}.thinking.maxBytes`,
+      context,
+    );
+    if (maxBytes === undefined) {
+      delete agent.thinking.maxBytes;
+    } else {
+      agent.thinking.maxBytes = maxBytes;
+    }
+    if (Object.keys(agent.thinking).length === 0) {
+      delete agent.thinking;
+    }
+  }
+  if (agent.continuation !== undefined) {
+    const maxCount = limitRange(
+      agent.continuation.maxCount,
+      1,
+      MAX_CONTINUATION_COUNT,
+      `${fieldPath}.continuation.maxCount`,
+      context,
+    );
+    if (maxCount === undefined) {
+      delete agent.continuation.maxCount;
+    } else {
+      agent.continuation.maxCount = maxCount;
+    }
+    if (Object.keys(agent.continuation).length === 0) {
+      delete agent.continuation;
+    }
+  }
+}
+
+/** 区间收敛：未信任层越界忽略并告警，可信层收敛到最近边界并告警。 */
+function limitRange(
+  value: number | undefined,
+  minimum: number,
+  maximum: number,
+  fieldPath: string,
+  context: LimitContext,
+): number | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value >= minimum && value <= maximum) {
+    return value;
+  }
+  if (context.untrusted) {
+    recordIgnoredField(fieldPath, context.warnings, context.ignoredFields);
+    return undefined;
+  }
+  const clamped = Math.min(Math.max(value, minimum), maximum);
+  context.warnings.push({
+    code: 'CONFIG_VALUE_CLAMPED',
+    message: `${formatLayerSource(context.layer)} 中 ${fieldPath} 原值 ${value} 超出范围 [${minimum}, ${maximum}]，已收敛为 ${clamped}`,
+  });
+  return clamped;
 }
 
 function limitValue(

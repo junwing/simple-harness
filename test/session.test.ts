@@ -22,3 +22,16 @@ test('InMemorySession 支持指定 id 与清空历史', () => {
 
   assert.deepEqual(session.messages, []);
 });
+
+test('InMemorySession 支持思考记录的追加与清空', () => {
+  const session = new InMemorySession('session-1');
+  const record = { runId: 'run-1', step: 1, durationMs: 12, text: '思考内容' };
+  session.appendThinking(record);
+  session.appendThinking({ ...record, step: 2, truncated: true });
+
+  assert.deepEqual(session.thinking, [record, { ...record, step: 2, truncated: true }]);
+
+  session.clear();
+  assert.deepEqual(session.thinking, []);
+  assert.deepEqual(session.messages, []);
+});

@@ -1,10 +1,5 @@
-import {
-  CONTRACT_VERSION,
-  isRecord,
-  isRunEventEnvelope,
-  isRunEventType,
-} from '@harness/web-contract';
-import type { AnyRunEventEnvelope } from '@harness/web-contract';
+import { classifyRunEvent, isRecord } from '@harness/web-contract';
+import type { AnyRunEventEnvelope, WidenedRunEndEnvelope } from '@harness/web-contract';
 
 export class ProtocolError extends Error {
   readonly code = 'PROTOCOL_ERROR';
@@ -47,7 +42,7 @@ export class StreamInterruptedError extends Error {
 }
 
 export interface SseParserHandlers {
-  onEvent: (event: AnyRunEventEnvelope) => void;
+  onEvent: (event: AnyRunEventEnvelope | WidenedRunEndEnvelope) => void;
   onComment?: (comment: string) => void;
 }
 
@@ -158,19 +153,21 @@ export class SseParser {
     } catch {
       throw new ProtocolError('协议错误：事件数据不是合法 JSON');
     }
-    if (!isRecord(parsed) || parsed.v !== CONTRACT_VERSION) {
-      throw new ProtocolError('协议错误：不支持的事件版本');
+    const classification = classifyRunEvent(parsed, expectedEvent);
+    switch (classification.kind) {
+      case 'valid':
+        this.handlers.onEvent(classification.event);
+        return;
+      case 'unknown_type':
+        // 未知事件类型忽略并继续读取后续事件，不中断流。
+        return;
+      case 'unknown_run_end_reason':
+        // 未知结束原因仍交付给上层以触发收尾（terminal 置位、running 复位）。
+        this.handlers.onEvent(classification.event);
+        return;
+      case 'invalid':
+        throw new ProtocolError(`协议错误：${classification.message}`);
     }
-    if (!isRunEventType(parsed.type)) {
-      throw new ProtocolError('协议错误：未知事件类型');
-    }
-    if (!isRunEventEnvelope(parsed)) {
-      throw new ProtocolError('协议错误：事件结构无效');
-    }
-    if (expectedEvent !== '' && expectedEvent !== parsed.type) {
-      throw new ProtocolError('协议错误：事件名与数据类型不一致');
-    }
-    this.handlers.onEvent(parsed);
   }
 }
 
@@ -179,7 +176,7 @@ export interface StreamRunOptions {
   input: string;
   csrf: string;
   signal?: AbortSignal;
-  onEvent: (event: AnyRunEventEnvelope) => void;
+  onEvent: (event: AnyRunEventEnvelope | WidenedRunEndEnvelope) => void;
   onComment?: (comment: string) => void;
   fetchImpl?: typeof fetch;
 }

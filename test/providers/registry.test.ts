@@ -148,3 +148,61 @@ test('默认注册表透传 maxTokensField / timeoutMs 等 Provider 配置', asy
     (error: unknown) => error instanceof HarnessError && error.code === 'PROVIDER_TIMEOUT',
   );
 });
+
+test('默认注册表仅向 openai-compatible 透传 extraBody', async () => {
+  const registry = createDefaultProviderRegistry();
+  const bodies: Array<Record<string, unknown>> = [];
+  const makeFetch = (payload: string) =>
+    (async (_input: unknown, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(payload));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }) as typeof fetch;
+
+  const openai = registry.create(
+    {
+      ...model,
+      extraBody: { chat_template_kwargs: { enable_thinking: false } },
+    },
+    {
+      fetch: makeFetch(
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+      ),
+    },
+  );
+  for await (const event of openai.stream({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })) {
+    assert.ok(event.type !== undefined);
+  }
+  assert.deepEqual(bodies[0]?.chat_template_kwargs, { enable_thinking: false });
+
+  const anthropic = registry.create(
+    {
+      ...model,
+      type: 'anthropic',
+      extraBody: { shouldNotLeak: true },
+    },
+    {
+      fetch: makeFetch(
+        'event: message\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+      ),
+    },
+  );
+  for await (const event of anthropic.stream({
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })) {
+    assert.ok(event.type !== undefined);
+  }
+  assert.equal('shouldNotLeak' in (bodies[1] ?? {}), false);
+  assert.equal('extraBody' in (bodies[1] ?? {}), false);
+});

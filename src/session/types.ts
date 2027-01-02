@@ -1,10 +1,25 @@
 import type { Message } from '../types.ts';
 
+/** 单步模型思考记录；仅用于审计与展示，不参与模型消息历史。 */
+export interface ThinkingRecord {
+  runId: string;
+  step: number;
+  /** step 从 1 开始，与该 step 的 Assistant 消息对齐。 */
+  /** 思考起止：首个 reasoning_delta 到最后一个 reasoning_delta 的时间差（不含后续正文生成时间）。 */
+  durationMs: number;
+  text: string;
+  /** 超过 agent.thinking.maxBytes 被截断时为 true。 */
+  truncated?: boolean;
+}
+
 /** 会话：保存一轮或多轮交互的完整消息历史。 */
 export interface Session {
   readonly id: string;
   readonly messages: readonly Message[];
+  /** 当前会话的思考记录（按产出顺序）；回放时从文件恢复。 */
+  readonly thinking: readonly ThinkingRecord[];
   append(message: Message): void;
+  appendThinking(record: ThinkingRecord): void;
   clear(): void;
 }
 
